@@ -18,7 +18,7 @@ async def test_whoami_denied_without_permission(
 ) -> None:
     response = await query_client.get("/api/v1/query/whoami", headers=auth_header(limited_token))
     assert response.status_code == 403
-    assert response.json()["error"]["details"]["required_permission"] == "dp:query:read"
+    assert response.json()["error"]["details"]["required_permission"] == "session:read:self"
 
 
 async def test_whoami_allowed_for_superuser(query_client: AsyncClient, admin_token: str) -> None:
@@ -26,7 +26,9 @@ async def test_whoami_allowed_for_superuser(query_client: AsyncClient, admin_tok
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["service"] == "query-svc"
-    assert body["email"]
+    assert body["username"]
+    assert body["tenant_id"]
+    assert body["perm_fingerprint"]
 
 
 async def test_query_app_does_not_serve_admin_prefix(query_client: AsyncClient) -> None:
@@ -49,6 +51,7 @@ async def test_openapi_paths_are_service_scoped(
     assert "/api/v1/admin/auth/login" in admin_paths
     assert "/api/v1/admin/rbac/permissions" in admin_paths
     assert "/api/v1/query/ping" in query_paths
+    assert "/api/v1/admin/auth/refresh" in admin_paths
     assert not any(path.startswith("/api/v1/query") for path in admin_paths)
     assert not any(path.startswith("/api/v1/admin") for path in query_paths)
     assert all(path.startswith(("/api/v1/admin", "/healthz", "/")) for path in admin_paths)

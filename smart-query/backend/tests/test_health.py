@@ -37,4 +37,5 @@ async def test_unknown_route_uses_error_envelope(admin_client: AsyncClient) -> N
     assert response.status_code == 404
     body = response.json()
     assert body["error"]["code"] == "SMQ-COMMON-404"
-    assert "request_id" in body
+    assert "trace_id" in body["error"]
+    assert "details" in body["error"]
