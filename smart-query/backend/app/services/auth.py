@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -63,7 +64,12 @@ async def authenticate(
         .join(Tenant, Tenant.id == User.tenant_id)
         .where(Tenant.code == code, User.username == username.lower().strip())
     )
-    if user is None or not verify_password(password, user.password_hash):
+    if user is None:
+        raise UnauthorizedError("Invalid username or password", code=ErrorCode.INVALID_CREDENTIALS)
+    # Argon2 is CPU-bound; running it inline blocks the event loop while every
+    # queued login holds its DB connection. Hash off-loop so waiters can drain.
+    password_ok = await asyncio.to_thread(verify_password, password, user.password_hash)
+    if not password_ok:
         raise UnauthorizedError("Invalid username or password", code=ErrorCode.INVALID_CREDENTIALS)
     if user.status != "active":
         raise UnauthorizedError("Account is disabled", code=ErrorCode.PRINCIPAL_DISABLED)

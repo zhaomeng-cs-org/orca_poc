@@ -18,6 +18,27 @@ def _visible(item: dict[str, Any]) -> bool:
     return item.get("is_visible", True) is not False
 
 
+class ToolCallBudgetExceededError(RuntimeError):
+    """The turn tried to invoke more tools than the orchestrator allows."""
+
+    def __init__(self, max_calls: int) -> None:
+        self.max_calls = max_calls
+        super().__init__(f"turn exceeded {max_calls} tool calls")
+
+
+class ToolCallBudget:
+    """Shared per-turn counter enforced before every toolkit invocation."""
+
+    def __init__(self, max_calls: int) -> None:
+        self.max_calls = max(0, int(max_calls))
+        self.calls = 0
+
+    def spend(self) -> None:
+        self.calls += 1
+        if self.calls > self.max_calls:
+            raise ToolCallBudgetExceededError(self.max_calls)
+
+
 class SemanticTools:
     def __init__(self, snapshot: dict[str, Any]) -> None:
         self.snapshot = snapshot
@@ -105,27 +126,33 @@ class SemanticTools:
             "synonyms": list(metric.get("synonyms") or []),
         }
 
-    def build_toolkit(self) -> Toolkit:
+    def build_toolkit(self, *, max_calls: int = 20) -> Toolkit:
         tools = SemanticTools(self.snapshot)
+        budget = ToolCallBudget(max_calls)
 
         async def list_tables() -> ToolChunk:
             """List tables visible in the active release."""
+            budget.spend()
             return _chunk(tools.list_tables())
 
         async def get_table_schema(table: str) -> ToolChunk:
             """Return visible columns for one visible table."""
+            budget.spend()
             return _chunk(tools.get_table_schema(table))
 
         async def search_metrics(keyword: str) -> ToolChunk:
             """Search visible metrics by code, name or synonym."""
+            budget.spend()
             return _chunk(tools.search_metrics(keyword))
 
         async def sample_values(column: str, limit: int = 20) -> ToolChunk:
             """Return up to 20 snapshot-known sample values for a visible column."""
+            budget.spend()
             return _chunk(tools.sample_values(column, limit))
 
         async def explain_metric(code: str) -> ToolChunk:
             """Explain one visible metric including its expression and dimensions."""
+            budget.spend()
             return _chunk(tools.explain_metric(code))
 
         return Toolkit(
@@ -145,4 +172,4 @@ def _chunk(payload: Any) -> ToolChunk:
     )
 
 
-__all__ = ["SemanticTools"]
+__all__ = ["SemanticTools", "ToolCallBudget", "ToolCallBudgetExceededError"]

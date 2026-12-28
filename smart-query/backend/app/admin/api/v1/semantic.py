@@ -49,6 +49,7 @@ from app.schemas.semantic import (
     ValidationResponse,
 )
 from app.services import semantic as service
+from app.services.import_gate import ImportGate
 from app.services.semantic_import import (
     COLUMN_HEADERS,
     METRIC_HEADERS,
@@ -801,8 +802,10 @@ async def import_model(
     session: SessionDep,
 ) -> ImportResponse:
     payload = await _import_payload(request)
-    model = await service.get_model(session, principal.tenant_id, model_id)
-    return await import_semantic(session, principal.tenant_id, model, payload)
+    gate = ImportGate(request.app.state.redis, request.app.state.settings)
+    async with gate.hold(principal.tenant_id, model_id):
+        model = await service.get_model(session, principal.tenant_id, model_id)
+        return await import_semantic(session, principal.tenant_id, model, payload)
 
 
 @router.post(

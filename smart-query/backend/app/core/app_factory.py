@@ -19,12 +19,30 @@ from starlette.responses import Response
 
 from app.core.bootstrap import seed_defaults
 from app.core.config import Settings
-from app.core.db import create_engine, create_session_factory, ping_database
+from app.core.db import create_engine, create_session_factory, ping_database, pool_usage
 from app.core.errors import install_exception_handlers
 from app.core.logging import bind_request_id, clear_request_context, configure_logging, get_logger
 from app.core.redis import PermissionCache, RefreshTokenStore, create_redis, ping_redis
 
 logger = get_logger(__name__)
+
+
+def _turn_capabilities(settings: Settings) -> dict[str, Any]:
+    """Expose which turn roles can call a model, without leaking endpoints."""
+
+    if settings.turn_generator == "agentscope":
+        model_roles = ["sql"]
+        deterministic_roles = ["intent", "plan", "format"]
+    else:
+        model_roles = []
+        deterministic_roles = []
+    return {
+        "turn_generator": settings.turn_generator,
+        "model_roles": model_roles,
+        "deterministic_roles": deterministic_roles,
+        "chart_llm_suggestion": bool(settings.turn_chart_llm_suggestion),
+        "max_tool_calls": settings.turn_max_tool_calls,
+    }
 
 
 def build_health_router(service_name: str) -> APIRouter:
@@ -66,6 +84,8 @@ def build_health_router(service_name: str) -> APIRouter:
             "status": "ok" if db_ok else "degraded",
             "service": service_name,
             "version": request.app.version,
+            "capabilities": _turn_capabilities(settings),
+            "database_pool": pool_usage(request.app.state.engine, settings, service_name),
             "checks": {
                 "database": "ok" if db_ok else "unavailable",
                 "redis": "ok" if redis_ok else "unavailable",
@@ -125,7 +145,7 @@ def create_service_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         configure_logging(level=settings.log_level, json_logs=settings.log_json)
-        engine = create_engine(settings)
+        engine = create_engine(settings, service_name=service_name)
         session_factory = create_session_factory(engine)
         redis = create_redis(settings)
         app.state.settings = settings

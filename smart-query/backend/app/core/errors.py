@@ -23,6 +23,7 @@ from typing import Any, ClassVar
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import TimeoutError as SqlAlchemyTimeoutError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.core.logging import get_logger, request_id_ctx
@@ -41,6 +42,9 @@ class ErrorCode(StrEnum):
     PAYLOAD_TOO_LARGE = "SMQ-COMMON-413"
     UNSUPPORTED_MEDIA_TYPE = "SMQ-COMMON-415"
     SERVICE_UNAVAILABLE = "SMQ-COMMON-503"
+    # system capacity
+    DB_POOL_TIMEOUT = "SMQ-SYS-001"
+    IMPORT_CONCURRENCY_LIMIT = "SMQ-SYS-002"
     # auth (token lifecycle)
     INVALID_CREDENTIALS = "SMQ-AUTH-001"
     TOKEN_MISSING = "SMQ-AUTH-002"
@@ -163,6 +167,25 @@ class ServiceUnavailableError(AppError):
     code = ErrorCode.SERVICE_UNAVAILABLE
     http_status = status.HTTP_503_SERVICE_UNAVAILABLE
     default_message = "Service temporarily unavailable"
+
+
+class DbPoolTimeoutError(ServiceUnavailableError):
+    code = ErrorCode.DB_POOL_TIMEOUT
+    default_message = "Database connection pool exhausted"
+    default_details: ClassVar[dict[str, Any]] = {
+        "reason": "db_pool_timeout",
+        "retryable": True,
+    }
+
+
+class ImportConcurrencyLimitError(AppError):
+    code = ErrorCode.IMPORT_CONCURRENCY_LIMIT
+    http_status = status.HTTP_429_TOO_MANY_REQUESTS
+    default_message = "Too many concurrent imports"
+    default_details: ClassVar[dict[str, Any]] = {
+        "reason": "import_concurrency_limit",
+        "retryable": True,
+    }
 
 
 class PayloadTooLargeError(AppError):
@@ -377,6 +400,21 @@ def install_exception_handlers(app: FastAPI) -> None:
         return JSONResponse(
             status_code=exc.http_status,
             content=error_payload(code=exc.code, message=exc.message, details=exc.details),
+        )
+
+    @app.exception_handler(SqlAlchemyTimeoutError)
+    async def _pool_timeout_handler(_: Request, exc: SqlAlchemyTimeoutError) -> JSONResponse:
+        # SQLAlchemy raises this when no pooled connection becomes available
+        # within pool_timeout; it is capacity pressure, not a server bug.
+        logger.warning("db_pool_timeout", error=str(exc))
+        payload = DbPoolTimeoutError()
+        return JSONResponse(
+            status_code=payload.http_status,
+            content=error_payload(
+                code=payload.code,
+                message=payload.message,
+                details=payload.details,
+            ),
         )
 
     @app.exception_handler(RequestValidationError)

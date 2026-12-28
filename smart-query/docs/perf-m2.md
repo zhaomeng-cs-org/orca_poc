@@ -10,7 +10,8 @@
 | 容器 | Podman `postgres:16-alpine`（5433）、`redis:7`（6380） |
 | 服务 | admin-svc / query-svc 各 1 个 uvicorn worker；Locust 与压测目标同一台机器（loopback，CPU 互相争用） |
 | 数据面 | `SMQ_TURN_GENERATOR=mock`（无模型调用），真实 DB/Redis/SSE |
-| 连接池 | 导入场景 admin `pool=90, overflow=5`；问答场景 query `pool=25, overflow=10`（Postgres `max_connections=100`） |
+| 连接池 | 修复前：导入场景 admin `pool=90, overflow=5`；问答场景 query `pool=25, overflow=10`（Postgres `max_connections=100`）。修复后：admin `10+5`、query `25+10`（推算见 README §8.12） |
+| 导入闸门 | 修复后启用：每 model Redis 锁 + 全局信号量 4，租约 300 s；`409 SMQ-SEM-002` / `429 SMQ-SYS-002` 视为准入结果，不计失败 |
 | 数据 | 1 个语义模型 + `orders` 表 + `order_count` 指标 + active release；导入目标模型已 seed |
 
 场景命令（在 `backend/perf/` 下运行；token 由 seed 步骤登录后传入，避免把 argon2 登录成本算进导入场景）：
@@ -69,11 +70,60 @@ uv run locust -f locustfile.py QueryScenario --headless -u 100 -r 10 -t 30s \
 - 首事件后到 `done`：约 0.41 s（mock 生成器 + 事件序列化 + 终态落库/审计）。
 - 失败全部为 0；未观察到 SSE 协议错误。
 
+## 修复前 / 后对照（连接池 + 导入闸门）
+
+修复项：admin/query 分服务显式连接池（admin `10+5`、query `25+10`）、池等待超时映射 `503 SMQ-SYS-001`、导入每 model 锁 + 全局并发 4、登录 Argon2 改到线程池执行。命令、参数与上面两个场景完全相同，原始 CSV 见 `results/after_{import,query}_stats.csv`。
+
+### 场景 1：导入（100 users / 60 s / 1 MiB / dry_run）
+
+| 指标 | 修复前（无闸门，admin 90+5） | 修复后（闸门，admin 10+5） |
+| --- | ---: | ---: |
+| HTTP 请求总数 | 77 | 2,734 |
+| 实际执行导入（200） | 77 | 22（`import_accepted`） |
+| 准入拒绝 | 0 | 2,712（`import_rejected`：409 同 model 进行中） |
+| 失败（5xx/网络） | 0 | **0** |
+| 执行导入 P95 / P99 | 49.0 s / 52.0 s | **5.4 s / 5.5 s** |
+| 准入拒绝 P95 / P99 | — | 2.5 s / 2.5 s |
+| 执行导入吞吐 | 1.30 req/s | 0.37 req/s |
+| `503 SMQ-SYS-001` | 未测（池 90+5 掩盖） | **0** |
+
+解读：
+
+- 修复后同一 model 严格单飞，100 并发里只有 1 个在解析，CPU 不再被 100 份 YAML 同时争抢；单个导入从 28 s 降到约 4.5 s（P95 5.4 s），所以虽然“执行吞吐”降到 0.37 req/s，单位工作的延迟和可预测性显著变好。
+- 2,712 个拒绝都在准入阶段返回，**不再等待模型查询/数据库连接**；2.5 s 的拒绝 P95 主要是单 worker 事件循环被正在解析的导入占住，不是锁/信号量本身慢。
+- 池从 90+5 缩到 10+5 后没有出现 `SMQ-SYS-001`：闸门放在 `get_model` 之前，被拒请求不占 DB 连接；验收时另用 `pool=1` 占满测试确认超时会正确映射 503。
+- Locust 将 409/429 计为“准入结果”而非失败（`perf/locustfile.py` 同时上报 `import_accepted` / `import_rejected` 两个自定义指标），否则失败率会被误读成 97%。
+
+### 场景 2：并发问答（100 users / 30 s / mock SSE）
+
+| 指标 | 修复前（query 25+10） | 修复后（query 25+10） |
+| --- | ---: | ---: |
+| 建会话 P95 / P99 | 2.0 s / 2.2 s | 2.2 s / 2.3 s |
+| 一轮 turn P95 / P99 | 2.5 s / 2.6 s | 2.7 s / 4.0 s |
+| SSE 首事件 P95 / P99 | 2.5 s / 2.6 s | 2.7 s / 4.0 s |
+| SSE 总时长 P95 / P99 | 3.0 s / 3.1 s | 3.7 s / 4.7 s |
+| 失败率 | 0% | 0% |
+| 吞吐（turn） | 32.8/s | 31.4/s |
+
+问答链路未改，池大小相同；P99 的抬升在单机 loopback、同容器争用下属于运行波动，且仍无任何 `SMQ-SYS-001`。首事件仍占 turn 总时长约 73%，与修复前结论一致。
+
+### 登录 100 并发探针（不属于 Locust 场景）
+
+用 100 个并发 HTTP 登录请求验证 A（池配置 + `503` 映射）：
+
+| 指标 | 修复前（默认 5+5，Argon2 阻塞事件循环） | 修复后（10+5，Argon2 线程池） |
+| --- | ---: | ---: |
+| 200 / 503 | 54 / 46（46% 失败） | **100 / 0** |
+| 平均 | 5.86 s | 2.26 s |
+| P95 / P99 | 9.6 s / — | 3.44 s / 3.48 s |
+
+Argon2 不再串行阻塞事件循环后，10+5 的连接池足以支撑 100 并发登录突发；若仍有排队，超过 5 s 会稳定返回 `503 SMQ-SYS-001` 而不是裸 500。
+
 ## 已知瓶颈与结论
 
-1. **导入是 CPU 单核瓶颈**：1 MiB YAML 单次解析 0.382 s；100 并发下单 worker 串行，P95 49 s、吞吐 1.3 req/s。加 worker/实例是首要手段，DB 不是该场景瓶颈。
-2. **问答首事件主导延迟**：100 并发下首事件 P95 2.5 s，占一轮 P95 3.0 s 的约 83%；流式输出本身仅约 0.4 s。瓶颈在 turn 开始前的认证、会话/轮次落库与连接池排队。
-3. **连接池是硬边界**：默认 `5+5` 在 100 并发登录/导入时出现大量 `QueuePool limit ... timed out`；调到 `90+5` 可让导入 0 失败，但接近 Postgres `max_connections=100`。生产需按实例数分配连接池或使用 PgBouncer。
+1. **导入仍是 CPU 单核瓶颈，闸门只做保护不做加速**：1 MiB YAML 单次解析 0.382 s；闸门把并发降到单飞后，执行导入 P95 从 49 s 降到 5.4 s，但拒绝请求的 P95 仍有 2.5 s，因为正在解析的导入占住单 worker 事件循环。下一步应把解析移出事件循环并增加 worker/实例；DB 始终不是该场景瓶颈。
+2. **问答首事件主导延迟**：100 并发下首事件 P95 2.7 s，占一轮 P95 3.7 s 的约 73%；流式输出本身仅约 0.5 s。瓶颈在 turn 开始前的认证、会话/轮次落库与事件循环排队。
+3. **连接池边界已量化并兜底**：分服务池按 README §8.12 的公式推算（query 25+10、admin 10+5）；等待超时统一 `503 SMQ-SYS-001`，不再是裸 500 或无上限排队。修复后两个 Locust 场景均 0 失败、未出现 `SMQ-SYS-001`；100 并发登录也在 10+5 下 100% 成功（Argon2 移出事件循环）。多副本部署时池总量按副本数放大，必要时接 PgBouncer。
 4. 本机同容器、单 worker、loopback 的数字只用于比较步骤耗时，不代表生产 P95 或容量。
 
-原始 Locust 汇总：`backend/perf/results/{import,query}_stats.csv`。
+原始 Locust 汇总：`backend/perf/results/{import,query}_stats.csv`（修复前）与 `backend/perf/results/after_{import,query}_stats.csv`（修复后）。

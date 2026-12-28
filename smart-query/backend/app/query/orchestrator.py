@@ -17,9 +17,12 @@ from dataclasses import dataclass, field
 from string import Template
 from typing import Any
 
+from sqlalchemy.exc import TimeoutError as SqlAlchemyTimeoutError
+
 from app.core.config import Settings
 from app.core.errors import AppError, ErrorCode, SqlExecutionError
 from app.core.logging import get_logger
+from app.models.query import AuditQueryLog
 from app.query.agentscope_runtime import AgentScopeRoleRunner
 from app.query.charting import (
     ChartSuggester,
@@ -36,7 +39,7 @@ from app.query.llm import (
     LlmClient,
     RecordingLlmClient,
 )
-from app.query.semantic_tools import SemanticTools
+from app.query.semantic_tools import SemanticTools, ToolCallBudgetExceededError
 from app.schemas.query import (
     AcceptedEvent,
     ChartSpecEvent,
@@ -152,6 +155,7 @@ class AgentTurnGenerator:
     ) -> None:
         self.settings = settings
         self._chart_suggester_override = chart_suggester
+        self.session_factory = session_factory
         self.llm_client = llm_client or LiteLlmClient(
             api_base=settings.litellm_api_base,
             api_key=(
@@ -195,6 +199,21 @@ class AgentTurnGenerator:
                 {"reason": "llm_call_budget_exceeded", "max_calls": budget},
                 recoverable=False,
             )
+        except ToolCallBudgetExceededError as exc:
+            logger.warning(
+                "turn_tool_budget_exceeded",
+                turn_id=str(ctx.turn_id),
+                max_calls=exc.max_calls,
+            )
+            yield _error(
+                ErrorCode.LLM_BUDGET_EXCEEDED,
+                "Turn exceeded its tool-call budget",
+                {
+                    "reason": "tool_call_budget_exceeded",
+                    "max_calls": exc.max_calls,
+                },
+                recoverable=False,
+            )
         except PromptTemplateMissingError as exc:
             logger.error(
                 "turn_prompt_missing",
@@ -206,6 +225,15 @@ class AgentTurnGenerator:
                 "Release snapshot is missing a required prompt template",
                 {"reason": "prompt_template_missing", "prompt_code": exc.code},
                 recoverable=False,
+            )
+        except SqlAlchemyTimeoutError:
+            logger.warning("turn_db_pool_timeout", turn_id=str(ctx.turn_id))
+            yield _error(
+                ErrorCode.DB_POOL_TIMEOUT,
+                "Database connection pool exhausted",
+                {"reason": "db_pool_timeout", "retryable": True},
+                recoverable=True,
+                suggested_action="retry",
             )
         except AppError as exc:
             yield _error(
@@ -236,7 +264,7 @@ class AgentTurnGenerator:
         prompt = _prompt_template(snapshot, SQL_PROMPT_CODE)
         dialect = _dialect(snapshot)
         tools = SemanticTools(snapshot)
-        toolkit = tools.build_toolkit()
+        toolkit = tools.build_toolkit(max_calls=self.settings.turn_max_tool_calls)
         chart_suggester = self._chart_suggester(runner, snapshot)
         intent = _parse_intent(tools, ctx)
 
@@ -331,6 +359,8 @@ class AgentTurnGenerator:
                     attempt=attempt + 1,
                     code=str(exc.code),
                 )
+                if exc.code == ErrorCode.SQL_FORBIDDEN:
+                    await self._audit_forbidden(ctx, candidate.sql, exc, attempt + 1)
                 continue
 
             executor = None
@@ -352,8 +382,14 @@ class AgentTurnGenerator:
                     attempt=attempt + 1,
                     code=str(exc.code),
                 )
+                if exc.code == ErrorCode.SQL_FORBIDDEN:
+                    await self._audit_forbidden(ctx, candidate.sql, exc, attempt + 1)
                 continue
-            except Exception:
+            except Exception as exc:
+                if isinstance(exc, SqlAlchemyTimeoutError):
+                    # Capacity pressure surfaces as SMQ-SYS-001, not a query
+                    # failure the model should retry.
+                    raise
                 last_error = SqlExecutionError(
                     "SQL execution failed",
                     details={"reason": "execution_failed"},
@@ -398,6 +434,58 @@ class AgentTurnGenerator:
             last_error.details,
             recoverable=False,
         )
+
+    async def _audit_forbidden(
+        self,
+        ctx: TurnContext,
+        sql: str,
+        exc: AppError,
+        attempt: int,
+    ) -> None:
+        """Warn and persist a DP-006 rejection with the SQL and identifier."""
+
+        rule = exc.details.get("rule")
+        location = exc.details.get("location")
+        identifiers = [str(location)] if location else []
+        logger.warning(
+            "turn_sql_forbidden",
+            turn_id=str(ctx.turn_id),
+            attempt=attempt,
+            sql=sql,
+            rule=rule,
+            identifiers=identifiers,
+        )
+        if self.session_factory is None:
+            return
+        detail: dict[str, Any] = {
+            "sql": sql,
+            "rule": rule,
+            "identifiers": identifiers,
+            "message": exc.message,
+            "attempt": attempt,
+            "code": str(exc.code),
+        }
+        try:
+            async with self.session_factory() as session:
+                session.add(
+                    AuditQueryLog(
+                        tenant_id=ctx.tenant_id,
+                        user_id=ctx.user_id,
+                        session_id=ctx.session_id,
+                        turn_id=ctx.turn_id,
+                        action="query.sql_forbidden",
+                        status="denied",
+                        resource_type="sql",
+                        resource_id=str(ctx.turn_id),
+                        detail=detail,
+                    )
+                )
+                await session.commit()
+        except Exception:
+            logger.exception(
+                "turn_sql_forbidden_audit_failed",
+                turn_id=str(ctx.turn_id),
+            )
 
     def _chart_suggester(
         self,
