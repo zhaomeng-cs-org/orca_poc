@@ -520,17 +520,35 @@ async def test_concurrent_first_publish_reports_real_current(
     admin_client: AsyncClient,
     admin_app: FastAPI,
     admin_token: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A target with no history still names the winning release in the 409.
 
-    On a first activation the loser read no current row before the race, so it
-    must re-read the winner instead of reporting current_release_id as null.
+    A barrier is placed immediately after the gates run, i.e. right before
+    activate() reads and inserts the activation, so both requests enter the
+    critical section together rather than merely starting together. Every round
+    uses a fresh target and must produce exactly one 409, so the no-history
+    sub-case is exercised ten times rather than once.
     """
-    headers = auth_header(admin_token)
-    await _me(admin_client, headers)
+    from app.services import release as release_service
 
-    conflict_rounds = 0
-    for _ in range(15):
+    headers = auth_header(admin_token)
+    me = await _me(admin_client, headers)
+    tenant_id = me["tenant"]["id"]
+
+    original_run_gates = release_service._run_gates
+    gate: list[asyncio.Barrier | None] = [None]
+
+    async def run_gates_then_align(*args: Any, **kwargs: Any) -> Any:
+        result = await original_run_gates(*args, **kwargs)
+        barrier = gate[0]
+        if barrier is not None:
+            await barrier.wait()
+        return result
+
+    monkeypatch.setattr(release_service, "_run_gates", run_gates_then_align)
+
+    for round_index in range(10):
         user_id = await create_user(
             admin_app,
             email=f"race_{uuid.uuid4().hex[:8]}@example.com",
@@ -546,41 +564,65 @@ async def test_concurrent_first_publish_reports_real_current(
                 headers=headers,
             )
 
+        gate[0] = asyncio.Barrier(2)
         responses = await asyncio.gather(*(publish(release["id"]) for release in releases))
+        gate[0] = None
         statuses = [response.status_code for response in responses]
         assert 500 not in statuses, [response.text for response in responses]
-        for index, response in enumerate(responses):
-            assert response.status_code in {200, 409}, response.text
-            if response.status_code == 409:
-                winners = [r for r in responses if r.status_code == 200]
-                assert len(winners) == 1, [r.text for r in responses]
-                winner = winners[0]
-                error = response.json()["error"]
-                assert error["code"] == "SMQ-REL-004"
-                conflict_on = error["details"]["conflict_on"]
-                assert conflict_on["target_type"] == "user"
-                assert conflict_on["target_key"] == target_key
-                assert conflict_on["release_id"] == releases[index]["release_id"]
-                # Re-read after the lost race, so never null on a first publish.
-                assert conflict_on["current_release_id"] == winner.json()["release"]["release_id"]
-                conflict_rounds += 1
-        if conflict_rounds:
-            break
-    assert conflict_rounds >= 1
+        assert statuses.count(200) == 1, [
+            round_index,
+            [response.text for response in responses],
+        ]
+        assert statuses.count(409) == 1, [
+            round_index,
+            [response.text for response in responses],
+        ]
+        loser_index = statuses.index(409)
+        winner = responses[1 - loser_index]
+        error = responses[loser_index].json()["error"]
+        assert error["code"] == "SMQ-REL-004"
+        assert error["details"]["suggested_action"].strip()
+        conflict_on = error["details"]["conflict_on"]
+        assert conflict_on["target_type"] == "user"
+        assert conflict_on["target_key"] == target_key
+        assert conflict_on["release_id"] == releases[loser_index]["release_id"]
+        # Re-read after the lost race, so never null on a first publish.
+        assert conflict_on["current_release_id"] == winner.json()["release"]["release_id"]
+        assert await _current_activation_count(admin_app, tenant_id, "user", target_key) == 1
 
 
 async def test_concurrent_rollback_same_target_never_returns_500(
     admin_client: AsyncClient,
     admin_app: FastAPI,
     admin_token: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Concurrent rollback of the current release: either 200 or 409."""
+    """Concurrent rollback of the current release: exactly one 200 and one 409.
+
+    The barrier sits right after the target is resolved and before the current
+    activation is read, so both rollbacks race on the same row. Every round
+    asserts the loser reports the rollback target as the re-read current and the
+    database still holds one current activation.
+    """
+    from app.services import release as release_service
+
     headers = auth_header(admin_token)
     me = await _me(admin_client, headers)
     tenant_id = me["tenant"]["id"]
 
-    conflict_rounds = 0
-    for _ in range(10):
+    original_resolve_target = release_service._resolve_target
+    gate: list[asyncio.Barrier | None] = [None]
+
+    async def resolve_then_align(*args: Any, **kwargs: Any) -> Any:
+        resolved = await original_resolve_target(*args, **kwargs)
+        barrier = gate[0]
+        if barrier is not None:
+            await barrier.wait()
+        return resolved
+
+    monkeypatch.setattr(release_service, "_resolve_target", resolve_then_align)
+
+    for round_index in range(10):
         old_release = await _create_release(admin_client, headers, [])
         current_release = await _create_release(admin_client, headers, [])
         for release in (old_release, current_release):
@@ -596,22 +638,26 @@ async def test_concurrent_rollback_same_target_never_returns_500(
                 headers=headers,
             )
 
+        gate[0] = asyncio.Barrier(2)
         responses = await asyncio.gather(rollback(), rollback())
+        gate[0] = None
         statuses = [response.status_code for response in responses]
         assert 500 not in statuses, [response.text for response in responses]
-        for response in responses:
-            assert response.status_code in {200, 409}, response.text
-            if response.status_code == 409:
-                error = response.json()["error"]
-                assert error["code"] == "SMQ-REL-004"
-                conflict_on = error["details"]["conflict_on"]
-                assert conflict_on["target_type"] == "tenant"
-                assert conflict_on["target_key"] == tenant_id
-                assert conflict_on["release_id"] == old_release["release_id"]
-                # Re-read at conflict time: the winner already rolled back.
-                assert conflict_on["current_release_id"] == old_release["release_id"]
-                assert isinstance(error["details"]["suggested_action"], str)
-                assert error["details"]["suggested_action"].strip()
-                conflict_rounds += 1
+        assert statuses.count(200) == 1, [
+            round_index,
+            [response.text for response in responses],
+        ]
+        assert statuses.count(409) == 1, [
+            round_index,
+            [response.text for response in responses],
+        ]
+        error = responses[statuses.index(409)].json()["error"]
+        assert error["code"] == "SMQ-REL-004"
+        assert error["details"]["suggested_action"].strip()
+        conflict_on = error["details"]["conflict_on"]
+        assert conflict_on["target_type"] == "tenant"
+        assert conflict_on["target_key"] == tenant_id
+        assert conflict_on["release_id"] == old_release["release_id"]
+        # Re-read at conflict time: the winner already rolled back.
+        assert conflict_on["current_release_id"] == old_release["release_id"]
         assert await _current_activation_count(admin_app, tenant_id, "tenant", tenant_id) == 1
-    assert conflict_rounds >= 1
