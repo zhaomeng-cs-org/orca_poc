@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -15,6 +16,7 @@ from app.core.config import Settings
 from app.core.errors import (
     AppError,
     DatasourceConflictError,
+    DatasourceTimeoutError,
     ErrorCode,
     NotFoundError,
 )
@@ -162,9 +164,19 @@ async def delete_datasource(session: AsyncSession, datasource: Datasource) -> No
 
 async def _probe(target: DatasourceTarget, settings: Settings) -> ProbeResult:
     adapter = create_adapter(target, settings)
-    try:
+
+    async def _connect_and_probe() -> ProbeResult:
         await adapter.connect()
         return await adapter.probe_readonly()
+
+    try:
+        return await asyncio.wait_for(
+            _connect_and_probe(), timeout=settings.datasource_probe_timeout_seconds
+        )
+    except TimeoutError:
+        raise DatasourceTimeoutError(
+            details={"dialect": target.dialect, "reason": "probe_timeout"}
+        ) from None
     finally:
         await adapter.close()
 

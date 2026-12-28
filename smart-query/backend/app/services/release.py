@@ -82,6 +82,31 @@ _GATE_BY_SEMANTIC_CODE = {
     "metric_calibre_required": "gate_4",
 }
 
+# Stable gate identifiers and human-readable names, in publish order.
+GATE_DEFINITIONS: tuple[tuple[str, str], ...] = (
+    ("gate_1", "semantic_integrity"),
+    ("gate_2", "datasource_readonly_probe"),
+    ("gate_3", "pii_masking"),
+    ("gate_4", "metric_governance"),
+    ("gate_5", "activation_target"),
+)
+
+
+def _gate_summary(
+    errors: list[dict[str, str]], warnings: list[dict[str, str]]
+) -> list[dict[str, object]]:
+    """Per-gate pass/fail so callers can tell "checked and passed" from "skipped"."""
+    return [
+        {
+            "gate": gate,
+            "name": name,
+            "status": "fail" if any(item["rule"] == gate for item in errors) else "pass",
+            "error_count": sum(1 for item in errors if item["rule"] == gate),
+            "warning_count": sum(1 for item in warnings if item["rule"] == gate),
+        }
+        for gate, name in GATE_DEFINITIONS
+    ]
+
 
 @dataclass(frozen=True, slots=True)
 class ReleasePage:
@@ -606,7 +631,7 @@ async def _run_gates(
     target_type: str,
     target_key: str | None,
     settings: Settings,
-) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+) -> tuple[list[dict[str, str]], list[dict[str, str]], list[dict[str, object]]]:
     errors: list[dict[str, str]] = []
     warnings: list[dict[str, str]] = []
     resolved = await _resolve_target(session, tenant_id, target_type, target_key)
@@ -616,7 +641,7 @@ async def _run_gates(
         )
     await _gate_semantic(session, tenant_id, release.snapshot, errors, warnings)
     await _gate_datasources(session, tenant_id, release.snapshot, settings, errors, warnings)
-    return errors, warnings
+    return errors, warnings, _gate_summary(errors, warnings)
 
 
 # --------------------------------------------------------------------------
@@ -682,7 +707,7 @@ async def publish_release(
     settings: Settings,
     *,
     actor_id: uuid.UUID | None,
-) -> tuple[Release, ReleaseActivation, list[dict[str, str]]]:
+) -> tuple[Release, ReleaseActivation, list[dict[str, str]], list[dict[str, object]]]:
     if release.status != "draft":
         raise ReleaseStateError(
             "Only draft releases can be published",
@@ -692,7 +717,7 @@ async def publish_release(
     canonical_key = payload.target_key or ""
     if isinstance(resolved, tuple):
         _, canonical_key = resolved
-    errors, warnings = await _run_gates(
+    errors, warnings, gates = await _run_gates(
         session,
         tenant_id,
         release,
@@ -703,7 +728,7 @@ async def publish_release(
     if errors:
         raise ReleaseGateError(
             "Release gate check failed",
-            details={"errors": errors, "warnings": warnings},
+            details={"errors": errors, "warnings": warnings, "gates": gates},
         )
     release.status = "published"
     release.published_at = datetime.now(UTC)
@@ -725,7 +750,7 @@ async def publish_release(
         target_type=payload.target_type,
         target_key=canonical_key,
     )
-    return release, activation, warnings
+    return release, activation, warnings, gates
 
 
 async def active_activation(

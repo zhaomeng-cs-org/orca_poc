@@ -74,10 +74,21 @@ class ActivationRead(BaseModel):
     created_at: datetime
 
 
+class GateSummary(BaseModel):
+    """Per-gate outcome so callers can tell a pass from an unchecked gate."""
+
+    gate: str
+    name: str
+    status: Literal["pass", "fail"]
+    error_count: int
+    warning_count: int
+
+
 class ReleasePublishResult(BaseModel):
     release: ReleaseRead
     activation: ActivationRead
     warnings: list[dict[str, str]] = Field(default_factory=list)
+    gates: list[GateSummary] = Field(default_factory=list)
 
 
 class RollbackTarget(_Base):
