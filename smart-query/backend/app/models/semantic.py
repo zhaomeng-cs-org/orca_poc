@@ -76,10 +76,6 @@ class SemanticModel(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
     schema_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
     version: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
     status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="draft")
-    # Legacy 0002 payload; kept so existing rows survive migration 0007.
-    config: Mapped[dict[str, Any]] = mapped_column(
-        JSONB, nullable=False, server_default=text("'{}'::jsonb")
-    )
 
 
 class SemanticTable(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
@@ -101,11 +97,6 @@ class SemanticTable(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
     )
     is_visible: Mapped[bool] = mapped_column(nullable=False, server_default=text("true"))
     tenant_filter_column: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    # Legacy 0002 fields, retained for data compatibility.
-    physical_schema: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    config: Mapped[dict[str, Any]] = mapped_column(
-        JSONB, nullable=False, server_default=text("'{}'::jsonb")
-    )
 
 
 class SemanticColumn(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
@@ -141,12 +132,6 @@ class SemanticColumn(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
     synonyms: Mapped[list[str]] = mapped_column(
         ARRAY(String(128)), nullable=False, server_default=text("'{}'::varchar[]")
     )
-    # Legacy 0002 flags, retained for data compatibility.
-    is_dimension: Mapped[bool] = mapped_column(nullable=False, server_default=text("false"))
-    is_measure: Mapped[bool] = mapped_column(nullable=False, server_default=text("false"))
-    config: Mapped[dict[str, Any]] = mapped_column(
-        JSONB, nullable=False, server_default=text("'{}'::jsonb")
-    )
 
 
 class Metric(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
@@ -181,14 +166,9 @@ class Metric(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
     parent_metric_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, ForeignKey("cp_metric.id", ondelete="SET NULL"), nullable=True, index=True
     )
-    # Legacy 0002 fields, retained for data compatibility.
+    # Legacy display text/type retained; no M1 equivalent.
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     metric_type: Mapped[str] = mapped_column(String(32), nullable=False, server_default="atomic")
-    format: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    unit: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    config: Mapped[dict[str, Any]] = mapped_column(
-        JSONB, nullable=False, server_default=text("'{}'::jsonb")
-    )
 
 
 class MetricDimension(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):

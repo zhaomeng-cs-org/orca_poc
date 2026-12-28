@@ -38,6 +38,8 @@ class ErrorCode(StrEnum):
     VALIDATION_FAILED = "SMQ-COMMON-422"
     NOT_FOUND = "SMQ-COMMON-404"
     METHOD_NOT_ALLOWED = "SMQ-COMMON-405"
+    PAYLOAD_TOO_LARGE = "SMQ-COMMON-413"
+    UNSUPPORTED_MEDIA_TYPE = "SMQ-COMMON-415"
     SERVICE_UNAVAILABLE = "SMQ-COMMON-503"
     # auth (token lifecycle)
     INVALID_CREDENTIALS = "SMQ-AUTH-001"
@@ -154,6 +156,18 @@ class ServiceUnavailableError(AppError):
     code = ErrorCode.SERVICE_UNAVAILABLE
     http_status = status.HTTP_503_SERVICE_UNAVAILABLE
     default_message = "Service temporarily unavailable"
+
+
+class PayloadTooLargeError(AppError):
+    code = ErrorCode.PAYLOAD_TOO_LARGE
+    http_status = status.HTTP_413_CONTENT_TOO_LARGE
+    default_message = "Uploaded file is too large"
+
+
+class UnsupportedMediaTypeError(AppError):
+    code = ErrorCode.UNSUPPORTED_MEDIA_TYPE
+    http_status = status.HTTP_415_UNSUPPORTED_MEDIA_TYPE
+    default_message = "Unsupported request content type"
 
 
 class DatasourceConnectionError(AppError):
