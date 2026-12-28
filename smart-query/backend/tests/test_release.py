@@ -516,6 +516,59 @@ async def test_concurrent_publish_same_target_never_returns_500(
     assert conflict_rounds >= 1
 
 
+async def test_concurrent_first_publish_reports_real_current(
+    admin_client: AsyncClient,
+    admin_app: FastAPI,
+    admin_token: str,
+) -> None:
+    """A target with no history still names the winning release in the 409.
+
+    On a first activation the loser read no current row before the race, so it
+    must re-read the winner instead of reporting current_release_id as null.
+    """
+    headers = auth_header(admin_token)
+    await _me(admin_client, headers)
+
+    conflict_rounds = 0
+    for _ in range(15):
+        user_id = await create_user(
+            admin_app,
+            email=f"race_{uuid.uuid4().hex[:8]}@example.com",
+            password="Passw0rd!",
+        )
+        target_key = str(user_id)
+        releases = [await _create_release(admin_client, headers, []) for _ in range(2)]
+
+        async def publish(release_id: str, key: str = target_key) -> Any:
+            return await admin_client.post(
+                f"/api/v1/admin/releases/{release_id}/publish",
+                json={"target_type": "user", "target_key": key},
+                headers=headers,
+            )
+
+        responses = await asyncio.gather(*(publish(release["id"]) for release in releases))
+        statuses = [response.status_code for response in responses]
+        assert 500 not in statuses, [response.text for response in responses]
+        for index, response in enumerate(responses):
+            assert response.status_code in {200, 409}, response.text
+            if response.status_code == 409:
+                winners = [r for r in responses if r.status_code == 200]
+                assert len(winners) == 1, [r.text for r in responses]
+                winner = winners[0]
+                error = response.json()["error"]
+                assert error["code"] == "SMQ-REL-004"
+                conflict_on = error["details"]["conflict_on"]
+                assert conflict_on["target_type"] == "user"
+                assert conflict_on["target_key"] == target_key
+                assert conflict_on["release_id"] == releases[index]["release_id"]
+                # Re-read after the lost race, so never null on a first publish.
+                assert conflict_on["current_release_id"] == winner.json()["release"]["release_id"]
+                conflict_rounds += 1
+        if conflict_rounds:
+            break
+    assert conflict_rounds >= 1
+
+
 async def test_concurrent_rollback_same_target_never_returns_500(
     admin_client: AsyncClient,
     admin_app: FastAPI,
@@ -555,7 +608,8 @@ async def test_concurrent_rollback_same_target_never_returns_500(
                 assert conflict_on["target_type"] == "tenant"
                 assert conflict_on["target_key"] == tenant_id
                 assert conflict_on["release_id"] == old_release["release_id"]
-                assert conflict_on["current_release_id"] == current_release["release_id"]
+                # Re-read at conflict time: the winner already rolled back.
+                assert conflict_on["current_release_id"] == old_release["release_id"]
                 assert isinstance(error["details"]["suggested_action"], str)
                 assert error["details"]["suggested_action"].strip()
                 conflict_rounds += 1
