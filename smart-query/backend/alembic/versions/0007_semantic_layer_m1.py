@@ -14,9 +14,13 @@ to the M1 field draft:
 * new ``cp_metric_dimension``;
 * synonym uniqueness moves to ``(target_type, target_id, term)``.
 
-Legacy 0002 columns (``config``, physical names, dimension/measure flags) are
-kept so no existing data is dropped.  All FK cascades follow the draft: model
-deletes tables/columns/metrics, metric/column deletes dimensions.
+Legacy 0002 payload columns are migrated where M1 has an equivalent and then
+dropped: model ``config.schema_name`` and an unambiguous table
+``physical_schema`` move to ``cp_semantic_model.schema_name``;
+metric ``unit``/``format`` move to ``format_config``; column
+``is_dimension``/``is_measure`` feed ``semantic_type``. No legacy column is
+kept alongside its replacement. Downgrade recreates the dropped columns but
+cannot restore their values.
 
 Revision ID: 0007
 Revises: 0006
@@ -68,7 +72,10 @@ def upgrade() -> None:
 
     # -- semantic table -----------------------------------------------------
     op.alter_column(
-        "cp_semantic_table", "semantic_model_id", new_column_name="model_id", existing_type=sa.Uuid()
+        "cp_semantic_table",
+        "semantic_model_id",
+        new_column_name="model_id",
+        existing_type=sa.Uuid(),
     )
     op.alter_column(
         "cp_semantic_table", "name", new_column_name="business_name", existing_type=sa.String(128)
@@ -94,9 +101,7 @@ def upgrade() -> None:
     )
     op.add_column(
         "cp_semantic_table",
-        sa.Column(
-            "is_visible", sa.Boolean(), server_default=sa.text("true"), nullable=False
-        ),
+        sa.Column("is_visible", sa.Boolean(), server_default=sa.text("true"), nullable=False),
     )
     op.add_column(
         "cp_semantic_table",
@@ -110,7 +115,9 @@ def upgrade() -> None:
         "cp_semantic_table",
         ["model_id", "table_name"],
     )
-    op.execute("ALTER INDEX ix_cp_semantic_table_semantic_model_id RENAME TO ix_cp_semantic_table_model_id")
+    op.execute(
+        "ALTER INDEX ix_cp_semantic_table_semantic_model_id RENAME TO ix_cp_semantic_table_model_id"
+    )
     op.execute(
         "ALTER TABLE cp_semantic_table RENAME CONSTRAINT "
         "fk_cp_semantic_table_semantic_model_id_cp_semantic_model TO "
@@ -138,9 +145,7 @@ def upgrade() -> None:
     )
     op.add_column(
         "cp_semantic_column",
-        sa.Column(
-            "is_filterable", sa.Boolean(), server_default=sa.text("true"), nullable=False
-        ),
+        sa.Column("is_filterable", sa.Boolean(), server_default=sa.text("true"), nullable=False),
     )
     op.add_column(
         "cp_semantic_column",
@@ -176,9 +181,7 @@ def upgrade() -> None:
         END
         """
     )
-    op.alter_column(
-        "cp_semantic_column", "semantic_type", nullable=False, server_default="text"
-    )
+    op.alter_column("cp_semantic_column", "semantic_type", nullable=False, server_default="text")
     op.create_check_constraint(
         op.f("ck_cp_semantic_column_semantic_type"),
         "cp_semantic_column",
@@ -210,7 +213,9 @@ def upgrade() -> None:
     op.alter_column(
         "cp_metric", "semantic_model_id", new_column_name="model_id", existing_type=sa.Uuid()
     )
-    op.alter_column("cp_metric", "expression", new_column_name="expression_sql", existing_type=sa.Text())
+    op.alter_column(
+        "cp_metric", "expression", new_column_name="expression_sql", existing_type=sa.Text()
+    )
     op.add_column("cp_metric", sa.Column("time_column", sa.String(length=255), nullable=True))
     op.add_column(
         "cp_metric",
@@ -279,9 +284,7 @@ def upgrade() -> None:
         "cp_metric_dimension",
         sa.Column("metric_id", sa.Uuid(), nullable=False),
         sa.Column("column_id", sa.Uuid(), nullable=False),
-        sa.Column(
-            "is_default", sa.Boolean(), server_default=sa.text("false"), nullable=False
-        ),
+        sa.Column("is_default", sa.Boolean(), server_default=sa.text("false"), nullable=False),
         sa.Column("id", sa.Uuid(), nullable=False),
         sa.Column("tenant_id", sa.Uuid(), nullable=False),
         sa.Column(
@@ -354,6 +357,42 @@ def upgrade() -> None:
         ["target_type", "target_id", "term"],
     )
 
+    # -- legacy 0002 payload cleanup ---------------------------------------
+    # A table's physical schema is only meaningful at model level; migrate it
+    # when every table in the model agrees and the model has no schema yet.
+    op.execute(
+        """
+        UPDATE cp_semantic_model AS m
+        SET schema_name = picked.physical_schema
+        FROM (
+            SELECT model_id, MIN(physical_schema) AS physical_schema
+            FROM cp_semantic_table
+            WHERE physical_schema IS NOT NULL AND physical_schema <> ''
+            GROUP BY model_id
+            HAVING COUNT(DISTINCT physical_schema) = 1
+        ) AS picked
+        WHERE m.id = picked.model_id AND m.schema_name IS NULL
+        """
+    )
+    op.execute(
+        """
+        UPDATE cp_metric
+        SET format_config = jsonb_strip_nulls(
+            jsonb_build_object('legacy_format', format, 'unit', unit)
+        ) || format_config
+        WHERE format IS NOT NULL OR unit IS NOT NULL
+        """
+    )
+    op.drop_column("cp_semantic_model", "config")
+    op.drop_column("cp_semantic_table", "physical_schema")
+    op.drop_column("cp_semantic_table", "config")
+    op.drop_column("cp_semantic_column", "is_dimension")
+    op.drop_column("cp_semantic_column", "is_measure")
+    op.drop_column("cp_semantic_column", "config")
+    op.drop_column("cp_metric", "format")
+    op.drop_column("cp_metric", "unit")
+    op.drop_column("cp_metric", "config")
+
 
 def downgrade() -> None:
     # -- synonym ------------------------------------------------------------
@@ -404,7 +443,9 @@ def downgrade() -> None:
     op.drop_column("cp_metric", "synonyms")
     op.drop_column("cp_metric", "format_config")
     op.drop_column("cp_metric", "time_column")
-    op.alter_column("cp_metric", "expression_sql", new_column_name="expression", existing_type=sa.Text())
+    op.alter_column(
+        "cp_metric", "expression_sql", new_column_name="expression", existing_type=sa.Text()
+    )
     op.alter_column(
         "cp_metric", "model_id", new_column_name="semantic_model_id", existing_type=sa.Uuid()
     )
@@ -448,7 +489,10 @@ def downgrade() -> None:
         existing_type=sa.String(128),
     )
     op.alter_column(
-        "cp_semantic_column", "table_id", new_column_name="semantic_table_id", existing_type=sa.Uuid()
+        "cp_semantic_column",
+        "table_id",
+        new_column_name="semantic_table_id",
+        existing_type=sa.Uuid(),
     )
 
     # -- semantic table -----------------------------------------------------
@@ -457,7 +501,9 @@ def downgrade() -> None:
         "fk_cp_semantic_table_model_id_cp_semantic_model TO "
         "fk_cp_semantic_table_semantic_model_id_cp_semantic_model"
     )
-    op.execute("ALTER INDEX ix_cp_semantic_table_model_id RENAME TO ix_cp_semantic_table_semantic_model_id")
+    op.execute(
+        "ALTER INDEX ix_cp_semantic_table_model_id RENAME TO ix_cp_semantic_table_semantic_model_id"
+    )
     op.drop_constraint(
         op.f("uq_cp_semantic_table_model_id_table_name"), "cp_semantic_table", type_="unique"
     )
@@ -483,7 +529,10 @@ def downgrade() -> None:
         "cp_semantic_table", "business_name", new_column_name="name", existing_type=sa.String(128)
     )
     op.alter_column(
-        "cp_semantic_table", "model_id", new_column_name="semantic_model_id", existing_type=sa.Uuid()
+        "cp_semantic_table",
+        "model_id",
+        new_column_name="semantic_model_id",
+        existing_type=sa.Uuid(),
     )
 
     # -- semantic model -----------------------------------------------------
@@ -491,3 +540,54 @@ def downgrade() -> None:
     op.drop_constraint(op.f("ck_cp_semantic_model_dialect"), "cp_semantic_model", type_="check")
     op.drop_column("cp_semantic_model", "schema_name")
     op.drop_column("cp_semantic_model", "dialect")
+
+    # -- restore legacy 0002 columns (structure only; values are not kept) ---
+    op.add_column(
+        "cp_semantic_model",
+        sa.Column(
+            "config",
+            postgresql.JSONB(astext_type=sa.Text()),
+            server_default=sa.text("'{}'::jsonb"),
+            nullable=False,
+        ),
+    )
+    op.add_column(
+        "cp_semantic_table", sa.Column("physical_schema", sa.String(length=128), nullable=True)
+    )
+    op.add_column(
+        "cp_semantic_table",
+        sa.Column(
+            "config",
+            postgresql.JSONB(astext_type=sa.Text()),
+            server_default=sa.text("'{}'::jsonb"),
+            nullable=False,
+        ),
+    )
+    op.add_column(
+        "cp_semantic_column",
+        sa.Column("is_dimension", sa.Boolean(), server_default=sa.text("false"), nullable=False),
+    )
+    op.add_column(
+        "cp_semantic_column",
+        sa.Column("is_measure", sa.Boolean(), server_default=sa.text("false"), nullable=False),
+    )
+    op.add_column(
+        "cp_semantic_column",
+        sa.Column(
+            "config",
+            postgresql.JSONB(astext_type=sa.Text()),
+            server_default=sa.text("'{}'::jsonb"),
+            nullable=False,
+        ),
+    )
+    op.add_column("cp_metric", sa.Column("format", sa.String(length=64), nullable=True))
+    op.add_column("cp_metric", sa.Column("unit", sa.String(length=32), nullable=True))
+    op.add_column(
+        "cp_metric",
+        sa.Column(
+            "config",
+            postgresql.JSONB(astext_type=sa.Text()),
+            server_default=sa.text("'{}'::jsonb"),
+            nullable=False,
+        ),
+    )

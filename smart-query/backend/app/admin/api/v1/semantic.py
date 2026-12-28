@@ -3,13 +3,22 @@
 from __future__ import annotations
 
 import uuid
-from typing import Annotated
+from pathlib import Path
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Query, Response, status
+from fastapi import APIRouter, Depends, Query, Request, Response, status
+from fastapi.exceptions import RequestValidationError
+from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.datastructures import UploadFile
 
 from app.core.db import get_session
-from app.core.errors import ForbiddenError
+from app.core.errors import (
+    ForbiddenError,
+    PayloadTooLargeError,
+    SemanticImportError,
+    UnsupportedMediaTypeError,
+)
 from app.core.rbac import Principal, get_current_principal, require_permission
 from app.schemas.common import ERROR_RESPONSES
 from app.schemas.semantic import (
@@ -40,9 +49,27 @@ from app.schemas.semantic import (
     ValidationResponse,
 )
 from app.services import semantic as service
-from app.services.semantic_import import import_semantic
+from app.services.semantic_import import (
+    COLUMN_HEADERS,
+    METRIC_HEADERS,
+    TABLE_HEADERS,
+    import_semantic,
+)
 
 router = APIRouter(tags=["semantic"])
+
+MAX_IMPORT_BYTES = 5 * 1024 * 1024
+_IMPORT_SUFFIXES = {".yaml", ".yml", ".csv"}
+_CSV_HEADERS = {
+    TABLE_HEADERS: "tables",
+    COLUMN_HEADERS: "columns",
+    METRIC_HEADERS: "metrics",
+}
+_EMPTY_CSV = {
+    "tables": ",".join(TABLE_HEADERS),
+    "columns": ",".join(COLUMN_HEADERS),
+    "metrics": ",".join(METRIC_HEADERS),
+}
 
 SemanticRead = Annotated[Principal, Depends(require_permission("semantic:read"))]
 SemanticWrite = Annotated[Principal, Depends(require_permission("semantic:write"))]
@@ -495,6 +522,196 @@ async def delete_synonym(
 # --------------------------------------------------------------------------
 # import / validate / graph
 # --------------------------------------------------------------------------
+def _suffix_of(upload: UploadFile) -> str:
+    return Path(upload.filename or "").suffix.lower()
+
+
+def _form_bool(value: Any) -> bool:
+    if value is None or value == "":
+        return True
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in {"true", "1", "yes"}:
+            return True
+        if text in {"false", "0", "no"}:
+            return False
+    raise SemanticImportError(
+        "dry_run must be a boolean",
+        details={
+            "errors": [
+                {
+                    "code": "invalid_boolean",
+                    "path": "dry_run",
+                    "message": f"{value!r} is not a boolean",
+                    "severity": "error",
+                }
+            ]
+        },
+    )
+
+
+async def _read_upload(upload: UploadFile) -> str:
+    # Reject from the reported size before touching the body; otherwise stop
+    # after limit+1 bytes instead of buffering an arbitrarily large upload.
+    if upload.size is not None and upload.size > MAX_IMPORT_BYTES:
+        raise PayloadTooLargeError(
+            f"Import file exceeds {MAX_IMPORT_BYTES} bytes",
+            details={"max_bytes": MAX_IMPORT_BYTES, "size": upload.size},
+        )
+    chunks = bytearray()
+    while True:
+        chunk = await upload.read(64 * 1024)
+        if not chunk:
+            break
+        chunks.extend(chunk)
+        if len(chunks) > MAX_IMPORT_BYTES:
+            raise PayloadTooLargeError(
+                f"Import file exceeds {MAX_IMPORT_BYTES} bytes",
+                details={"max_bytes": MAX_IMPORT_BYTES},
+            )
+    try:
+        return bytes(chunks).decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise SemanticImportError(
+            "Import file must be UTF-8",
+            details={
+                "errors": [
+                    {
+                        "code": "invalid_encoding",
+                        "path": upload.filename or "file",
+                        "message": "file is not valid UTF-8",
+                        "severity": "error",
+                    }
+                ]
+            },
+        ) from None
+
+
+def _csv_kind(content: str) -> str:
+    first_line = content.splitlines()[0] if content.splitlines() else ""
+    headers = tuple(part.strip() for part in first_line.split(","))
+    kind = _CSV_HEADERS.get(headers)
+    if kind is None:
+        raise SemanticImportError(
+            "CSV file headers are not recognised",
+            details={
+                "errors": [
+                    {
+                        "code": "invalid_headers",
+                        "path": "file",
+                        "message": "expected tables.csv, columns.csv or metrics.csv headers",
+                        "severity": "error",
+                    }
+                ]
+            },
+        )
+    return kind
+
+
+async def _multipart_payload(request: Request) -> ImportRequest:
+    form = await request.form()
+    dry_run = _form_bool(form.get("dry_run"))
+    file = form.get("file")
+    named: dict[str, UploadFile] = {}
+    for field in ("tables", "columns", "metrics"):
+        part = form.get(field)
+        if isinstance(part, UploadFile):
+            named[field] = part
+
+    if file is not None and not isinstance(file, UploadFile):
+        file = None
+    if file is None and not named:
+        raise SemanticImportError(
+            "Import file is required",
+            details={
+                "errors": [
+                    {
+                        "code": "missing_file",
+                        "path": "file",
+                        "message": "a .yaml/.yml/.csv file is required",
+                        "severity": "error",
+                    }
+                ]
+            },
+        )
+
+    if isinstance(file, UploadFile):
+        suffix = _suffix_of(file)
+        if suffix not in _IMPORT_SUFFIXES:
+            raise SemanticImportError(
+                "Unsupported import file extension",
+                details={
+                    "errors": [
+                        {
+                            "code": "unsupported_file_type",
+                            "path": file.filename or "file",
+                            "message": "only .yaml, .yml and .csv are accepted",
+                            "severity": "error",
+                        }
+                    ]
+                },
+            )
+        text = await _read_upload(file)
+        if suffix in {".yaml", ".yml"}:
+            if named:
+                raise SemanticImportError(
+                    "YAML import does not accept CSV parts",
+                    details={
+                        "errors": [
+                            {
+                                "code": "mixed_import",
+                                "path": file.filename or "file",
+                                "message": "upload either one YAML file or CSV parts",
+                                "severity": "error",
+                            }
+                        ]
+                    },
+                )
+            return ImportRequest(format="yaml", content=text, dry_run=dry_run)
+        parts = {_csv_kind(text): text}
+    else:
+        parts = {}
+
+    for field, upload in named.items():
+        if _suffix_of(upload) != ".csv":
+            raise SemanticImportError(
+                "Unsupported CSV part extension",
+                details={
+                    "errors": [
+                        {
+                            "code": "unsupported_file_type",
+                            "path": upload.filename or field,
+                            "message": f"{field} must be a .csv file",
+                            "severity": "error",
+                        }
+                    ]
+                },
+            )
+        parts[field] = await _read_upload(upload)
+
+    return ImportRequest(
+        format="csv",
+        dry_run=dry_run,
+        tables=parts.get("tables", _EMPTY_CSV["tables"]),
+        columns=parts.get("columns", _EMPTY_CSV["columns"]),
+        metrics=parts.get("metrics", _EMPTY_CSV["metrics"]),
+    )
+
+
+async def _import_payload(request: Request) -> ImportRequest:
+    media_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    if media_type == "application/json":
+        try:
+            return ImportRequest.model_validate_json(await request.body())
+        except ValidationError as exc:
+            raise RequestValidationError(exc.errors()) from None
+    if media_type == "multipart/form-data":
+        return await _multipart_payload(request)
+    raise UnsupportedMediaTypeError(
+        details={"supported": ["application/json", "multipart/form-data"]}
+    )
+
+
 @router.post(
     "/semantic-models/{model_id}/import",
     response_model=ImportResponse,
@@ -502,10 +719,11 @@ async def delete_synonym(
 )
 async def import_model(
     model_id: uuid.UUID,
-    payload: ImportRequest,
+    request: Request,
     principal: SemanticWrite,
     session: SessionDep,
 ) -> ImportResponse:
+    payload = await _import_payload(request)
     model = await service.get_model(session, principal.tenant_id, model_id)
     return await import_semantic(session, principal.tenant_id, model, payload)
 

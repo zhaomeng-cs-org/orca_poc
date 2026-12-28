@@ -6,11 +6,12 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from httpx import AsyncClient
+from httpx import AsyncClient, Response
 
 from tests.conftest import auth_header
 
 FIXTURES = Path(__file__).parent / "fixtures"
+MAX_IMPORT_BYTES = 5 * 1024 * 1024
 
 
 def _yaml(datasource_code: str, *, comment: str = "订单事实表") -> dict[str, Any]:
@@ -18,6 +19,11 @@ def _yaml(datasource_code: str, *, comment: str = "订单事实表") -> dict[str
     content = content.replace("__DATASOURCE_CODE__", datasource_code)
     content = content.replace("comment: 订单事实表", f"comment: {comment}")
     return {"format": "yaml", "content": content}
+
+
+def _yaml_bytes(datasource_code: str) -> bytes:
+    content = (FIXTURES / "semantic.yaml").read_text(encoding="utf-8")
+    return content.replace("__DATASOURCE_CODE__", datasource_code).encode("utf-8")
 
 
 def _csv(*, tables: str | None = None) -> dict[str, Any]:
@@ -49,6 +55,28 @@ async def _model(
 
 def _kinds(items: list[dict[str, Any]]) -> set[tuple[str, str]]:
     return {(item["kind"], item["key"]) for item in items}
+
+
+def _import_url(model_id: str) -> str:
+    return f"/api/v1/admin/semantic-models/{model_id}/import"
+
+
+async def _post_file(
+    client: AsyncClient,
+    headers: dict[str, str],
+    model_id: str,
+    filename: str,
+    content: bytes,
+    *,
+    dry_run: bool = True,
+    field: str = "file",
+) -> Response:
+    return await client.post(
+        _import_url(model_id),
+        files={field: (filename, content, "application/octet-stream")},
+        data={"dry_run": "true" if dry_run else "false"},
+        headers=headers,
+    )
 
 
 async def test_yaml_dry_run_and_apply_is_idempotent(
@@ -207,3 +235,133 @@ async def test_import_rejects_whole_document(
         f"/api/v1/admin/semantic-models/{model_id}/tables", headers=headers
     )
     assert tables.json()["total"] == 0
+
+
+async def test_multipart_yaml_matches_json(
+    admin_client: AsyncClient,
+    admin_token: str,
+    semantic_datasource: dict[str, object],
+) -> None:
+    headers = auth_header(admin_token)
+    model_id = await _model(admin_client, headers, semantic_datasource["id"])
+    payload = {**_yaml(str(semantic_datasource["code"])), "dry_run": True}
+
+    as_json = await admin_client.post(_import_url(model_id), json=payload, headers=headers)
+    assert as_json.status_code == 200, as_json.text
+
+    as_file = await _post_file(
+        admin_client,
+        headers,
+        model_id,
+        "semantic.yaml",
+        _yaml_bytes(str(semantic_datasource["code"])),
+    )
+    assert as_file.status_code == 200, as_file.text
+    assert as_file.json() == as_json.json()
+
+    # A UTF-8 BOM is tolerated and does not change the parsed document.
+    with_bom = await _post_file(
+        admin_client,
+        headers,
+        model_id,
+        "semantic.yml",
+        b"\xef\xbb\xbf" + _yaml_bytes(str(semantic_datasource["code"])),
+    )
+    assert with_bom.status_code == 200, with_bom.text
+    assert with_bom.json() == as_json.json()
+
+
+async def test_multipart_csv_matches_json(
+    admin_client: AsyncClient,
+    admin_token: str,
+    semantic_datasource: dict[str, object],
+) -> None:
+    headers = auth_header(admin_token)
+    model_id = await _model(admin_client, headers, semantic_datasource["id"])
+    payload = {**_csv(), "dry_run": True}
+
+    as_json = await admin_client.post(_import_url(model_id), json=payload, headers=headers)
+    assert as_json.status_code == 200, as_json.text
+    assert ("table", "orders_csv") in _kinds(as_json.json()["created"])
+
+    as_parts = await admin_client.post(
+        _import_url(model_id),
+        files={
+            "tables": ("tables.csv", payload["tables"].encode("utf-8"), "text/csv"),
+            "columns": ("columns.csv", payload["columns"].encode("utf-8"), "text/csv"),
+            "metrics": ("metrics.csv", payload["metrics"].encode("utf-8"), "text/csv"),
+        },
+        data={"dry_run": "true"},
+        headers=headers,
+    )
+    assert as_parts.status_code == 200, as_parts.text
+    assert as_parts.json() == as_json.json()
+
+    # A single CSV file is classified by its header; missing parts are empty.
+    only_tables = await _post_file(
+        admin_client,
+        headers,
+        model_id,
+        "tables.csv",
+        (FIXTURES / "tables.csv").read_bytes(),
+    )
+    assert only_tables.status_code == 200, only_tables.text
+    assert _kinds(only_tables.json()["created"]) == {("table", "orders_csv")}
+    assert only_tables.json()["errors"] == []
+
+
+async def test_multipart_rejects_unknown_extension_and_content_type(
+    admin_client: AsyncClient,
+    admin_token: str,
+    semantic_datasource: dict[str, object],
+) -> None:
+    headers = auth_header(admin_token)
+    model_id = await _model(admin_client, headers, semantic_datasource["id"])
+
+    wrong_extension = await _post_file(
+        admin_client, headers, model_id, "semantic.txt", b"model: {}"
+    )
+    assert wrong_extension.status_code == 422
+    body = wrong_extension.json()
+    assert body["error"]["code"] == "SMQ-SEM-003"
+    assert body["error"]["details"]["errors"][0]["code"] == "unsupported_file_type"
+
+    wrong_csv_part = await admin_client.post(
+        _import_url(model_id),
+        files={"columns": ("columns.txt", b"x", "text/plain")},
+        data={"dry_run": "true"},
+        headers=headers,
+    )
+    assert wrong_csv_part.status_code == 422
+    assert wrong_csv_part.json()["error"]["details"]["errors"][0]["code"] == (
+        "unsupported_file_type"
+    )
+
+    unsupported = await admin_client.post(
+        _import_url(model_id),
+        content=b"format=yaml",
+        headers={**headers, "Content-Type": "text/plain"},
+    )
+    assert unsupported.status_code == 415
+    assert unsupported.json()["error"]["code"] == "SMQ-COMMON-415"
+
+
+async def test_multipart_rejects_oversized_file(
+    admin_client: AsyncClient,
+    admin_token: str,
+    semantic_datasource: dict[str, object],
+) -> None:
+    headers = auth_header(admin_token)
+    model_id = await _model(admin_client, headers, semantic_datasource["id"])
+
+    too_big = await _post_file(
+        admin_client,
+        headers,
+        model_id,
+        "semantic.yaml",
+        b"x" * (MAX_IMPORT_BYTES + 1),
+    )
+    assert too_big.status_code == 413
+    body = too_big.json()
+    assert body["error"]["code"] == "SMQ-COMMON-413"
+    assert body["error"]["details"]["max_bytes"] == MAX_IMPORT_BYTES

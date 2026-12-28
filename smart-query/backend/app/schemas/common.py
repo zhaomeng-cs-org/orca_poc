@@ -38,6 +38,8 @@ ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
     401: {"model": ErrorEnvelope, "description": "未认证或 token 失效（error.code 见契约）"},
     403: {"model": ErrorEnvelope, "description": "缺少所需权限（SMQ-RBAC-001）"},
     409: {"model": ErrorEnvelope, "description": "资源冲突（如数据源代码重复/仍被引用）"},
+    413: {"model": ErrorEnvelope, "description": "上传文件超过大小上限（SMQ-COMMON-413）"},
+    415: {"model": ErrorEnvelope, "description": "不支持的请求 Content-Type（SMQ-COMMON-415）"},
     422: {
         "model": ErrorEnvelope,
         "description": "请求校验失败；字段明细在 error.details.field_errors",

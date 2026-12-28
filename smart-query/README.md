@@ -129,7 +129,7 @@ curl -s http://127.0.0.1:8001/api/v1/admin/auth/me/permissions \
 | `0004_permission_code_normalization` | **数据迁移**：权限码去 `cp:/dp:` 前缀、按新目录重命名并补齐 26 个权限点（不改表结构） |
 | `0005_user_username` | 新增 `cp_user.username`（NOT NULL），回填 `username = email`，建 `(tenant_id, username)` 唯一约束；保留 `(tenant_id, email)` 唯一约束 |
 | `0006_datasource_registration` | 将 `cp_datasource` 从 `type/config` JSON 迁移为结构化列（`code/dialect/host/port/database_name/schema_name/username/readonly_probe_json/last_tested_at/description/verification_status`），`secret_ref` 收紧为 NOT NULL，加 `(tenant_id, code)` 唯一与 `dialect/status/verification_status` CHECK，删除旧列 |
-| `0007_semantic_layer_m1` | 语义层字段整改：model 补 `dialect/schema_name`；table/column/metric 重命名并补齐 grain、可见性、语义类型、PII、owner、calibre、format 等；新增 `cp_metric_dimension`；同义词唯一键改为 `(target_type, target_id, term)` |
+| `0007_semantic_layer_m1` | 语义层字段整改：model 补 `dialect/schema_name`；table/column/metric 重命名并补齐 grain、可见性、语义类型、PII、owner、calibre、format 等；新增 `cp_metric_dimension`；同义词唯一键改为 `(target_type, target_id, term)`；旧 `config/physical_*/is_dimension/is_measure/format/unit` 迁移后删除，不留并存 |
 | `0008_release_quota_audit_agent` | `cp_release` 整改为快照/哈希/整数版本（`snapshot/snapshot_hash/published_at/published_by` + semantic/agent/prompt 版本）；新增 `cp_release_activation` 与单当前部分唯一索引；`cp_quota_policy` 改为 subject 策略（`subject_type/subject_key/period` + rows/runtime/LLM 上限）；`dp_audit_query_log` 加 `status`；`cp_agent_config` 加按 name 单调版本 |
 
 `0004` 的行为（已在带旧数据的库上验证）：
@@ -208,6 +208,8 @@ make migrate-check    # alembic check（模型与迁移零差异）
 | `SMQ-COMMON-404` | 路由或通用资源不存在 | 404 | 两服务 |
 | `SMQ-COMMON-405` | 方法不允许 | 405 | 两服务 |
 | `SMQ-COMMON-503` | 依赖不可用 | 503 | 两服务 |
+| `SMQ-COMMON-413` | 上传文件超过大小上限 | 413 | admin-svc |
+| `SMQ-COMMON-415` | 不支持的请求 Content-Type | 415 | admin-svc |
 | `SMQ-AUTH-001` | 用户名/密码错误或租户不可用（合并，避免枚举） | 401 | 两服务 |
 | `SMQ-AUTH-002` | 缺少 access token | 401 | 两服务 |
 | `SMQ-AUTH-003` | access token 非法 | 401 | 两服务 |
@@ -389,7 +391,10 @@ data: {"error":{"code":"SMQ-AUTH-006","message":"...","trace_id":"...","details"
 
 ### 8.1 导入契约
 
-JSON 传输（文件原文不做改写）：
+同一个导入 URL 按 Content-Type 分派，两种传输解析后走完全相同的 `parse_import` / diff / apply 路径，结果一致：
+
+- **前端 `multipart/form-data`**：`file` 为上传文件（只接受 `.yaml`/`.yml`/`.csv`，UTF-8，容忍 BOM），`dry_run` 为表单布尔值（缺省 `true`）。单文件只含 `tables.csv` 时按列头识别类型，未提供的 CSV 部分按空表处理；也可用 `tables`/`columns`/`metrics` 三个文件字段一次上传三份 CSV。文件超过 5 MiB 按大小直接 `413 SMQ-COMMON-413`，不整体读入内存；不支持的 Content-Type 返回 `415 SMQ-COMMON-415`。
+- **CI `application/json`**（文件原文不做改写）：
 
 ```json
 {"format": "yaml", "content": "<YAML 文本>", "dry_run": true}
@@ -406,7 +411,7 @@ JSON 传输（文件原文不做改写）：
 
 ### 8.3 迁移与兼容
 
-`0007` 不重建既有表、不删除既有数据：`cp_semantic_table/column/metric` 的 0002 列通过 `RENAME COLUMN` 映射到 M1 字段，并回填 `semantic_type`（由 `is_dimension/is_measure` 推导）与 model `dialect`（取 datasource）。`config`、`physical_schema`、`is_dimension/is_measure`、metric `description/metric_type/format/unit` 作为兼容列保留；新增 `cp_metric_dimension`。降级回到 0006 时恢复 0002 列名，行数据保持。
+`0007` 不重建既有表、不删除既有数据：`cp_semantic_table/column/metric` 的 0002 列通过 `RENAME COLUMN` 映射到 M1 字段，并回填 `semantic_type`（由 `is_dimension/is_measure` 推导）与 model `dialect`（取 datasource）。有信息量的旧列先迁移再删除，不保留并存：model `config.schema_name` 与表级唯一 `physical_schema` 汇入 model `schema_name`，metric 旧 `unit`/`format` 写入 `format_config`（`format` 保留在 `legacy_format`）。`config`、`physical_*`、`is_dimension/is_measure`、旧 `format/unit` 列随后全部 `DROP COLUMN`；新增 `cp_metric_dimension`。降级回到 0006 时恢复 0002 列名与已删除列的结构（默认值），但**不恢复这些列中被清理的旧值**。清理前后用现有 YAML/CSV 样例做导入回放，断言导入结果与落库行完全一致。
 
 ### 8.4 发布快照、门禁、激活与回滚（M1 第三块）
 
@@ -489,9 +494,9 @@ make test
   - 真实 PostgreSQL 探活：`select_ok/write_rejected/tx_readonly` 全真、探针后无残留对象、行数上限与 `truncated`、错误密码/端口不可达映射、响应与 `caplog` 无密码；
   - secret 解析（env JSON / `user:password` / k8s 文件与目录 / 缺失/不可读）与错误信息不泄露引用；
   - Doris 适配器边界：只读会话/事务 SQL、写入探针、回滚、错误号映射、截断（mock，无真实 Doris）；
-  - 0007 带旧数据迁移：表/列/指标重命名与 dialect/semantic_type 回填、`cp_metric_dimension` 建表、同义词新唯一键，降级恢复 0002 列名；
+  - 0007 带旧数据迁移：表/列/指标重命名与 dialect/semantic_type 回填、旧 config/physical_*/format 迁移后删列、`cp_metric_dimension` 建表、同义词新唯一键，降级恢复 0002 列结构（不恢复已清理值）；YAML/CSV 样例在清理前后导入回放结果一致；
   - 语义 CRUD/RBAC：401/403、模型/表/列/指标/同义词生命周期、唯一冲突 409、publish/approve 权限门禁；
-  - 导入：YAML 与含 BOM 的 CSV dry_run 差异、真实应用、二次导入幂等、坏 YAML/缺列头/逗号列表整单拒绝且零写入；
+  - 导入：YAML/CSV JSON 与 multipart 结果一致、BOM、单文件与三件套、扩展名/Content-Type 拒绝、5 MiB 413、dry_run 差异、真实应用、二次导入幂等、坏 YAML/缺列头/逗号列表整单拒绝且零写入；
   - validate：表达式引用缺失/不可见表、PII 缺 mask、指标缺 owner/calibre、dialect 不一致；graph：metric_dimension + 表达式引用聚合到表/列。
   - 发布：五类 gate 同一次调用全部返回（`details.errors[].rule` 含 gate_1–gate_5、每项含 resource_type/identifier/message，且不泄露凭据）、全通过发布、未验证 Doris 仅 warning、快照形状与 canonical SHA-256 复算一致、published 后 PATCH/DELETE 409、并发 draft 版本不冲突；
   - 激活：发布切换旧 activation（`is_current=false` + `superseded_by`）、active 查询、按 target 回滚到更早 published、无更早历史时 skipped、回滚不新增 release 版本、部分唯一索引冲突；配额：tenant/role/user 优先级与来源、跨 role 最严格合并、更新/删除回退、重复 409；审计：用户/状态/时间窗过滤、稳定分页、只读不新增行；Agent/提示词：同名连续版本、发布归档旧 active、published 不可改删、release 引用 active 版本；
@@ -500,7 +505,7 @@ make test
 
 ## 10. 依赖版本
 
-- 后端直接依赖已在 `pyproject.toml` 中**精确固定**（`==`）到本轮验证通过的版本（fastapi 0.169.1、sqlalchemy 2.0.59、alembic 1.20.1、pydantic 2.14.4、redis 6.4.0、pyjwt 2.15.1、aiomysql 0.3.2、PyYAML 6.0.2 等）。
+- 后端直接依赖已在 `pyproject.toml` 中**精确固定**（`==`）到本轮验证通过的版本（fastapi 0.169.1、sqlalchemy 2.0.59、alembic 1.20.1、pydantic 2.14.4、redis 6.4.0、pyjwt 2.15.1、aiomysql 0.3.2、PyYAML 6.0.2、python-multipart 0.0.20 等）。
 - `backend/uv.lock` **不入库**：仓库所在网络的 git 代理限制单次上传约 100KB，`uv.lock`（约 364KB）推送被拒（`OversizedFiles`）。本地/CI 需要时用 `uv lock` 自行生成。
 - **CI 方案（M1 落地流水线时启用）**：CI 中先执行 `uv lock` 生成锁文件，缓存 key 使用 `pyproject.toml` 的哈希；安装阶段使用 `uv sync --locked`，随后运行 `uv lock --check` 校验锁文件与 `pyproject.toml` 一致。锁文件只在 CI/本地生成，不提交到仓库，避免与 `pyproject.toml` 双写漂移。
 - 前端 `frontend/package-lock.json` 已入库，`npm ci` 可复现安装。
