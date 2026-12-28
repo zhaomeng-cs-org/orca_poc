@@ -31,7 +31,7 @@ smart-query/
 │   ├── alembic.ini
 │   ├── alembic/
 │   │   ├── env.py           # 异步 Alembic，SMQ_DATABASE_URL 注入
-│   │   └── versions/        # 0001–0008：RBAC、语义层、会话审计、权限码归一化、username、数据源、语义层整改、发布/配额/审计/Agent 版本
+│   │   └── versions/        # 0001–0009：RBAC、语义层、会话审计、权限码归一化、username、数据源、语义层整改、发布/配额/审计/Agent 版本、Agent 单 active 版本
 │   ├── app/
 │   │   ├── core/            # config / db / redis / security / rbac / errors / contracts / logging / bootstrap / app_factory
 │   │   ├── models/          # base(mixins) / rbac / semantic / query
@@ -451,7 +451,7 @@ data: {"error":{"code":"SMQ-AUTH-006","message":"...","trace_id":"...","details"
   2. `gate_2`：快照内 datasource 只读探针必须通过；未验证的 Doris 允许跳过并以 mock 结果继续，返回 `warnings[]` 标明 `verification_status`。
   3. `gate_3`：`pii_level >= L1` 的列必须有 `mask_rule`。
   4. `gate_4`：指标必须有 `owner_id` 与 `calibre_note`。
-  5. `gate_5`：activation target 合法（user 必须是本租户用户、group 必须是本租户角色、tenant key 必须是当前租户），并由部分唯一索引保证每 target 仅一个 current；并发插入/切换在 flush 阶段命中该唯一索引时映射 `409 SMQ-REL-004`（publish 与 rollback 两条路径都捕获，不再冒泡 500）。409 的 `details` 带 `conflict_on`（撞的 `target_type`/`target_key`、本次 `release_id`、被冲突的 `current_release_id`，无当前 activation 时为 `null`）与可执行的 `suggested_action`（重读当前 activation，必要时归档/取代后重试），客户端无需再查库即可定位冲突。
+  5. `gate_5`：activation target 合法（user 必须是本租户用户、group 必须是本租户角色、tenant key 必须是当前租户），并由部分唯一索引保证每 target 仅一个 current；并发插入/切换在 flush 阶段命中该唯一索引时映射 `409 SMQ-REL-004`（publish 与 rollback 两条路径都捕获，不再冒泡 500）。409 的 `details` 带 `conflict_on`（撞的 `target_type`/`target_key`、本次 `release_id`、被冲突的 `current_release_id`，冲突分支会按 target 反查真实 current，未能反查时为 `null`）与可执行的 `suggested_action`（重读当前 activation，必要时归档/取代后重试），客户端无需再查库即可定位冲突。
 - **逐项门禁摘要**：成功响应与失败 details 都带 `gates[]`，固定 5 项 `{gate,name,status,error_count,warning_count}`（`status` 为 `pass|fail`），只报失败项会让调用方分不清“没检查”和“通过了”；`errors[]` 保持不变。
 - **激活**：发布时旧 current 置 `is_current=false` 并回填 `superseded_by`，再插入新行；`(tenant_id,target_type,target_key) WHERE is_current` 部分唯一索引兜底。
 - **回滚**：只写新的 activation 指向该 target 历史中更早的 published 版本，release 行/状态/版本均不变；没有更早历史时该 target 进入 `skipped[]`（`no_earlier_published_release`），整个调用仍 200。成功后旧 activation 置 false 并回填 `superseded_by`。
