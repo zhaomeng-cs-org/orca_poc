@@ -51,7 +51,9 @@ M1+ 的预留位：`app/services`（数据源/语义层/指标）、`app/query`�
 
 ## 3. 快速开始
 
-前置：Python 3.12、[uv](https://docs.astral.sh/uv/)、Node.js 20+、Docker Compose v2（Podman 用户配置 `docker` 别名或使用 `podman compose` 亦可，compose 文件不含 Docker 专有特性）。
+前置：Python 3.12、[uv](https://docs.astral.sh/uv/)、Node.js 20+、Docker Compose v2 或 podman-compose 1.x。
+
+> **验证环境**：本轮全部验证在 **Podman** 上完成（`postgres:16-alpine` + `redis:7`，宿主端口 5433/6380），机器上无 Docker CLI。`deploy/docker-compose.yml` 只使用 podman-compose 同样支持的字段（不写顶层 `name:`，项目名由 Makefile 的 `COMPOSE_PROJECT_NAME=smq` 提供），Podman 用户可执行 `COMPOSE_PROJECT_NAME=smq podman compose -f deploy/docker-compose.yml up -d`；Makefile 的 `compose-*` 目标仍调用 `docker compose`，可在 Podman 机器上把 `docker` 配成 `podman` 别名。
 
 ```bash
 cd smart-query
@@ -122,7 +124,8 @@ curl -s http://127.0.0.1:8001/api/v1/admin/auth/me/permissions \
 `0004` 的行为（已在带旧数据的库上验证）：
 
 - 19 个有对应关系的旧码**原地重命名**（role-link 保留）；若同租户已存在目标码，则把旧码的 role-link 合并到目标行后删除旧行（`ON CONFLICT DO NOTHING` 去重），不会产生重复授权；
-- 7 个无对应关系的旧码（`cp:tenant:*`、`cp:permission:read`、`cp:eval:*`、`dp:feedback:write`）及其 role-link 被删除；
+- `cp:permission:read` 折叠进 `role:read`（不单独建行）：旧 role-link 合并到 `role:read` 并按 `(role_id, permission_id)` 去重，因此持有旧查看权限的用户升级后**直接**拥有 `role:read`，无需 M1 人工重授；`dp:query:execute → query:run`、`dp:query:read → session:read:self` 同理保留授权；
+- 仅 5 个真正孤立的旧码（`cp:tenant:read/write`、`cp:eval:read/write`、`dp:feedback:write`）及其 role-link 被删除；
 - 为每个租户补齐 26 个新权限点；seed 也会对已存在行 upsert，迁移与启动 seed 幂等对齐；
 - **downgrade 限制**：可恢复旧码名称与目录行，但被删除旧码的 role-link 无法恢复（行已删除）。降级后需要重新授权这些点。
 
@@ -269,23 +272,25 @@ data: {"error":{"code":"SMQ-AUTH-006","message":"...","trace_id":"...","details"
 make test
 ```
 
-- `pytest` + `pytest-asyncio` + `httpx.AsyncClient` + `asgi-lifespan`，真实走 ASGI 与 PostgreSQL/Redis；共 **31 条**。
-- 会话开始时 DROP/CREATE 独立测试库 `smq_test`，执行 `alembic upgrade head`，并 flush Redis DB 15 —— 可重复运行。
-- 覆盖：
+- `pytest` + `pytest-asyncio` + `httpx.AsyncClient` + `asgi-lifespan`，真实走 ASGI 与 PostgreSQL/Redis；共 **32 条**。
+- 会话开始时 DROP/CREATE 独立测试库 `smq_test`，执行 `alembic upgrade head`，并 flush Redis DB 15 —— 可重复运行。`tests/test_migration_0004.py` 另建临时库，在 0003 上灌入旧权限/角色/用户数据后升级到 head，断言旧授权直接映射为新码、无重复 link、孤立码被删。
+- 验证环境：Podman（`postgres:16-alpine`、`redis:7`），与 compose 文件、`.env.example` 的端口/账号一致。
+- 覆盖（共 32 条）：
   - 登录成功（字段集合/1800 秒/用户与租户）、密码错误、未知租户、显式/默认 tenant_code；
   - 缺 token / 坏 token / 无权限 403、授权 200（并断言权限目录恰为 26 个新码、无 `cp:/dp:` 残留）；
   - `/me` 与扁平 `/me/permissions`（permissions/roles/perm_fingerprint）；请求头无法切换租户；
   - 422 `details.field_errors` 结构、404 错误信封与 `trace_id`、`X-Request-ID` 回显；
   - RBAC 变更后旧 access token `401 SMQ-AUTH-006`（`reason=perm_changed`）、禁用用户；
   - refresh 成功返回新对、旧 refresh 重放 `SMQ-AUTH-007`、access/refresh 不可互换（`SMQ-AUTH-008`）、非法 refresh、RBAC 变更后刷新获得新权限、批量吊销、禁用用户刷新；
-  - 两个服务路由前缀隔离、query-svc 的 RBAC 校验、健康检查。
+  - 两个服务路由前缀隔离、query-svc 的 RBAC 校验、健康检查；
+  - 0004 带旧数据迁移：旧用户升级后直接拥有 `role:read` / `query:run` / `session:read:self`、无重复 link、孤立码及 link 被删。
 - 依赖 compose 中的 PostgreSQL（5433）与 Redis（6380）；默认使用测试库 `smq_test` 与 Redis DB 15，可用 `SMQ_TEST_DATABASE_URL` / `SMQ_TEST_REDIS_URL` 覆盖（会话开始会 DROP/CREATE 测试库，切勿指向真实库）。
 
 ## 8. 依赖版本
 
 - 后端直接依赖已在 `pyproject.toml` 中**精确固定**（`==`）到本轮验证通过的版本（fastapi 0.169.1、sqlalchemy 2.0.59、alembic 1.20.1、pydantic 2.14.4、redis 6.4.0、pyjwt 2.15.1 等）。
-- `backend/uv.lock` 仍未入库：仓库所在网络的 git 代理限制单次上传约 100KB，`uv.lock`（约 356KB）推送被拒（`OversizedFiles`）。本轮再次尝试正常 push 仍失败，因此以精确版本固定兜底。
-- **CI TODO**：在可推送的环境执行 `git add -f backend/uv.lock` 提交后，在 CI 增加 `uv lock --check`（或 `uv sync --locked`），保证 pyproject 与锁文件不漂移。当前仓库尚无 CI，故仅记录为待办。
+- `backend/uv.lock` **不入库**：仓库所在网络的 git 代理限制单次上传约 100KB，`uv.lock`（约 364KB）推送被拒（`OversizedFiles`）。本地/CI 需要时用 `uv lock` 自行生成。
+- **CI 方案（M1 落地流水线时启用）**：CI 中先执行 `uv lock` 生成锁文件，缓存 key 使用 `pyproject.toml` 的哈希；安装阶段使用 `uv sync --locked`，随后运行 `uv lock --check` 校验锁文件与 `pyproject.toml` 一致。锁文件只在 CI/本地生成，不提交到仓库，避免与 `pyproject.toml` 双写漂移。
 - 前端 `frontend/package-lock.json` 已入库，`npm ci` 可复现安装。
 
 ## 9. lint / 类型检查
@@ -299,7 +304,7 @@ make typecheck   # mypy(strict, app/tests/alembic env) + vue-tsc --noEmit
 
 - **已按确认实现**：错误信封、`TokenResponse` / `PermissionsResponse` 字段、扁平权限接口（无菜单接口）、`resource:action` 权限码、登录时解析租户且无 header 切换、30min/8h TTL、refresh 轮换与吊销。
 - `username` 在 M0 等于邮箱（契约字段名已固定，M1 引入独立列）。
-- 权限码映射假设：`dp:query:execute → query:run`、`dp:query:read → session:read:self`；`cp:permission:read` 无直接对应（语义并入 `role:read`），旧码的 role-link 若需保留等价权限，请在 M1 重新授权并在评审中确认。
+- 权限码映射：`dp:query:execute → query:run`、`dp:query:read → session:read:self`、`cp:permission:read → role:read`；旧 role-link 会合并并去重，升级后无需人工重授。仅 5 个孤立旧码（`cp:tenant:read/write`、`cp:eval:read/write`、`dp:feedback:write`）被删除。
 - 迁移 `0004` 降级无法恢复被删除旧码的 role-link（见 §5）。
 - refresh 轮换未实现“重放检测后吊销整个 token family”；当前仅单 jti 吊销 + 用户级批量吊销，如需更强防护在 M1 扩展。
 - Redis 仅用于权限指纹缓存与 refresh 吊销表；分布式锁/限流（Redis 定位）在 M1/M2 接入，M0 不预置业务逻辑。
