@@ -647,14 +647,36 @@ async def _run_gates(
 # --------------------------------------------------------------------------
 # activation / rollback
 # --------------------------------------------------------------------------
-def _activation_conflict() -> ReleaseActivationConflictError:
+def _activation_conflict(
+    activation: ReleaseActivation, *, current_release_id: uuid.UUID | None
+) -> ReleaseActivationConflictError:
+    """Build the 409 body: which target/release collided and what to do next."""
     return ReleaseActivationConflictError(
         "Only one current activation is allowed per target",
-        details={"reason": "activation_conflict"},
+        details={
+            "reason": "activation_conflict",
+            "conflict_on": {
+                "target_type": activation.target_type,
+                "target_key": activation.target_key,
+                "release_id": str(activation.release_id),
+                "current_release_id": (
+                    str(current_release_id) if current_release_id is not None else None
+                ),
+            },
+            "suggested_action": (
+                "Re-read the current activation for this target, archive or "
+                "supersede it if needed, then retry."
+            ),
+        },
     )
 
 
-async def _flush_activation(session: AsyncSession) -> None:
+async def _flush_activation(
+    session: AsyncSession,
+    activation: ReleaseActivation,
+    *,
+    current_release_id: uuid.UUID | None,
+) -> None:
     """Flush the activation INSERT/UPDATE, mapping the unique race to 409.
 
     The partial unique index is checked per statement, so a concurrent publish
@@ -665,17 +687,20 @@ async def _flush_activation(session: AsyncSession) -> None:
         await session.flush()
     except IntegrityError:
         await session.rollback()
-        raise _activation_conflict() from None
+        raise _activation_conflict(activation, current_release_id=current_release_id) from None
 
 
 async def _commit_activation(
-    session: AsyncSession, activation: ReleaseActivation
+    session: AsyncSession,
+    activation: ReleaseActivation,
+    *,
+    current_release_id: uuid.UUID | None,
 ) -> ReleaseActivation:
     try:
         await session.commit()
     except IntegrityError:
         await session.rollback()
-        raise _activation_conflict() from None
+        raise _activation_conflict(activation, current_release_id=current_release_id) from None
     await session.refresh(activation)
     return activation
 
@@ -700,6 +725,7 @@ async def activate(
     )
     if old is not None:
         old.is_current = False
+    previous_release_id = old.release_id if old is not None else None
     activation = ReleaseActivation(
         tenant_id=tenant_id,
         release_id=release.release_id,
@@ -711,10 +737,10 @@ async def activate(
         reason=reason,
     )
     session.add(activation)
-    await _flush_activation(session)
+    await _flush_activation(session, activation, current_release_id=previous_release_id)
     if old is not None:
         old.superseded_by = activation.id
-    return await _commit_activation(session, activation)
+    return await _commit_activation(session, activation, current_release_id=previous_release_id)
 
 
 async def publish_release(
@@ -896,9 +922,11 @@ async def rollback_release(
             reason=payload.reason or f"rollback from {release.version}",
         )
         session.add(activation)
-        await _flush_activation(session)
+        await _flush_activation(session, activation, current_release_id=current.release_id)
         current.superseded_by = activation.id
-        activated.append(await _commit_activation(session, activation))
+        activated.append(
+            await _commit_activation(session, activation, current_release_id=current.release_id)
+        )
     logger.info(
         "release_rollback",
         release_id=str(release.id),
