@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -15,12 +17,12 @@ import sqlglot
 from app.core.config import Settings
 from app.core.errors import SqlExecutionError
 from app.datasources.base import SelectResult
-from app.models.query import QuerySession, QueryTurn
-from app.models.rbac import Tenant
+from app.models.query import AuditQueryLog, QuerySession, QueryTurn
+from app.models.rbac import Tenant, User
 from app.query.generators import TurnContext
 from app.query.llm import LlmMessage, LlmResult
 from app.query.orchestrator import AgentTurnGenerator
-from app.query.semantic_tools import SemanticTools
+from app.query.semantic_tools import SemanticTools, ToolCallBudgetExceededError
 from app.schemas.query import (
     EVENT_ORDER,
     TERMINAL_EVENTS,
@@ -887,6 +889,97 @@ def test_tools_only_expose_visible_snapshot_items() -> None:
     assert tools.sample_values("internal_note") == []
     assert len(tools.sample_values("channel", 100)) == 20
     assert tools.sample_values("region", 0) == ["华东"]
+
+
+async def test_tool_call_budget_blocks_extra_tool_calls() -> None:
+    toolkit = SemanticTools(_snapshot()).build_toolkit(max_calls=1)
+    tool = await toolkit.get_tool("list_tables")
+    assert tool is not None
+    chunk = tool.call()
+    assert hasattr(chunk, "__await__")
+    await chunk
+    with pytest.raises(ToolCallBudgetExceededError) as exc_info:
+        await tool.call()
+    assert exc_info.value.max_calls == 1
+
+
+async def test_forbidden_sql_warns_with_original_sql_and_identifier(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING)
+    sql = "SELECT orders.internal_note FROM orders"
+    generator, _, provider = _generator({"最近7天订单量": json.dumps({"sql": sql})})
+    events = await _drain(generator, _context("最近7天订单量"))
+    assert isinstance(events[-1], ErrorEvent)
+    assert events[-1].code == "SMQ-DP-006"
+    assert provider.executor.calls == 0
+
+    text = "\n".join(record.getMessage() for record in caplog.records)
+    assert "turn_sql_forbidden" in text
+    assert sql in text
+    assert "orders.internal_note" in text
+    assert "column_not_allowed" in text
+
+
+async def test_forbidden_sql_is_written_to_audit_log(query_app: Any) -> None:
+    sql = "SELECT orders.internal_note FROM orders"
+    factory = query_app.state.session_factory
+    async with factory() as session:
+        tenant = await session.scalar(select(Tenant).where(Tenant.code == "default"))
+        assert tenant is not None
+        user = await session.scalar(select(User).where(User.tenant_id == tenant.id))
+        assert user is not None
+        query_session = QuerySession(tenant_id=tenant.id, status="active")
+        session.add(query_session)
+        await session.flush()
+        turn = QueryTurn(
+            tenant_id=tenant.id,
+            session_id=query_session.id,
+            turn_index=1,
+            question="最近7天订单量",
+            status="pending",
+        )
+        session.add(turn)
+        await session.commit()
+        ctx = replace(
+            _context("最近7天订单量"),
+            tenant_id=tenant.id,
+            user_id=user.id,
+            session_id=query_session.id,
+            turn_id=turn.id,
+        )
+
+    client = FakeLlmClient({"最近7天订单量": json.dumps({"sql": sql})})
+    generator = AgentTurnGenerator(
+        Settings(turn_chart_llm_suggestion=False),
+        llm_client=client,
+        executor_provider=FakeProvider(),
+        session_factory=factory,
+    )
+    events = await _drain(generator, ctx)
+    assert isinstance(events[-1], ErrorEvent)
+    assert events[-1].code == "SMQ-DP-006"
+
+    async with factory() as session:
+        rows = list(
+            (
+                await session.scalars(
+                    select(AuditQueryLog)
+                    .where(
+                        AuditQueryLog.action == "query.sql_forbidden",
+                        AuditQueryLog.turn_id == turn.id,
+                    )
+                    .order_by(AuditQueryLog.created_at)
+                )
+            ).all()
+        )
+    assert len(rows) == 3
+    detail = rows[0].detail
+    assert detail["sql"] == sql
+    assert detail["rule"] == "column_not_allowed"
+    assert detail["identifiers"] == ["orders.internal_note"]
+    assert rows[0].status == "denied"
+    assert rows[0].user_id == user.id
 
 
 async def test_hidden_column_requested_by_model_is_rejected_at_execution_layer() -> None:

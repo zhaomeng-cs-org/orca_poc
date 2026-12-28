@@ -13,7 +13,7 @@ M0 交付**可运行、可迁移、可鉴权**的工程骨架；M1 在此基础�
 
 两者是**两个独立 ASGI app、两个独立 uvicorn 进程**，共享 `app/core`、`app/models`、同一个 PostgreSQL 与 Redis。生产拓扑中 Nginx 作为统一入口反代两个上游（M1+ 部署时加入；M0 本地开发直连 8001/8002）。各自只注册自己的路由前缀（测试中有断言）。每个服务都暴露：
 
-- `GET /healthz`：进程存活 + DB 探活（DB 不可用时返回 `status=degraded`，仍 200）+ Redis 探活；
+- `GET /healthz`：进程存活 + DB 探活（DB 不可用时返回 `status=degraded`，仍 200）+ Redis 探活；`database_pool` 暴露本服务连接池的 `size/max_overflow/capacity/checked_out/overflow/waiting/utilization/pool_timeout_seconds`，用于在池耗尽前发现排队；`capabilities` 声明当前轮次生成器（`agentscope`/`mock`）、实际走模型的角色（现在只有 `sql`）、确定性角色、图表 LLM 建议开关与工具调用上限；
 - `GET <prefix>/docs`、`<prefix>/openapi.json`：OpenAPI 文档（含错误信封与响应示例）。
 
 错误响应在两个服务上**结构完全一致**，`SMQ-COMMON-*` / `SMQ-AUTH-*` / `SMQ-RBAC-*` 错误码语义也一致。
@@ -26,6 +26,8 @@ smart-query/
 ├── .env.example             # 后端 SMQ_* 与前端 VITE_* 配置样例
 ├── README.md
 ├── docs/perf-m2.md          # M2 压测一页报告（环境、参数、P95/P99、瓶颈）
+├── docs/m2-report.md        # 确定性 intent / format 通过率与阈值判断
+├── docs/adr/                # 架构决策记录（ADR-0001 起）
 ├── scripts/demo_query.py    # 登录 → 建会话 → 一轮 SSE 的端到端 Demo
 ├── deploy/docker-compose.yml# PostgreSQL 16 + Redis 7（带 healthcheck）
 ├── backend/
@@ -98,7 +100,12 @@ curl -s http://127.0.0.1:8001/api/v1/admin/auth/me/permissions \
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
 | `SMQ_DATABASE_URL` | `postgresql+asyncpg://smq:smq@localhost:5433/smq` | 自动补 `+asyncpg` |
-| `SMQ_REDIS_URL` | `redis://localhost:6380/0` | 权限指纹缓存 + refresh 吊销表 |
+| `SMQ_ADMIN_DB_POOL_SIZE` / `SMQ_ADMIN_DB_MAX_OVERFLOW` | `10` / `5` | admin-svc 进程内连接池；推算见 §8.12 |
+| `SMQ_QUERY_DB_POOL_SIZE` / `SMQ_QUERY_DB_MAX_OVERFLOW` | `25` / `10` | query-svc 进程内连接池；推算见 §8.12 |
+| `SMQ_DB_POOL_TIMEOUT_SECONDS` | `5` | 等不到空闲连接即 `503 SMQ-SYS-001`（可重试），不返回 500 |
+| `SMQ_IMPORT_MAX_CONCURRENCY` | `4` | 导入全局并发上限（Redis 信号量）；超限 `429 SMQ-SYS-002` |
+| `SMQ_IMPORT_LOCK_TTL_SECONDS` | `300` | 每 model 导入锁与信号量槽的租约，防进程崩溃永久占用 |
+| `SMQ_REDIS_URL` | `redis://localhost:6380/0` | 权限指纹缓存 + refresh 吊销表 + 导入闸门 |
 | `SMQ_RBAC_FINGERPRINT_MODE` | `degrade` | Redis 故障时的策略：`degrade` 回源 DB；`strict` 返回 503 |
 | `SMQ_REDIS_PERM_TTL_SECONDS` | `300` | 指纹快照 TTL |
 | `SMQ_JWT_SECRET` | 开发值 | HS256 密钥，生产必须覆盖（≥32 字符） |
@@ -118,6 +125,7 @@ curl -s http://127.0.0.1:8001/api/v1/admin/auth/me/permissions \
 | `SMQ_TURN_LLM_MAX_CALLS` | `3` | 整轮 LLM 调用上限（含 SQL 重试） |
 | `SMQ_TURN_LLM_TIMEOUT_SECONDS` | `25` | 整轮编排时长上限 |
 | `SMQ_TURN_CHART_LLM_SUGGESTION` | `true` | 规则为 `table` 时是否允许 `format` 角色提供图表建议（始终复验；测试置 `false`） |
+| `SMQ_TURN_MAX_TOOL_CALLS` | `20` | 单轮工具调用硬上限，由 toolkit 包装层强制执行；超限以既有 `SMQ-DP-004` 终态返回 |
 | `SMQ_LITELLM_API_BASE` | 空 | LiteLLM 网关地址 |
 | `SMQ_LITELLM_API_KEY` | 空 | LiteLLM 网关密钥（SecretStr） |
 
@@ -240,6 +248,8 @@ make migrate-check    # alembic check（模型与迁移零差异）
 | `SMQ-COMMON-503` | 依赖不可用 | 503 | 两服务 |
 | `SMQ-COMMON-413` | 上传/请求体超过大小上限（JSON 读前按 Content-Length 拒绝、流式按累计字节中断；multipart 在表单解析后按 UploadFile 大小/流式上限拒绝，见 §12 传输层限制） | 413 | admin-svc |
 | `SMQ-COMMON-415` | 不支持的请求 Content-Type；或 multipart 分片 Content-Type 与文件名后缀冲突（`details.errors[].code=content_type_mismatch`） | 415 | admin-svc |
+| `SMQ-SYS-001` | 数据库连接池等待超时（`details.reason=db_pool_timeout`，可重试） | 503 | 两服务 |
+| `SMQ-SYS-002` | 导入并发超过 `SMQ_IMPORT_MAX_CONCURRENCY`（`details.reason=import_concurrency_limit`，可重试） | 429 | admin-svc |
 | `SMQ-AUTH-001` | 用户名/密码错误或租户不可用（合并，避免枚举） | 401 | 两服务 |
 | `SMQ-AUTH-002` | 缺少 access token | 401 | 两服务 |
 | `SMQ-AUTH-003` | access token 非法 | 401 | 两服务 |
@@ -258,7 +268,7 @@ make migrate-check    # alembic check（模型与迁移零差异）
 | `SMQ-DS-005` | 只读探针未通过 | 502 | admin-svc |
 | `SMQ-DS-006` | 数据源代码重复或仍被引用 | 409 | admin-svc |
 | `SMQ-SEM-001` | 语义模型/表/列/指标/同义词不存在 | 404 | admin-svc |
-| `SMQ-SEM-002` | 语义层唯一约束冲突 | 409 | admin-svc |
+| `SMQ-SEM-002` | 语义层唯一约束冲突；同一 model 已有导入在进行时也返回此码（`details.reason=import_in_progress` + `model_id`） | 409 | admin-svc |
 | `SMQ-SEM-003` | YAML/CSV 导入被整单拒绝 | 422 | admin-svc |
 | `SMQ-SEM-004` | validate 接口发现语义错误 | 422 | admin-svc |
 | `SMQ-REL-001` | 发布不存在 | 404 | admin-svc |
@@ -280,6 +290,8 @@ make migrate-check    # alembic check（模型与迁移零差异）
 | `SMQ-DP-008` | 轮次超时（外层 SSE 总预算或生成器超时） | SSE 终态 | query-svc |
 
 > **契约 v1.1（M2）**：在 M0/M1 契约上**仅追加** `SMQ-DP-004/005/007/008` 与 SSE 事件语义，未改名、未改变既有 `SMQ-DP-*` 的语义或 HTTP 状态。`SMQ-DP-006` 在 SQL 校验入口仍为 HTTP 403，在已开始的 SSE 轮次中以同码 `error` 终态返回。
+>
+> **M2 容量补充**：另追加 `SMQ-SYS-001`（连接池等待超时，503，可重试）与 `SMQ-SYS-002`（导入并发超限，429，可重试）；均为新码，不影响既有码。SSE 契约不变；池超时若发生在已开始的轮次内，以同码 `SMQ-SYS-001` `error` 终态返回。
 
 前端 `src/api/client.ts` 解析同一信封并暴露 `code / traceId / details / fieldErrors`。
 
@@ -443,6 +455,7 @@ data: {"error":{"code":"SMQ-AUTH-006","message":"...","trace_id":"...","details"
 - **YAML**：`model{name,description,dialect,schema_name}` + `datasource_code` + `tables[].columns[]` + `metrics[]`；指标支持 `owner`（username/email）、`format{unit,decimals}`、`dimensions[{column,is_default}]`、`calibre_note`、`synonyms`。模型按 URL id 定位并更新字段；`datasource_code` 必须属于当前租户。
 - **CSV**：`tables.csv` 列头 `table_name,business_name,comment,grain,pk_columns,is_visible,tenant_filter_column`；`columns.csv` 列头 `table_name,column_name,data_type,business_name,description,semantic_type,is_filterable,pii_level,mask_rule,enum_values,synonyms`；`metrics.csv` 列头 `code,name,expression_sql,aggregation,time_column,format_unit,format_decimals,owner,calibre_note,status,synonyms,dimensions`。UTF-8（容忍 BOM），列表字段用 `|` 分隔（出现逗号即拒绝）；维度写 `table.column:default` 表示默认维度。CSV 不含 model 段，模型由 URL 决定。
 - 自然键：表 `table_name`、列 `(table_name, column_name)`、指标 `code`。**只 upsert，不删除**。解析失败整单拒绝（`422 SMQ-SEM-003`，不部分写入）；`dry_run` 返回 `{dry_run,applied,created[],updated[],unchanged[],errors[],warnings[]}`，`updated` 带字段级 `before/after`；二次导入幂等。
+- **并发闸门**（JSON 与 multipart 都在解析后、写事务前生效）：同一 model 同一时刻只允许一个导入，第二个立即 `409 SMQ-SEM-002`（`details.reason=import_in_progress`，带 `model_id`）；全租户/实例共享的导入并发上限 `SMQ_IMPORT_MAX_CONCURRENCY`（默认 4），超出返回 `429 SMQ-SYS-002`（`max_concurrency`，可重试）。锁与信号量槽都有 `SMQ_IMPORT_LOCK_TTL_SECONDS` 租约，进程崩溃后自动释放。选择 429 而不是 409：全局超限是瞬时容量问题，语义是“稍后重试”，而 409 留给同一 model 的确定性冲突。
 
 ### 8.2 validate 门禁
 
@@ -596,7 +609,7 @@ guard_sql(sql: str, dialect: Literal["pg", "doris"], snapshot, principal)
 - 模型只按角色引用：`intent`（小）、`plan`（中）、`sql`（强）、`format`（小）；LiteLLM 的 `model_name` 即角色别名，示例映射见 `deploy/litellm-config.yaml`。
 - 本 DAG 中 `parse_intent` / `retrieve_semantics` / `plan` / `format` 是确定性的（基于发布快照与工具），只有 `sql` 角色发起模型调用；四个角色模板都由快照提供，后续可切换到对应角色而不改外部契约。
 - 提示词只从快照 `prompts.<code>` 读取（本链路要求 `sql`）；缺失即 `accepted → error`（`details.reason=prompt_template_missing`），不启动任何模型调用。模板用 `string.Template` 渲染 `$question/$plan/$semantic_context/$intent/$history/$clarification`。
-- 固定五个只读工具，全部只看当前快照且过滤 `is_visible`：`list_tables`、`get_table_schema`、`search_metrics(keyword)`、`sample_values(column, limit≤20)`、`explain_metric(code)`。
+- 固定五个只读工具，全部只看当前快照且过滤 `is_visible`：`list_tables`、`get_table_schema`、`search_metrics(keyword)`、`sample_values(column, limit≤20)`、`explain_metric(code)`。工具由编排层确定性调用；暴露给模型的 toolkit 每个函数都先经过共享计数器，单轮超过 `SMQ_TURN_MAX_TOOL_CALLS` 立即抛错并以 `SMQ-DP-004`（`reason=tool_call_budget_exceeded`）终止，不依赖模型自律。
 - 生成 SQL 必须走 `execute_guarded_sql`（M2 第一块唯一入口），没有第二条执行路径。模型返回 `{"sql": "...", "dialect": "..."}` 或裸 SQL；方言最终以快照数据源为准。
 - 自纠：校验/执行失败把 `{code,message,details}` 回喂模型，最多 2 次重试（共 3 次生成）；仍失败按校验类 `SMQ-DP-003` / 越权类 `SMQ-DP-006` / 执行类 `SMQ-DP-005` 终止。
 - 预算：整轮模型调用 ≤3、总时长 ≤25s；超限/超时统一 `SMQ-DP-004` 终态（`details.reason=llm_call_budget_exceeded|timeout`），终态后不再产出事件。
@@ -630,6 +643,11 @@ guard_sql(sql: str, dialect: Literal["pg", "doris"], snapshot, principal)
 - 输出固定 `{chart_type, x, y, series[], reason}`；`series[]` 为 `{name, data[]}`，数据取自本次预览行。
 - 仅当规则结果为 `table` 时，才可调用 `format` 角色请求图表建议（`SMQ_TURN_CHART_LLM_SUGGESTION`，默认 `true`，需快照存在 `format` 提示词）；不额外占用 SQL 重试次数，但计入整轮 3 次/25s 预算。
 - 建议必须经过结果列复验：列必须存在、`y` 必须是度量、`line.x` 必须是时间、`bar/pie.x` 必须是维度、`pie` 类别 ≤8、`series` 必须是度量。不合法建议丢弃并回退 `table`，`reason` 追加 `LLM suggestion rejected: ...`，同时记录 `chart_suggestion_rejected` 警告日志；规则已给出 `bar/line/pie` 时不接受建议覆盖。
+- 确定性通过率（30 条 golden）：intent 30/30 = **100%**（阈值 <85% 切模型），format 30/30 = **100%**（阈值 <90% 切模型），两项均保持确定性、不切换。口径与判断见 [`docs/m2-report.md`](docs/m2-report.md)。
+
+**越权审计**
+
+- 每次 `SMQ-DP-006` 都记录 WARN `turn_sql_forbidden`（原始 SQL、rule、被拒标识，如 `orders.internal_note`）并写入 `dp_audit_query_log`：`action=query.sql_forbidden`、`status=denied`，detail 含 `sql/rule/identifiers/attempt`。审计写失败只记 `turn_sql_forbidden_audit_failed`，不改变终态。
 
 **Demo 脚本（`scripts/demo_query.py`）**
 
@@ -648,16 +666,42 @@ uv run --directory backend python ../scripts/demo_query.py \
 - 运行方式、环境、P95/P99、分步耗时与结论见 [`docs/perf-m2.md`](docs/perf-m2.md)；原始 Locust CSV 在 `backend/perf/results/`。
 - 单机单容器数字仅用于定位相对瓶颈，不代表生产容量；压测未修改任何产品代码。
 
+### 8.12 容量与连接池（M2 架构补充）
+
+两个服务各自建一个 SQLAlchemy 连接池（`AsyncAdaptedQueuePool`），池大小不是拍出来的，按“单实例并发量 × 每次请求真正占用连接的时间比例”反推。连接只在执行 SQL 的事务期间被占用；LLM 等待、SSE 心跳期间不占连接（`create_turn` 在返回流式响应前 `rollback()`，后续只在落库时短暂取连接）。
+
+**query-svc：100 并发 turn**
+
+- 目标并发 `N=100`；mock 生成器整轮时延 `L≈250 ms`（`docs/perf-m2.md` 基线）。
+- 单轮占用 DB 的时间 `H` 由三段组成：轮次开始前读取会话/历史/发布快照 `≈15 ms`，SQL 执行前后的元数据与审计（执行本身走数据源连接池）`≈25 ms`，终态/取消落库 `≈10 ms`，合计 `H≈50 ms`。
+- Little 定律：`C = N × H / L = 100 × 0.05 / 0.25 = 20`。取 25（+25% 余量）作为 `SMQ_QUERY_DB_POOL_SIZE`，再加 10 overflow 吸收突发，上限 35。
+- 真实 LLM 轮次 `L` 是秒级，`H/L` 更小，因此 mock 是连接压力的最坏情况；100 并发是当前压测目标，不是生产上限。
+
+**admin-svc：导入 + 管理请求**
+
+- 导入闸门把并发导入限制为 4，每个导入整段事务占 1 条连接 → 4。
+- 其余管理请求目标 `N=50`，平均时延 `L≈1 s`、占连接 `H≈0.1 s` → `50 × 0.1 / 1 = 5`。
+- 合计 9，取 `SMQ_ADMIN_DB_POOL_SIZE=10`，overflow 5，上限 15。闸门落地前 100 并发导入需要 90+5 条连接，这正是压测中 `QueuePool` 超时的根因。
+- 登录是特例：Argon2 校验已移到线程池（`asyncio.to_thread`），不再串行阻塞事件循环。10+5 下 100 并发登录探针 100% 成功、P95 3.4 s（修复前默认 5+5 为 46% `SMQ-SYS-001`/超时失败，见 `docs/perf-m2.md`）。
+
+**等待与失败**
+
+- `SMQ_DB_POOL_TIMEOUT_SECONDS=5`：正常 DB 操作 p99 远低于 100 ms，5 s 足够吸收瞬时排队；等不到连接即 `503 SMQ-SYS-001`（`retryable=true`），而不是继续挂住或返回 500。已开始的 SSE 轮次以同码 `error` 终态结束。
+- `/healthz.database_pool` 每 15 s 抓取一次即可：`waiting > 0` 持续出现或 `utilization > 0.8` 应扩容池或减少单实例并发。`checked_out` 是当前借出数，`overflow` 是超出 `pool_size` 的部分，`size` 是实际池大小。
+- 两个服务合计最多 `(10+5)+(25+10)=50` 条连接；PostgreSQL `max_connections` 100 仍留出维护余量。多副本时按副本数线性放大，需同步调大数据库上限或接 PgBouncer。
+- 调整并发目标时重新套公式：`pool_size ≈ 1.25 × N × H / L`，overflow 取 `pool_size` 的 30%～40%。
+
 ## 9. 测试
 
 ```bash
 make test
 ```
 
-- `pytest` + `pytest-asyncio` + `httpx.AsyncClient` + `asgi-lifespan`，真实走 ASGI 与 PostgreSQL/Redis；共 **292 条**。
+- `pytest` + `pytest-asyncio` + `httpx.AsyncClient` + `asgi-lifespan`，真实走 ASGI 与 PostgreSQL/Redis；共 **299 条**。
+- `pytest -n 4`（pytest-xdist）可用：每个 worker 使用独立测试库 `smq_test_gwN` 与 Redis 逻辑 DB（从配置的 15 向下分配），互不 DROP/flush 干扰；本块连跑 3 次均为 `296 passed, 3 skipped`。
 - 会话开始时 DROP/CREATE 独立测试库 `smq_test`，执行 `alembic upgrade head`，并 flush Redis DB 15 —— 可重复运行。`tests/test_migration_0004.py` 另建临时库，在 0003 上灌入旧权限/角色/用户数据后升级到 head，断言旧授权直接映射为新码、无重复 link、孤立码被删。
 - 验证环境：Podman（`postgres:16-alpine`、`redis:7`），与 compose 文件、`.env.example` 的端口/账号一致。
-- 覆盖（共 292 条）：
+- 覆盖（共 299 条）：
   - 登录成功（字段集合/1800 秒/用户与租户）、密码错误、未知租户、显式/默认 tenant_code；
   - 缺 token / 坏 token / 无权限 403、授权 200（并断言权限目录恰为 26 个新码、无 `cp:/dp:` 残留）；
   - `/me` 与扁平 `/me/permissions`（permissions/roles/perm_fingerprint）；请求头无法切换租户；
@@ -685,6 +729,7 @@ make test
   - AgentScope 编排（53 条，含 3 条默认跳过的 live smoke）：30 条中文 golden question 以假模型替换 SQL 文本，真实走快照/工具/提示词/IR 校验/`execute_guarded_sql`，按 AST 断言表、聚合、时间过滤与维度，并断言事件序；6 条未登记指标/字段走 `clarify` 且零模型调用；自纠 1→2 次成功、3 次非法 SQL `SMQ-DP-003` 且零执行、执行错误重试后成功/耗尽 `SMQ-DP-005`、调用预算 `SMQ-DP-004`、慢模型超时 `SMQ-DP-004`；提示词缺失零调用、模板来自快照而非内联；工具过滤隐藏表/列/指标、模型请求隐藏列在执行层 `SMQ-DP-006`；`usage` 按角色写入 `dp_query_turn`；源码扫描无厂商 SDK 导入/具体模型 id。`@pytest.mark.llm` 3 条真实网关 smoke 默认跳过（`SMQ_RUN_LLM_TESTS=1` + `SMQ_LITELLM_API_BASE/API_KEY`）。
   - `202612291200` 迁移：空库/0009 上 `usage` 列升级、降级删除、再次升级，`alembic check` 通过。
   - 结果格式化与图表（13 条）：250 行结果截断为 200 行且 `row_count=250`/`truncated=true`、执行器截断标记、Decimal 保留标度字符串（`"123.4500"`/`"100"`）、naive 时间补 UTC、带偏移时间保留偏移、NULL 保持 `null`；单维度+单度量 `bar`、时间维度 `line`、双维度 `table`、占比且 ≤8 类 `pie`、>8 类不用 `pie`；LLM 建议在 `table` 规则下被采纳、非法建议回退 `table` 且 `reason` 含拒绝原因、非 `table` 规则忽略建议。
+  - 容量与闸门（3 条）：池设为 1 并占满后请求 `503 SMQ-SYS-001`（`retryable`）；同一 model 两个并发导入一个成功、一个 `409 SMQ-SEM-002`（带 `model_id`）；占满唯一全局槽后另一 model 导入 `429 SMQ-SYS-002`。`/healthz.database_pool` 断言大小/借出/等待/利用率字段与 `capacity = size + max_overflow`。
 - 依赖 compose 中的 PostgreSQL（5433）与 Redis（6380）；默认使用测试库 `smq_test` 与 Redis DB 15，可用 `SMQ_TEST_DATABASE_URL` / `SMQ_TEST_REDIS_URL` 覆盖（会话开始会 DROP/CREATE 测试库，切勿指向真实库）。
 
 ## 10. 依赖版本
@@ -703,13 +748,15 @@ make typecheck   # mypy(strict, app/tests/alembic env) + vue-tsc --noEmit
 
 ## 12. 契约确认点 / 已知限制
 
+**ADR 规则**：凡偏离外部契约、修改数据模型（新增/修改 Alembic 迁移）或引入新组件/依赖/基础设施，必须先在 `docs/adr/` 新增 ADR（背景/决策/后果/何时重评），再实现；编号从 ADR-0001 连续递增，索引见 [`docs/adr/README.md`](docs/adr/README.md)。已记录四项 M2 决策：确定性 intent/plan/format、工具确定性调用与次数硬限、越权 SQL 使用 `SMQ-DP-006`、语义导入并发闸门。
+
 - **已按确认实现**：错误信封、`TokenResponse` / `PermissionsResponse` 字段、扁平权限接口（无菜单接口）、`resource:action` 权限码、登录时解析租户且无 header 切换、30min/8h TTL、refresh 轮换与吊销。
 - `username` 已由 `0005` 落为独立列（当前值等于 email）；登录、token、`/me` 均按 `username` 查询与展示。
 - 权限码映射：`dp:query:execute → query:run`、`dp:query:read → session:read:self`、`cp:permission:read → role:read`；旧 role-link 会合并并去重，升级后无需人工重授。仅 5 个孤立旧码（`cp:tenant:read/write`、`cp:eval:read/write`、`dp:feedback:write`）被删除。
 - 迁移 `0004` 降级无法恢复被删除旧码的 role-link（见 §5）。
 - 迁移 `0008` 降级会丢弃同一 agent 名下除最新版以外的历史版本（legacy 无 `version` 列），但最新版本的版本号会暂存进 legacy `config` 并在再次升级时恢复，不会重置为 1；存在 role 配额行时降级直接报错（见 §5、§8.5）。
 - refresh 轮换未实现“重放检测后吊销整个 token family”；当前仅单 jti 吊销 + 用户级批量吊销，如需更强防护在 M1 扩展。
-- Redis 仅用于权限指纹缓存与 refresh 吊销表；分布式锁/限流（Redis 定位）在 M1/M2 接入，M0 不预置业务逻辑。
+- Redis 用于权限指纹缓存、refresh 吊销表，以及语义导入的每 model 锁与全局并发信号量（`app/services/import_gate.py`）；其余分布式锁/限流暂未接入。
 - 前端仅空壳：登录页 + 概览页 + 404；静默刷新逻辑已在 store 中实现，统一请求拦截器随 M1 业务页面落地。
 - 语义导入同时接受 JSON 传输（`content` / `tables` / `columns` / `metrics`）与 multipart 文件；两者结果一致，仍受 5 MiB 上限与整单拒绝语义约束。
 - **已知限制（multipart 大小）**：multipart 走 `request.form()`，Starlette 会先解析整个 multipart 再交给端点，因此 5 MiB 上限只能在解析后按 `UploadFile.size`/流式累计字节拒绝；解析前无法预判。生产环境必须同时配置反向代理/网关的请求体上限（传输层）作为 DoS 面防线。JSON 路径已做到读前截断（先看 Content-Length，再流式累计中断）。
@@ -720,6 +767,11 @@ make typecheck   # mypy(strict, app/tests/alembic env) + vue-tsc --noEmit
 - 断连时的轮次取消持久化使用 shielded task 完成，因此客户端断开后不再接收任何帧；响应已完成时服务端仍可能记录协议违规日志（终态后的帧无法再送达客户端）。
 - `rows_preview.row_count` 是执行器返回的行数而非数据库真实总数（不额外发 COUNT）；前端如展示“总计”需明示该口径。`chart_spec.series[].data` 与预览行一一对应，超 200 行时只覆盖预览范围。
 - 图表建议只在规则结果为 `table` 时向 `format` 角色发起；建议复验失败会回退 `table` 并在 `reason` 中留下拒绝原因，不单独发送 `warning` 事件。
+- `/healthz.capabilities` 反映**配置**（generator、哪些角色可能走模型、图表建议开关、工具上限），不解析当前快照是否真的有 `format` 提示词；没有 `format` 提示词时不会发起图表建议调用。
+- `/healthz.database_pool.waiting` 读取 SQLAlchemy 内部 asyncio 队列（`AsyncAdaptedQueuePool._pool._queue._getters`）；SQLAlchemy 2.0 未公开该计数，升级版本时需回归此字段，缺失时降级为 0。
+- 导入锁与信号量槽的租约默认 300 s，必须大于最慢导入；超过租约仍在运行的导入可能被第二个导入并发进入（同一 model 的唯一约束仍兜底），调大 `SMQ_IMPORT_LOCK_TTL_SECONDS` 前先评估单次导入上限。
+- `SMQ_TURN_MAX_TOOL_CALLS` 默认 20；当前模型不会自选工具（`LiteLlmChatModel` 不把 tools 传给网关），该上限是未来放开工具调用时的硬保险，不改变现有链路。
+- `SMQ-DP-006` 的 WARN 与审计 detail 会保存原始 SQL 和被拒标识，需按日志/审计保留与访问策略保护；审计写失败不影响终态。
 - Demo 脚本与 Locust 均为联调/压测工具，不参与运行时启动；压测数字只用于相对瓶颈，见 `docs/perf-m2.md`。
 - 审计本块只提供只读查询；管理面不写审计，查询审计写入随数据面 SQL 执行落地。
 - Doris 仅 mock 验证，目标版本 2.1；M3 部署前必须完成 §7.3 的五项真实实例 smoke，通过前 `verification_status` 保持 `unverified`。

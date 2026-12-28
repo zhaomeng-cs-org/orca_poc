@@ -40,8 +40,13 @@ class Settings(BaseSettings):
     # -- database --------------------------------------------------------
     database_url: str = "postgresql+asyncpg://smq:smq@localhost:5433/smq"
     database_echo: bool = False
-    db_pool_size: int = 5
-    db_max_overflow: int = 5
+    # Per-service pools: each ASGI process owns one engine. Sizes are derived
+    # from the concurrency targets in README "容量与连接池" (query-svc: 100
+    # concurrent turns; admin-svc: 4 gated imports + admin CRUD).
+    admin_db_pool_size: int = 10
+    admin_db_max_overflow: int = 5
+    query_db_pool_size: int = 25
+    query_db_max_overflow: int = 10
     db_pool_timeout_seconds: float = 5.0
     db_health_timeout_seconds: float = 1.5
 
@@ -63,6 +68,12 @@ class Settings(BaseSettings):
     refresh_token_ttl_hours: int = 8
     password_min_length: int = 8
 
+    # -- semantic import concurrency -------------------------------------
+    # Imports are heavy (parse + one transaction); bound how many run at once
+    # across all replicas. The per-model lock is always exclusive.
+    import_max_concurrency: int = 4
+    import_lock_ttl_seconds: int = 300
+
     # -- datasource adapters ---------------------------------------------
     datasource_pool_min_size: int = 0
     datasource_pool_max_size: int = 5
@@ -82,6 +93,9 @@ class Settings(BaseSettings):
     # Only the table rule asks the format role for a chart suggestion; the
     # deterministic rule still validates every suggestion.
     turn_chart_llm_suggestion: bool = True
+    # Hard ceiling enforced by the toolkit wrapper, independent of how many
+    # tools the model chooses to call.
+    turn_max_tool_calls: int = 20
     # LiteLLM proxy/route credentials. Model names are role aliases resolved by
     # deploy/litellm-config.yaml; app code never names a concrete model id.
     litellm_api_base: str | None = None

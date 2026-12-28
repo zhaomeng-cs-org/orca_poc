@@ -111,13 +111,31 @@ class ImportScenario(_LoginMixin, HttpUser):
 
     @task
     def import_yaml(self) -> None:
-        self.client.post(
+        started = time.perf_counter()
+        with self.client.post(
             f"/api/v1/admin/semantic-models/{MODEL_ID}/import",
             headers=self.auth_headers,
             files={"file": ("perf_semantic.yaml", YAML_BYTES, "application/x-yaml")},
             data={"dry_run": "true"},
+            catch_response=True,
             name="POST /api/v1/admin/semantic-models/{id}/import",
-        )
+        ) as response:
+            # The concurrency gate turns extra imports into fast 409 (same
+            # model) or 429 (global slots). Those are admission decisions, not
+            # failures; only 5xx/network errors count as failures.
+            if response.status_code in {200, 409, 429}:
+                outcome = "import_accepted" if response.status_code == 200 else "import_rejected"
+                self.environment.events.request.fire(
+                    request_type="IMPORT",
+                    name=outcome,
+                    response_time=(time.perf_counter() - started) * 1000,
+                    response_length=len(response.content),
+                    exception=None,
+                    context={"status": response.status_code},
+                )
+                response.success()
+            else:
+                response.failure(f"HTTP {response.status_code}: {response.text[:200]}")
 
 
 class QueryScenario(_LoginMixin, HttpUser):
