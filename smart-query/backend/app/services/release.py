@@ -297,12 +297,40 @@ async def build_snapshot(
         or (row.target_type == "metric" and row.target_id in metric_ids)
     ]
 
+    # Published prompts are part of the immutable release: generators never
+    # read cp_prompt_template at turn time and never inline prompt text.
+    prompt_rows = list(
+        (
+            await session.scalars(
+                select(PromptTemplate)
+                .where(PromptTemplate.tenant_id == tenant_id, PromptTemplate.status == "active")
+                .order_by(PromptTemplate.code, PromptTemplate.version.desc())
+            )
+        ).all()
+    )
+    prompt_by_code: dict[str, dict[str, Any]] = {}
+    for row in prompt_rows:
+        prompt_by_code.setdefault(
+            row.code,
+            {
+                "id": str(row.id),
+                "code": row.code,
+                "name": row.name,
+                "template_type": row.template_type,
+                "content": row.content,
+                "variables": list(row.variables or []),
+                "version": row.version,
+            },
+        )
+
     table_by_id = {table.id: table for table in tables}
+    model_by_id = {model.id: model for model in models}
     dimensions_by_metric: dict[uuid.UUID, list[MetricDimension]] = {}
     for dimension in dimensions:
         dimensions_by_metric.setdefault(dimension.metric_id, []).append(dimension)
 
     snapshot: dict[str, Any] = {
+        "prompts": prompt_by_code,
         "datasources": [
             {
                 "id": str(item.id),
@@ -321,6 +349,11 @@ async def build_snapshot(
             {
                 "id": str(item.id),
                 "model_id": str(item.model_id),
+                "datasource_id": (
+                    str(model_by_id[item.model_id].datasource_id)
+                    if item.model_id in model_by_id
+                    else None
+                ),
                 "table_name": item.table_name,
                 "business_name": item.business_name,
                 "comment": item.comment,

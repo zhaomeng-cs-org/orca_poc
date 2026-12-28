@@ -82,6 +82,8 @@ class ErrorCode(StrEnum):
     AGENT_CONFLICT = "SMQ-AGT-002"
     AGENT_IMMUTABLE = "SMQ-AGT-003"
     # data plane / SQL safety
+    LLM_BUDGET_EXCEEDED = "SMQ-DP-004"
+    SQL_EXECUTION_FAILED = "SMQ-DP-005"
     SQL_VALIDATION_FAILED = "SMQ-DP-003"
     SQL_FORBIDDEN = "SMQ-DP-006"
     QUOTA_EXCEEDED = "SMQ-DP-007"
@@ -251,6 +253,12 @@ class QuotaExceededError(AppError):
     code = ErrorCode.QUOTA_EXCEEDED
     http_status = status.HTTP_429_TOO_MANY_REQUESTS
     default_message = "Query quota exceeded"
+
+
+class SqlExecutionError(AppError):
+    code = ErrorCode.SQL_EXECUTION_FAILED
+    http_status = status.HTTP_500_INTERNAL_SERVER_ERROR
+    default_message = "SQL execution failed"
 
 
 class ReleaseNotFoundError(AppError):

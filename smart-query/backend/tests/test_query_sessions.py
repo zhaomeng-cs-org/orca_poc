@@ -712,6 +712,8 @@ async def test_turn_state_rows_are_persisted(
         assert row is not None
         assert row.status == "done"
         assert row.trace["events"][-1] == "done"
+        assert row.usage == {"prompt_tokens": 0, "completion_tokens": 0}
+        assert row.trace["usage"] == row.usage
         session_row = await db.get(QuerySession, uuid.UUID(session["session_id"]))
         assert session_row is not None
         assert session_row.turn_count == 1

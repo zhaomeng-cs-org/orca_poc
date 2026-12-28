@@ -43,7 +43,10 @@ SSE_HEADERS = {
 def _turn_generator(request: Request) -> TurnGenerator:
     generator: TurnGenerator | None = getattr(request.app.state, "turn_generator", None)
     if generator is None:
-        generator = build_turn_generator(request.app.state.settings)
+        generator = build_turn_generator(
+            request.app.state.settings,
+            session_factory=request.app.state.session_factory,
+        )
         request.app.state.turn_generator = generator
     return generator
 

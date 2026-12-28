@@ -154,9 +154,13 @@ class MockTurnGenerator:
         ]
 
 
-def build_turn_generator(settings: Settings) -> TurnGenerator:
+def build_turn_generator(settings: Settings, *, session_factory: Any = None) -> TurnGenerator:
     if settings.turn_generator == "mock":
         return MockTurnGenerator(settings.turn_mock_script)
+    if settings.turn_generator == "agentscope":
+        from app.query.orchestrator import AgentTurnGenerator
+
+        return AgentTurnGenerator(settings, session_factory=session_factory)
     raise ValueError(f"unsupported turn generator {settings.turn_generator!r}")
 
 

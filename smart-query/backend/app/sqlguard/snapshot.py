@@ -27,6 +27,7 @@ class SnapshotColumn:
     column_name: str
     pii_level: str = "L0"
     mask_rule: str | None = None
+    is_visible: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +85,7 @@ class Snapshot:
                     column_name=str(raw.get("column_name", "")),
                     pii_level=str(raw.get("pii_level", "L0")),
                     mask_rule=(str(raw["mask_rule"]) if raw.get("mask_rule") else None),
+                    is_visible=bool(raw.get("is_visible", True)),
                 )
             )
 
@@ -135,7 +137,10 @@ class Snapshot:
         return table is not None and table.is_visible
 
     def columns(self, table_name: str) -> tuple[SnapshotColumn, ...]:
-        return self.columns_by_table.get(table_name, ())
+        """Return only columns the release exposes to the data plane."""
+        return tuple(
+            column for column in self.columns_by_table.get(table_name, ()) if column.is_visible
+        )
 
     def column(self, table_name: str, column_name: str) -> SnapshotColumn | None:
         for column in self.columns(table_name):

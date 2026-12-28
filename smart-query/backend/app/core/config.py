@@ -74,8 +74,15 @@ class Settings(BaseSettings):
     datasource_row_limit_max: int = 5000
 
     # -- data plane turns / SSE ------------------------------------------
-    turn_generator: Literal["mock"] = "mock"
+    turn_generator: Literal["agentscope", "mock"] = "agentscope"
     turn_mock_script: Literal["normal", "error", "clarify", "timeout"] = "normal"
+    # Whole-turn orchestration budget (all roles, including SQL retries).
+    turn_llm_max_calls: int = 3
+    turn_llm_timeout_seconds: float = 25.0
+    # LiteLLM proxy/route credentials. Model names are role aliases resolved by
+    # deploy/litellm-config.yaml; app code never names a concrete model id.
+    litellm_api_base: str | None = None
+    litellm_api_key: SecretStr | None = None
     sse_heartbeat_seconds: float = 15.0
     sse_turn_timeout_seconds: float = 300.0
     # After a terminal event the transport peeks for one extra item so a

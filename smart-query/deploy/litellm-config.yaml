@@ -1,0 +1,27 @@
+# LiteLLM gateway sample: application code asks for the role aliases only.
+# Replace the upstream model ids/credentials with the deployment's own values.
+model_list:
+  - model_name: intent
+    litellm_params:
+      model: openai/gpt-4o-mini
+      api_key: os.environ/SMQ_LITELLM_UPSTREAM_KEY
+  - model_name: plan
+    litellm_params:
+      model: openai/gpt-4o
+      api_key: os.environ/SMQ_LITELLM_UPSTREAM_KEY
+  - model_name: sql
+    litellm_params:
+      model: openai/gpt-4o
+      api_key: os.environ/SMQ_LITELLM_UPSTREAM_KEY
+  - model_name: format
+    litellm_params:
+      model: openai/gpt-4o-mini
+      api_key: os.environ/SMQ_LITELLM_UPSTREAM_KEY
+
+router_settings:
+  routing_strategy: simple-shuffle
+  num_retries: 0
+
+general_settings:
+  # The data plane authenticates to LiteLLM with this key when configured.
+  master_key: os.environ/SMQ_LITELLM_API_KEY
