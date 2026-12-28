@@ -84,6 +84,8 @@ class ErrorCode(StrEnum):
     # data plane / SQL safety
     SQL_VALIDATION_FAILED = "SMQ-DP-003"
     SQL_FORBIDDEN = "SMQ-DP-006"
+    QUOTA_EXCEEDED = "SMQ-DP-007"
+    TURN_TIMEOUT = "SMQ-DP-008"
 
 
 class AppError(Exception):
@@ -243,6 +245,12 @@ class SqlPermissionError(AppError):
     code = ErrorCode.SQL_FORBIDDEN
     http_status = status.HTTP_403_FORBIDDEN
     default_message = "SQL references data outside the released semantic layer"
+
+
+class QuotaExceededError(AppError):
+    code = ErrorCode.QUOTA_EXCEEDED
+    http_status = status.HTTP_429_TOO_MANY_REQUESTS
+    default_message = "Query quota exceeded"
 
 
 class ReleaseNotFoundError(AppError):

@@ -39,6 +39,7 @@ ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
     403: {"model": ErrorEnvelope, "description": "缺少所需权限（SMQ-RBAC-001）"},
     409: {"model": ErrorEnvelope, "description": "资源冲突（如数据源代码重复/仍被引用）"},
     413: {"model": ErrorEnvelope, "description": "上传文件超过大小上限（SMQ-COMMON-413）"},
+    429: {"model": ErrorEnvelope, "description": "配额超限（SMQ-DP-007）"},
     415: {"model": ErrorEnvelope, "description": "不支持的请求 Content-Type（SMQ-COMMON-415）"},
     422: {
         "model": ErrorEnvelope,

@@ -31,16 +31,17 @@ smart-query/
 │   ├── alembic.ini
 │   ├── alembic/
 │   │   ├── env.py           # 异步 Alembic，SMQ_DATABASE_URL 注入
-│   │   └── versions/        # 0001–0009：RBAC、语义层、会话审计、权限码归一化、username、数据源、语义层整改、发布/配额/审计/Agent 版本、Agent 单 active 版本
+│   │   └── versions/        # 0001–0009（RBAC、语义层、会话审计、权限码归一化、username、数据源、语义层整改、发布/配额/审计/Agent 版本、Agent 单 active 版本）+ 202612291100/202612291200（轮次澄清与查询索引、按角色 usage）
 │   ├── app/
 │   │   ├── core/            # config / db / redis / security / rbac / errors / contracts / logging / bootstrap / app_factory
 │   │   ├── models/          # base(mixins) / rbac / semantic / query
-│   │   ├── schemas/         # auth / common / datasources / semantic 等 Pydantic 契约
-│   │   ├── services/        # auth、datasources、semantic（CRUD/validate/graph）、semantic_import（YAML/CSV）
+│   │   ├── schemas/         # auth / common / datasources / semantic / query 等 Pydantic 契约
+│   │   ├── services/        # auth、datasources、semantic（CRUD/validate/graph）、semantic_import（YAML/CSV）、query（会话/轮次/配额预检）
 │   │   ├── datasources/     # DatasourceAdapter：base / secret / pg / doris / registry
+│   │   ├── sqlguard/        # 统一 IR、PG/Doris 解析回写、行过滤/脱敏与唯一执行入口
 │   │   ├── admin/           # admin-svc：main.py + api/v1/{auth,rbac,datasources,semantic}.py
-│   │   └── query/           # query-svc：main.py + api/v1/ping.py
-│   └── tests/               # pytest-asyncio + httpx AsyncClient（80 条用例）+ fixtures/（YAML/CSV 样例）
+│   │   └── query/           # query-svc：main.py + api/v1/{ping,sessions}.py + generators(mock) + sse
+│   └── tests/               # pytest-asyncio + httpx AsyncClient + 增量 SSE ASGI transport + fixtures/（YAML/CSV 样例）
 └── frontend/                # Vue 3 + TS + Vite + Pinia + Vue Router（空壳）
     └── src/
         ├── api/             # client.ts（统一信封解析）、auth.ts（契约类型）
@@ -48,7 +49,7 @@ smart-query/
         ├── router/ views/ assets/
 ```
 
-M2+ 的预留位：`app/query`（Agent/SSE）、`app/core` 中 Redis 锁/限流接入点；依赖清单里以注释形式固定了 LiteLLM / AgentScope / Temporal / RocketMQ / sqlglot（M0 不安装）。
+M2 已完成 SQL 安全层与数据面会话/SSE 骨架；Agent 运行时（AgentScope/LiteLLM）、Temporal / RocketMQ 编排、导出/评测与配额计量在后续块接入。依赖清单里以注释形式固定了 LiteLLM / AgentScope / Temporal / RocketMQ（尚未安装）。
 
 ## 3. 快速开始
 
@@ -528,6 +529,45 @@ guard_sql(sql: str, dialect: Literal["pg", "doris"], snapshot, principal)
 - 强制 LIMIT（默认 200 / 上限 5000）与 SELECT 白名单只由安全层产生；`run_select` 是适配器受控底层，只接受安全层已改写的 SQL、参数和 LIMIT，**不暴露给任何路由或业务服务直接调用**。`tests/test_sqlguard.py::test_no_sql_execution_bypasses_the_guard` 扫描 `app/` 断言：`.run_select(` 的唯一调用点是 `sqlguard/execute.py`，定义只存在于两个适配器、抽象基类与执行协议；并断言入口源码中 `guard_sql(` 位于 `run_select(` 之前。被拒绝的 SQL 不会触达适配器（测试断言执行器零调用）。
 - 数据源连接探活（`probe_readonly`）只执行固定内建语句（`SELECT 1`、故意写入以证明只读、`ROLLBACK`），不接受调用方 SQL，也不走 `run_select`；它不是可注入 SQL 的执行入口，路由只触发固定探针。
 
+### 8.9 会话与 SSE 链路骨架（M2 第二块）
+
+**REST 会话接口（query-svc）**
+
+| 方法 | 路径 | 权限 | 说明 |
+| --- | --- | --- | --- |
+| `POST` | `/api/v1/query/sessions` | `query:run` | 创建会话，绑定当前租户生效 release，返回 `{session_id, release_id}`（201） |
+| `GET` | `/api/v1/query/sessions/{sid}` | `session:read:self` 或 `session:read:all` | 会话详情（状态、turn_count、release_id）；他人会话 404 |
+| `GET` | `/api/v1/query/sessions/{sid}/turns` | 同上 | 轮次历史，`limit`(1–500)/`offset` 分页，`items/total/limit/offset` |
+| `POST` | `/api/v1/query/sessions/{sid}/turns` | `query:run` | `{question, clarification?}`，返回 `text/event-stream` |
+
+- 租户/用户来自 Principal，不接受请求体或 header 覆盖；他人会话对 `session:read:self` 用户表现为 404（不泄露存在性），`session:read:all` 可读他人会话与历史。
+- 会话/轮次只写数据面表 `dp_query_session` / `dp_query_turn`，不改 `cp_*`；`0009` 增加 `dp_query_turn.clarification` 与 `(tenant_id, created_at)` 索引（配额扫描 + 历史排序）。
+- 多轮上下文只取当前会话最近 **3 个已完成轮次**，加上本轮命中的语义层快照；完整历史只用于展示。
+- 配额只做**预检**：按天/月调用 M1 的生效配额解析，统计当前用户自周期起点以来的非取消轮次；超限直接 `429 SMQ-DP-007`，不创建轮次、不写计量（`dp_quota_usage` 计量在 M3）。
+
+**SSE 事件契约（外部契约，改名/改序需版本化）**
+
+- 每个数据帧固定 `event: <name>\ndata: <json>\n\n`；`data` 必含 `seq`（从 0 开始、单调递增，仅供客户端去重/补洞）与 `turn_id`。
+- 顺序固定，可选段可跳过但不可重排：
+  1. `accepted` `{turn_id, release_id}`
+  2. `intent` `{intent, entities[], confidence, ambiguity[]}`
+  3. `semantic_hits` `{tables[{id,name}], metrics[{code,name}], columns[]}`
+  4. `sql_draft` `{sql, dialect}`
+  5. `sql_checked` `{sql_rewritten, applied_policies[{type: row_filter|column_mask|limit, detail}], warnings[]}`
+  6. `rows_preview` `{columns[{name,type}], rows[][], row_count, truncated}`
+  7. `chart_spec` `{chart_type, x, y, series[], reason}`
+  8. 终态**恰好一个**：`done {latency_ms, usage}` / `error {code,message,details,recoverable,suggested_action}` / `clarify {question,options[],field}`
+- `ping` 每 `SMQ_SSE_HEARTBEAT_SECONDS`（默认 15s）发送 `event: ping\n\n`，无 `data`、不占 `seq`；终态后立即关闭，不再发送任何帧。
+- `clarify` 是终态但**不是错误**：该轮状态记为 `clarify`，问题写入 `answer`；下一轮带 `clarification` 可继续。
+- 客户端断连：每帧检查 `request.is_disconnected()`，断连即取消生成器任务（`aclose` + `finally`）、不发送 `done`、不消耗配额；轮次落为 `cancelled`。该持久化用 shielded task，避免与 Starlette 的取消竞争导致轮次停在 `pending`。
+- 生成器违反协议（首帧不是 `accepted`、顺序回退、终态后继续产出）会记录 `sse_protocol_violation` / `sse_generator_yielded_after_terminal` 并抛 `SseProtocolError`；`SMQ_SSE_TERMINAL_AUDIT_SECONDS` 是终态后检测窗口。响应头已发出时客户端只能看到已刷出的帧，错误由服务端日志/测试断言保证。
+
+**生成器与配置**
+
+- `TurnGenerator` 协议为 `run(ctx) -> AsyncIterator[TurnEvent]`，事件是 Pydantic 模型；下一块用 AgentScope/LiteLLM 实现同一协议，**不改 SSE/事件契约**。
+- 本块只有 `MockTurnGenerator`，`SMQ_TURN_GENERATOR=mock`、`SMQ_TURN_MOCK_SCRIPT=normal|error|clarify|timeout`，用于打通正常、错误、澄清、超时四条路径；`timeout` 触发的终态错误码为 `SMQ-DP-008`。
+- `SMQ_SSE_TURN_TIMEOUT_SECONDS`（默认 300）控制单轮总预算；超时同样以 `error SMQ-DP-008` 结束并清理生成器。
+- 测试用 `tests/sse_client.py` 的增量 ASGI transport 真实读取流并模拟 `http.disconnect`（stock `httpx.ASGITransport` 会缓冲整个响应，无法测断连）。
 
 ## 9. 测试
 
@@ -535,10 +575,10 @@ guard_sql(sql: str, dialect: Literal["pg", "doris"], snapshot, principal)
 make test
 ```
 
-- `pytest` + `pytest-asyncio` + `httpx.AsyncClient` + `asgi-lifespan`，真实走 ASGI 与 PostgreSQL/Redis；共 **210 条**。
+- `pytest` + `pytest-asyncio` + `httpx.AsyncClient` + `asgi-lifespan`，真实走 ASGI 与 PostgreSQL/Redis；共 **224 条**。
 - 会话开始时 DROP/CREATE 独立测试库 `smq_test`，执行 `alembic upgrade head`，并 flush Redis DB 15 —— 可重复运行。`tests/test_migration_0004.py` 另建临时库，在 0003 上灌入旧权限/角色/用户数据后升级到 head，断言旧授权直接映射为新码、无重复 link、孤立码被删。
 - 验证环境：Podman（`postgres:16-alpine`、`redis:7`），与 compose 文件、`.env.example` 的端口/账号一致。
-- 覆盖（共 210 条）：
+- 覆盖（共 224 条）：
   - 登录成功（字段集合/1800 秒/用户与租户）、密码错误、未知租户、显式/默认 tenant_code；
   - 缺 token / 坏 token / 无权限 403、授权 200（并断言权限目录恰为 26 个新码、无 `cp:/dp:` 残留）；
   - `/me` 与扁平 `/me/permissions`（permissions/roles/perm_fingerprint）；请求头无法切换租户；
@@ -561,6 +601,8 @@ make test
   - 激活：发布切换旧 activation（`is_current=false` + `superseded_by`）、active 查询、按 target 回滚到更早 published、无更早历史时 skipped、回滚不新增 release 版本、部分唯一索引冲突；配额：tenant/role/user 优先级与来源、跨 role 最严格合并、更新/删除回退、重复 409；审计：用户/状态/时间窗过滤、稳定分页、只读不新增行；Agent/提示词：同名连续版本、发布归档旧 active、并发发布同名两 draft 只留一个 active、published 不可改删、release 引用 active 版本；
   - 0008 带旧数据迁移：release content/checksum/created_by 重命名并保留快照、quota 旧列映射到 subject/caps（tenant/user 存 `scope_id` uuid）、agent 补 version、audit 补 status、activation 部分唯一索引；同 agent 多版本降级 0007 保留最新版本且再次升级后版本号不重置；存在 role 配额时降级报错拒绝（不静默删行），清理后降级成功并再次升级，`alembic check` 通过。
   - SQL 安全层（114 条，PG/Doris 双方言参数化）：43 类恶意 SQL（DDL/DML/多语句/注释分隔/写 CTE/跨 schema/隐藏/未知表/未知列/FROM/JOIN/子查询/EXISTS/标量子查询/UNION/注释藏表名/UDF/文件与系统函数/非法 EXTRACT 片段/FOR UPDATE）逐条断言错误码与 `rule/location/snippet`；LIMIT 缺省/上限/非法；行过滤绑定参数与 OR 优先级；PII 脱敏（含函数包裹、CTE、UNION）；`SELECT *` 展开与重名别名；PG/Doris IR 等价；回写 round-trip；快照可见性边界；唯一执行入口（校验先于 `run_select`、拒绝时零执行、LIMIT/参数透传）与源码扫描断言无第二条执行路径。
+  - 会话与 SSE（12 条）：正常脚本完整事件序 / `seq` 0..n / 全帧带 `turn_id` / 恰好一个终态且最后；`clarify` 终态非错误、下一轮带 `clarification` 继续并落库；`error` 字段与终态后无后续帧；心跳 `ping` 插入数据帧之间且不改变 `seq`（通过 settings 缩短间隔）；真实增量 ASGI 流中断连 → 生成器 `finally` 执行、无 `done`、轮次 `cancelled`；终态后继续产出 → 日志 + `SseProtocolError`（传输层直测）；超时脚本返回 `SMQ-DP-008`；权限（无 `query:run` 403、他人会话 404、`session:read:all` 可读、无读权限 403、缺失会话 404）；配额超限 429 `SMQ-DP-007` 且不创建轮次；轮次状态与 `turn_count` 持久化。
+  - 0009 迁移：0008 上无 `clarification`/索引，升级后存在；降级删除后再次升级，`alembic check` 通过。
 - 依赖 compose 中的 PostgreSQL（5433）与 Redis（6380）；默认使用测试库 `smq_test` 与 Redis DB 15，可用 `SMQ_TEST_DATABASE_URL` / `SMQ_TEST_REDIS_URL` 覆盖（会话开始会 DROP/CREATE 测试库，切勿指向真实库）。
 
 ## 10. 依赖版本
@@ -591,7 +633,9 @@ make typecheck   # mypy(strict, app/tests/alembic env) + vue-tsc --noEmit
 - **已知限制（multipart 大小）**：multipart 走 `request.form()`，Starlette 会先解析整个 multipart 再交给端点，因此 5 MiB 上限只能在解析后按 `UploadFile.size`/流式累计字节拒绝；解析前无法预判。生产环境必须同时配置反向代理/网关的请求体上限（传输层）作为 DoS 面防线。JSON 路径已做到读前截断（先看 Content-Length，再流式累计中断）。
 - 语义层与发布已提供管理面 CRUD/校验/血缘图/快照/激活/回滚；发布门禁复用 `validate_model()`。数据面按 `release_id` 读取快照仍属 M2。
 - SQL 安全层与唯一执行入口 `execute_guarded_sql` 已就绪；问数/导出/评测/即席数据源 SQL 路由在后续 M2 块接入，接入时必须经该入口，不得直接调用适配器 `run_select`。
-- 配额本块只提供策略 CRUD 与生效值解析，不做实际计量/拦截（`dp_quota_usage` 已存在，接入在 M3）。
+- 配额本块提供策略 CRUD、生效值解析与数据面**预检**（超限 `429 SMQ-DP-007`），不做实际计量/扣减（`dp_quota_usage` 接入在 M3）。
+- 会话/SSE 本块使用 mock 生成器（`SMQ_TURN_GENERATOR=mock`），不调用 LLM；事件契约已冻结，下一块替换生成器实现不改传输层。新增终态错误码 `SMQ-DP-008`（轮次超时）为**追加**，未改名既有 `SMQ-DP-*`。
+- 断连时的轮次取消持久化使用 shielded task 完成，因此客户端断开后不再接收任何帧；响应已完成时服务端仍可能记录协议违规日志（终态后的帧无法再送达客户端）。
 - 审计本块只提供只读查询；管理面不写审计，查询审计写入随数据面 SQL 执行落地。
 - Doris 仅 mock 验证，目标版本 2.1；M3 部署前必须完成 §7.3 的五项真实实例 smoke，通过前 `verification_status` 保持 `unverified`。
 - 用户禁用 / 角色变更目前没有管理接口（M1），失效依赖调用 `invalidate_permissions()`；access token 30 分钟内仍可能命中缓存，显式失效后立即生效。
@@ -601,5 +645,5 @@ make typecheck   # mypy(strict, app/tests/alembic env) + vue-tsc --noEmit
 
 - **M0**：骨架、双服务、七版迁移、JWT + RBAC + 权限指纹、refresh 轮换吊销、测试、compose、前端空壳。
 - **M1**：数据源注册 CRUD + PG/Doris 适配器 + 只读探活（第一块）；语义层 / 指标 CRUD + YAML/CSV 导入 + validate + graph（第二块）；发布快照/门禁/激活/回滚、配额策略与生效值、审计查询、Agent/提示词版本（第三块，本次）；角色/用户管理留待后续。
-- **M2**：SQL 安全层（统一 IR、PG/Doris 解析回写、校验与行过滤/脱敏，本次第一块）；Agent 运行时 + SSE + 数据面按 release 生效、Temporal / RocketMQ 编排。
+- **M2**：SQL 安全层（统一 IR、PG/Doris 解析回写、校验与行过滤/脱敏）与数据面会话/SSE 骨架（事件序、终态、心跳、断连取消、配额预检，mock 生成器）；Agent 运行时、Temporal / RocketMQ 编排与计量在后续块。
 - **M3**：SQL 执行、配额计量与审计闭环。

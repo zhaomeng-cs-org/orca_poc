@@ -73,6 +73,15 @@ class Settings(BaseSettings):
     datasource_row_limit_default: int = 200
     datasource_row_limit_max: int = 5000
 
+    # -- data plane turns / SSE ------------------------------------------
+    turn_generator: Literal["mock"] = "mock"
+    turn_mock_script: Literal["normal", "error", "clarify", "timeout"] = "normal"
+    sse_heartbeat_seconds: float = 15.0
+    sse_turn_timeout_seconds: float = 300.0
+    # After a terminal event the transport peeks for one extra item so a
+    # generator that writes past its terminal fails loudly; 0 disables it.
+    sse_terminal_audit_seconds: float = 0.05
+
     # -- bootstrap seed --------------------------------------------------
     bootstrap_tenant_code: str = "default"
     bootstrap_tenant_name: str = "Default Tenant"

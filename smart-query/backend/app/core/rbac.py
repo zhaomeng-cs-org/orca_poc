@@ -211,3 +211,19 @@ def require_permission(code: str) -> PermissionChecker:
         return principal
 
     return dependency
+
+
+def require_any_permission(codes: tuple[str, ...]) -> PermissionChecker:
+    """Allow any one of ``codes``; report all accepted codes on denial."""
+
+    async def dependency(
+        principal: Annotated[Principal, Depends(get_current_principal)],
+    ) -> Principal:
+        if not any(principal.has_permission(code) for code in codes):
+            raise ForbiddenError(
+                "Permission denied",
+                details={"required_permission": "|".join(codes)},
+            )
+        return principal
+
+    return dependency

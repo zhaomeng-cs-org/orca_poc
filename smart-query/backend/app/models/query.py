@@ -84,13 +84,17 @@ class QuerySession(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
 
 class QueryTurn(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
     __tablename__ = "dp_query_turn"
-    __table_args__ = (UniqueConstraint("session_id", "turn_index"),)
+    __table_args__ = (
+        UniqueConstraint("session_id", "turn_index"),
+        Index("ix_dp_query_turn_tenant_id_created_at", "tenant_id", "created_at"),
+    )
 
     session_id: Mapped[uuid.UUID] = mapped_column(
         Uuid, ForeignKey("dp_query_session.id", ondelete="CASCADE"), nullable=False, index=True
     )
     turn_index: Mapped[int] = mapped_column(Integer, nullable=False)
     question: Mapped[str] = mapped_column(Text, nullable=False)
+    clarification: Mapped[str | None] = mapped_column(Text, nullable=True)
     answer: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="pending")
     model: Mapped[str | None] = mapped_column(String(128), nullable=True)
