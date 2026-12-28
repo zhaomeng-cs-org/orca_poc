@@ -76,6 +76,7 @@ os.environ.update(
     SMQ_BOOTSTRAP_ADMIN_PASSWORD=ADMIN_PASSWORD,
     SMQ_BOOTSTRAP_ON_STARTUP="true",
     SMQ_TURN_GENERATOR="mock",
+    SMQ_TURN_CHART_LLM_SUGGESTION="false",
 )
 
 from app.core.config import get_settings  # noqa: E402

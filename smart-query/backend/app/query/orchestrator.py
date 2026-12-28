@@ -14,8 +14,6 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from datetime import date, datetime
-from decimal import Decimal
 from string import Template
 from typing import Any
 
@@ -23,7 +21,14 @@ from app.core.config import Settings
 from app.core.errors import AppError, ErrorCode, SqlExecutionError
 from app.core.logging import get_logger
 from app.query.agentscope_runtime import AgentScopeRoleRunner
+from app.query.charting import (
+    ChartSuggester,
+    ChartSuggestion,
+    finalize_chart,
+    rule_chart,
+)
 from app.query.execution import DatasourceExecutorProvider, ExecutorProvider
+from app.query.formatting import format_preview
 from app.query.generators import TurnContext
 from app.query.llm import (
     LiteLlmClient,
@@ -34,14 +39,12 @@ from app.query.llm import (
 from app.query.semantic_tools import SemanticTools
 from app.schemas.query import (
     AcceptedEvent,
-    ChartSeries,
     ChartSpecEvent,
     ClarifyEvent,
     DoneEvent,
     ErrorEvent,
     IntentEvent,
     MetricHit,
-    PreviewColumn,
     RowsPreviewEvent,
     SemanticHitsEvent,
     SqlCheckedEvent,
@@ -55,6 +58,8 @@ from app.sqlguard.guard import Dialect, guard_sql
 logger = get_logger(__name__)
 
 SQL_PROMPT_CODE = "sql"
+FORMAT_PROMPT_CODE = "format"
+_UNSET = object()
 MAX_SQL_ATTEMPTS = 3
 _TIME_RANGE_PATTERNS: tuple[tuple[str, str], ...] = (
     (r"今天|今日", "today"),
@@ -143,8 +148,10 @@ class AgentTurnGenerator:
         llm_client: LlmClient | None = None,
         executor_provider: ExecutorProvider | None = None,
         session_factory: Any = None,
+        chart_suggester: ChartSuggester | object | None = _UNSET,
     ) -> None:
         self.settings = settings
+        self._chart_suggester_override = chart_suggester
         self.llm_client = llm_client or LiteLlmClient(
             api_base=settings.litellm_api_base,
             api_key=(
@@ -230,6 +237,7 @@ class AgentTurnGenerator:
         dialect = _dialect(snapshot)
         tools = SemanticTools(snapshot)
         toolkit = tools.build_toolkit()
+        chart_suggester = self._chart_suggester(runner, snapshot)
         intent = _parse_intent(tools, ctx)
 
         yield IntentEvent(
@@ -368,7 +376,13 @@ class AgentTurnGenerator:
                 warnings=list(execution.warnings),
                 execution=execution,
             )
-            for event in self._success_events(ctx, effective, recorder, started):
+            for event in await self._success_events(
+                ctx,
+                effective,
+                recorder,
+                chart_suggester,
+                started,
+            ):
                 yield event
             return
 
@@ -385,17 +399,63 @@ class AgentTurnGenerator:
             recoverable=False,
         )
 
-    def _success_events(
+    def _chart_suggester(
+        self,
+        runner: AgentScopeRoleRunner,
+        snapshot: dict[str, Any],
+    ) -> ChartSuggester | None:
+        override = self._chart_suggester_override
+        if override is not _UNSET:
+            return override  # type: ignore[return-value]
+        if not self.settings.turn_chart_llm_suggestion:
+            return None
+        prompt = _optional_prompt(snapshot, FORMAT_PROMPT_CODE)
+        if prompt is None:
+            return None
+        return LlmChartSuggester(runner, prompt)
+
+    async def _success_events(
         self,
         ctx: TurnContext,
         effective: _EffectiveSql,
         recorder: RecordingLlmClient,
+        chart_suggester: ChartSuggester | None,
         started: float,
     ) -> list[TurnEvent]:
         execution = effective.execution
         dialect = _dialect(ctx.release_snapshot or {})
-        columns, rows = _preview(execution)
-        chart = _chart(columns, rows)
+        columns, rows, row_count, truncated = format_preview(execution)
+
+        suggestion: ChartSuggestion | None = None
+        rule = rule_chart(columns, rows, ctx.question)
+        if (
+            chart_suggester is not None
+            and rule.chart_type == "table"
+            and len(recorder.calls) < recorder.max_calls
+        ):
+            try:
+                suggestion = await chart_suggester.suggest(
+                    question=ctx.question,
+                    rule_reason=rule.reason,
+                    columns=columns,
+                    rows=rows,
+                )
+            except Exception:
+                logger.warning(
+                    "chart_suggestion_failed",
+                    turn_id=str(ctx.turn_id),
+                    exc_info=True,
+                )
+        chart = finalize_chart(columns, rows, ctx.question, suggestion)
+        if suggestion is not None and "rejected" in chart.reason:
+            logger.warning(
+                "chart_suggestion_rejected",
+                turn_id=str(ctx.turn_id),
+                chart_type=suggestion.chart_type,
+                x=suggestion.x,
+                y=suggestion.y,
+                reason=chart.reason,
+            )
         return [
             SqlDraftEvent(sql=effective.candidate.sql, dialect=dialect),
             SqlCheckedEvent(
@@ -406,15 +466,15 @@ class AgentTurnGenerator:
             RowsPreviewEvent(
                 columns=columns,
                 rows=rows,
-                row_count=len(rows),
-                truncated=execution.truncated,
+                row_count=row_count,
+                truncated=truncated,
             ),
             ChartSpecEvent(
-                chart_type=chart["chart_type"],
-                x=chart["x"],
-                y=chart["y"],
-                series=chart["series"],
-                reason=chart["reason"],
+                chart_type=chart.chart_type,
+                x=chart.x,
+                y=chart.y,
+                series=chart.series,
+                reason=chart.reason,
             ),
             DoneEvent(
                 latency_ms=int((time.monotonic() - started) * 1000),
@@ -645,6 +705,78 @@ def _prompt_template(snapshot: dict[str, Any], code: str) -> str:
     return content
 
 
+def _optional_prompt(snapshot: dict[str, Any], code: str) -> str | None:
+    try:
+        return _prompt_template(snapshot, code)
+    except PromptTemplateMissingError:
+        return None
+
+
+class LlmChartSuggester:
+    """Fallback chart suggestion through the format role; rules still decide."""
+
+    def __init__(self, runner: AgentScopeRoleRunner, system_prompt: str) -> None:
+        self.runner = runner
+        self.system_prompt = system_prompt
+
+    async def suggest(
+        self,
+        *,
+        question: str,
+        rule_reason: str,
+        columns: list[Any],
+        rows: list[list[Any]],
+    ) -> ChartSuggestion | None:
+        payload = {
+            "question": question,
+            "rule_decision": "table",
+            "rule_reason": rule_reason,
+            "columns": [{"name": column.name, "type": column.type} for column in columns],
+            "sample_rows": rows[:10],
+            "response_schema": {
+                "chart_type": "bar|line|pie|table",
+                "x": "dimension column or null",
+                "y": "measure column or null",
+                "series": ["measure column"],
+                "reason": "short explanation",
+            },
+        }
+        raw = await self.runner.ask(
+            "format",
+            system_prompt=self.system_prompt,
+            payload=payload,
+        )
+        parsed = _parse_json_object(raw)
+        if parsed is None:
+            return None
+        chart_type = parsed.get("chart_type")
+        if not isinstance(chart_type, str):
+            return None
+        x = parsed.get("x")
+        y = parsed.get("y")
+        series = parsed.get("series")
+        reason = parsed.get("reason")
+        return ChartSuggestion(
+            chart_type=chart_type.strip().lower(),
+            x=str(x) if x is not None else None,
+            y=str(y) if y is not None else None,
+            series=[str(item) for item in series] if isinstance(series, list) else [],
+            reason=str(reason) if reason is not None else None,
+        )
+
+
+def _parse_json_object(raw: str) -> dict[str, Any] | None:
+    text = raw.strip()
+    fenced = re.match(r"^```(?:json)?\s*(.*?)\s*```$", text, flags=re.S)
+    if fenced:
+        text = fenced.group(1).strip()
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
 def _render_prompt(template: str, variables: dict[str, str]) -> str:
     return Template(template).safe_substitute(variables)
 
@@ -679,75 +811,6 @@ def _parse_sql_output(raw: str) -> _SqlCandidate:
                     note=str(note) if note is not None else None,
                 )
     return _SqlCandidate(sql=text)
-
-
-def _preview(execution: SqlExecution) -> tuple[list[PreviewColumn], list[list[Any]]]:
-    columns = [
-        PreviewColumn(name=name, type=_value_type(_first_value(execution.rows, name)))
-        for name in execution.columns
-    ]
-    rows = [[_json_value(row.get(name)) for name in execution.columns] for row in execution.rows]
-    return columns, rows
-
-
-def _first_value(rows: list[dict[str, Any]], name: str) -> Any:
-    for row in rows:
-        value = row.get(name)
-        if value is not None:
-            return value
-    return None
-
-
-def _value_type(value: Any) -> str:
-    if isinstance(value, bool):
-        return "boolean"
-    if isinstance(value, int):
-        return "integer"
-    if isinstance(value, (float, Decimal)):
-        return "number"
-    if isinstance(value, (datetime, date)):
-        return "timestamp"
-    if value is None:
-        return "unknown"
-    return "string"
-
-
-def _json_value(value: Any) -> Any:
-    if isinstance(value, Decimal):
-        return float(value)
-    if isinstance(value, (datetime, date)):
-        return value.isoformat()
-    return value
-
-
-def _chart(columns: list[PreviewColumn], rows: list[list[Any]]) -> dict[str, Any]:
-    numeric = [column for column in columns if column.type in {"integer", "number"}]
-    dimensions = [column for column in columns if column.type not in {"integer", "number"}]
-    if len(numeric) == 1 and dimensions:
-        index = columns.index(numeric[0])
-        return {
-            "chart_type": "bar",
-            "x": dimensions[0].name,
-            "y": numeric[0].name,
-            "series": [
-                ChartSeries(
-                    name=numeric[0].name,
-                    data=[row[index] for row in rows],
-                )
-            ],
-            "reason": "dimension plus one measure",
-        }
-    names = [column.name for column in columns]
-    return {
-        "chart_type": "table",
-        "x": names[0] if names else None,
-        "y": None,
-        "series": [
-            ChartSeries(name=name, data=[row[index] for row in rows])
-            for index, name in enumerate(names)
-        ],
-        "reason": "multiple or non-numeric columns",
-    }
 
 
 def _error(
