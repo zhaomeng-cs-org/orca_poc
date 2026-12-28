@@ -1,0 +1,770 @@
+"""AgentScope/LiteLLM question-answering orchestration.
+
+The pipeline is a deterministic DAG; AgentScope runs the one model role that
+produces SQL. Every SQL statement goes through ``execute_guarded_sql`` and at
+most two corrective retries may follow a structured validation/execution error.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import time
+import uuid
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from decimal import Decimal
+from string import Template
+from typing import Any
+
+from app.core.config import Settings
+from app.core.errors import AppError, ErrorCode, SqlExecutionError
+from app.core.logging import get_logger
+from app.query.agentscope_runtime import AgentScopeRoleRunner
+from app.query.execution import DatasourceExecutorProvider, ExecutorProvider
+from app.query.generators import TurnContext
+from app.query.llm import (
+    LiteLlmClient,
+    LlmBudgetExceededError,
+    LlmClient,
+    RecordingLlmClient,
+)
+from app.query.semantic_tools import SemanticTools
+from app.schemas.query import (
+    AcceptedEvent,
+    ChartSeries,
+    ChartSpecEvent,
+    ClarifyEvent,
+    DoneEvent,
+    ErrorEvent,
+    IntentEvent,
+    MetricHit,
+    PreviewColumn,
+    RowsPreviewEvent,
+    SemanticHitsEvent,
+    SqlCheckedEvent,
+    SqlDraftEvent,
+    TableHit,
+    TurnEvent,
+)
+from app.sqlguard.execute import SqlExecution, execute_guarded_sql
+from app.sqlguard.guard import Dialect, guard_sql
+
+logger = get_logger(__name__)
+
+SQL_PROMPT_CODE = "sql"
+MAX_SQL_ATTEMPTS = 3
+_TIME_RANGE_PATTERNS: tuple[tuple[str, str], ...] = (
+    (r"今天|今日", "today"),
+    (r"昨天|昨日", "yesterday"),
+    (r"最近\s*(\d+)\s*天|近\s*(\d+)\s*天", "last_n_days"),
+    (r"最近\s*(\d+)\s*周|近\s*(\d+)\s*周", "last_n_weeks"),
+    (r"最近\s*(\d+)\s*个月|近\s*(\d+)\s*个月", "last_n_months"),
+    (r"本周|这周", "this_week"),
+    (r"上周", "last_week"),
+    (r"本月|这个月", "this_month"),
+    (r"上个月|上月", "last_month"),
+    (r"本季度|这季度", "this_quarter"),
+    (r"上季度", "last_quarter"),
+    (r"今年|本年", "this_year"),
+    (r"去年", "last_year"),
+)
+
+
+class PromptTemplateMissingError(RuntimeError):
+    def __init__(self, code: str) -> None:
+        self.code = code
+        super().__init__(f"release snapshot is missing prompt template {code!r}")
+
+
+@dataclass(slots=True)
+class _GuardPrincipal:
+    tenant_id: uuid.UUID
+
+
+@dataclass(slots=True)
+class _Intent:
+    intent: str
+    confidence: float
+    ambiguity: list[dict[str, Any]]
+    entities: list[dict[str, Any]]
+    metrics: list[dict[str, Any]]
+    tables: list[dict[str, Any]]
+    columns: list[dict[str, Any]]
+    time_range: str | None
+    question: str
+    clarify: bool = False
+
+
+@dataclass(slots=True)
+class _Plan:
+    metrics: list[str] = field(default_factory=list)
+    tables: list[str] = field(default_factory=list)
+    dimensions: list[str] = field(default_factory=list)
+    time_range: str | None = None
+    time_column: str | None = None
+    group_by_time: bool = False
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "metrics": self.metrics,
+            "tables": self.tables,
+            "dimensions": self.dimensions,
+            "time_range": self.time_range,
+            "time_column": self.time_column,
+            "group_by_time": self.group_by_time,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class _SqlCandidate:
+    sql: str
+    note: str | None = None
+
+
+@dataclass(slots=True)
+class _EffectiveSql:
+    candidate: _SqlCandidate
+    guarded_sql: str
+    applied_policies: list[dict[str, Any]]
+    warnings: list[str]
+    execution: SqlExecution
+
+
+class AgentTurnGenerator:
+    """Real TurnGenerator: AgentScope SQL role + guarded execution."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        llm_client: LlmClient | None = None,
+        executor_provider: ExecutorProvider | None = None,
+        session_factory: Any = None,
+    ) -> None:
+        self.settings = settings
+        self.llm_client = llm_client or LiteLlmClient(
+            api_base=settings.litellm_api_base,
+            api_key=(
+                settings.litellm_api_key.get_secret_value()
+                if settings.litellm_api_key is not None
+                else None
+            ),
+            timeout=settings.turn_llm_timeout_seconds,
+        )
+        if executor_provider is not None:
+            self.executor_provider = executor_provider
+        elif session_factory is not None:
+            self.executor_provider = DatasourceExecutorProvider(session_factory, settings)
+        else:
+            raise ValueError("AgentTurnGenerator needs an executor provider or session factory")
+
+    async def run(self, ctx: TurnContext) -> AsyncIterator[TurnEvent]:
+        started = time.monotonic()
+        yield AcceptedEvent(release_id=ctx.release_id or uuid.UUID(int=0))
+        budget = max(1, int(self.settings.turn_llm_max_calls))
+        recorder = RecordingLlmClient(self.llm_client, budget)
+        runner = AgentScopeRoleRunner(recorder)
+        try:
+            async with asyncio.timeout(self.settings.turn_llm_timeout_seconds):
+                async for event in self._run(ctx, runner, recorder, started):
+                    yield event
+        except TimeoutError:
+            logger.warning("turn_llm_timeout", turn_id=str(ctx.turn_id))
+            yield _error(
+                ErrorCode.LLM_BUDGET_EXCEEDED,
+                "Question answering timed out",
+                {"reason": "timeout", "timeout_seconds": self.settings.turn_llm_timeout_seconds},
+                recoverable=True,
+                suggested_action="retry",
+            )
+        except LlmBudgetExceededError as exc:
+            logger.warning("turn_llm_budget_exceeded", turn_id=str(ctx.turn_id), error=str(exc))
+            yield _error(
+                ErrorCode.LLM_BUDGET_EXCEEDED,
+                "Turn exceeded its model-call budget",
+                {"reason": "llm_call_budget_exceeded", "max_calls": budget},
+                recoverable=False,
+            )
+        except PromptTemplateMissingError as exc:
+            logger.error(
+                "turn_prompt_missing",
+                turn_id=str(ctx.turn_id),
+                prompt_code=exc.code,
+            )
+            yield _error(
+                ErrorCode.INTERNAL_ERROR,
+                "Release snapshot is missing a required prompt template",
+                {"reason": "prompt_template_missing", "prompt_code": exc.code},
+                recoverable=False,
+            )
+        except AppError as exc:
+            yield _error(
+                exc.code,
+                exc.message,
+                exc.details,
+                recoverable=False,
+            )
+        except Exception:
+            logger.exception("turn_orchestration_failed", turn_id=str(ctx.turn_id))
+            yield _error(
+                ErrorCode.INTERNAL_ERROR,
+                "Question answering failed",
+                {"reason": "orchestration_failed"},
+                recoverable=True,
+                suggested_action="retry",
+            )
+
+    async def _run(
+        self,
+        ctx: TurnContext,
+        runner: AgentScopeRoleRunner,
+        recorder: RecordingLlmClient,
+        started: float,
+    ) -> AsyncIterator[TurnEvent]:
+        snapshot = ctx.release_snapshot or {}
+        deadline = started + self.settings.turn_llm_timeout_seconds
+        prompt = _prompt_template(snapshot, SQL_PROMPT_CODE)
+        dialect = _dialect(snapshot)
+        tools = SemanticTools(snapshot)
+        toolkit = tools.build_toolkit()
+        intent = _parse_intent(tools, ctx)
+
+        yield IntentEvent(
+            intent=intent.intent,
+            entities=intent.entities,
+            confidence=intent.confidence,
+            ambiguity=intent.ambiguity,
+        )
+        if intent.clarify:
+            yield ClarifyEvent(
+                question="请补充要查询的指标或业务对象",
+                options=[str(item.get("name") or item.get("code")) for item in tools.metrics[:5]],
+                field=str(intent.ambiguity[0].get("field", "metric")),
+            )
+            return
+
+        yield SemanticHitsEvent(
+            tables=[
+                TableHit(id=str(item.get("id")), name=str(item.get("table_name")))
+                for item in intent.tables
+            ],
+            metrics=[
+                MetricHit(code=str(item.get("code")), name=str(item.get("name")))
+                for item in intent.metrics
+            ],
+            columns=[str(item.get("column_name")) for item in intent.columns],
+        )
+        plan = _build_plan(intent, tools)
+        rendered_prompt = _render_prompt(
+            prompt,
+            _base_variables(ctx, intent, plan, tools),
+        )
+
+        last_error: AppError | None = None
+        last_was_execution = False
+        for attempt in range(MAX_SQL_ATTEMPTS):
+            payload: dict[str, Any] = {
+                "question": ctx.question,
+                "clarification": ctx.clarification,
+                "intent": {
+                    "entities": intent.entities,
+                    "time_range": intent.time_range,
+                },
+                "plan": plan.as_dict(),
+                "semantic_context": _semantic_context(tools, intent, plan),
+                "history": [
+                    {
+                        "turn_index": item.turn_index,
+                        "question": item.question,
+                        "answer": item.answer,
+                        "status": item.status,
+                    }
+                    for item in ctx.history
+                ],
+                "previous_error": (
+                    {
+                        "code": str(last_error.code),
+                        "message": last_error.message,
+                        "details": last_error.details,
+                    }
+                    if last_error is not None
+                    else None
+                ),
+                "attempt": attempt + 1,
+                "max_attempts": MAX_SQL_ATTEMPTS,
+            }
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            raw = await runner.ask(
+                "sql",
+                system_prompt=rendered_prompt,
+                payload=payload,
+                toolkit=toolkit,
+            )
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            candidate = _parse_sql_output(raw)
+            try:
+                guarded = guard_sql(
+                    candidate.sql,
+                    dialect,
+                    snapshot,
+                    _GuardPrincipal(ctx.tenant_id),
+                )
+            except AppError as exc:
+                last_error = exc
+                last_was_execution = False
+                logger.info(
+                    "turn_sql_rejected",
+                    turn_id=str(ctx.turn_id),
+                    attempt=attempt + 1,
+                    code=str(exc.code),
+                )
+                continue
+
+            executor = None
+            try:
+                executor = await self.executor_provider.open(snapshot)
+                execution = await execute_guarded_sql(
+                    candidate.sql,
+                    dialect,
+                    snapshot,
+                    _GuardPrincipal(ctx.tenant_id),
+                    executor,
+                )
+            except AppError as exc:
+                last_error = exc
+                last_was_execution = True
+                logger.info(
+                    "turn_sql_execution_failed",
+                    turn_id=str(ctx.turn_id),
+                    attempt=attempt + 1,
+                    code=str(exc.code),
+                )
+                continue
+            except Exception:
+                last_error = SqlExecutionError(
+                    "SQL execution failed",
+                    details={"reason": "execution_failed"},
+                )
+                last_was_execution = True
+                logger.exception(
+                    "turn_sql_execution_failed",
+                    turn_id=str(ctx.turn_id),
+                    attempt=attempt + 1,
+                )
+                continue
+            finally:
+                if executor is not None:
+                    await self.executor_provider.close(executor)
+
+            effective = _EffectiveSql(
+                candidate=candidate,
+                guarded_sql=execution.sql or guarded.sql,
+                applied_policies=list(execution.applied_policies),
+                warnings=list(execution.warnings),
+                execution=execution,
+            )
+            for event in self._success_events(ctx, effective, recorder, started):
+                yield event
+            return
+
+        if last_error is None:
+            last_error = SqlExecutionError(
+                "No SQL was produced",
+                details={"reason": "sql_generation_failed"},
+            )
+        code = ErrorCode.SQL_EXECUTION_FAILED if last_was_execution else ErrorCode(last_error.code)
+        yield _error(
+            code,
+            last_error.message,
+            last_error.details,
+            recoverable=False,
+        )
+
+    def _success_events(
+        self,
+        ctx: TurnContext,
+        effective: _EffectiveSql,
+        recorder: RecordingLlmClient,
+        started: float,
+    ) -> list[TurnEvent]:
+        execution = effective.execution
+        dialect = _dialect(ctx.release_snapshot or {})
+        columns, rows = _preview(execution)
+        chart = _chart(columns, rows)
+        return [
+            SqlDraftEvent(sql=effective.candidate.sql, dialect=dialect),
+            SqlCheckedEvent(
+                sql_rewritten=effective.guarded_sql,
+                applied_policies=effective.applied_policies,
+                warnings=effective.warnings,
+            ),
+            RowsPreviewEvent(
+                columns=columns,
+                rows=rows,
+                row_count=len(rows),
+                truncated=execution.truncated,
+            ),
+            ChartSpecEvent(
+                chart_type=chart["chart_type"],
+                x=chart["x"],
+                y=chart["y"],
+                series=chart["series"],
+                reason=chart["reason"],
+            ),
+            DoneEvent(
+                latency_ms=int((time.monotonic() - started) * 1000),
+                usage=recorder.usage(),
+            ),
+        ]
+
+
+def _parse_intent(tools: SemanticTools, ctx: TurnContext) -> _Intent:
+    question = ctx.question
+    if ctx.clarification:
+        question = f"{question} {ctx.clarification}"
+    lowered = question.lower()
+    unknown_dimension = _unregistered_dimension(question, tools)
+    metric_hits = [
+        metric
+        for metric in tools.metrics
+        if any(
+            term and term.lower() in lowered
+            for term in [
+                str(metric.get("code", "")),
+                str(metric.get("name", "")),
+                *[str(item) for item in metric.get("synonyms") or []],
+            ]
+        )
+    ]
+    table_hits = [
+        table
+        for table in tools.tables
+        if any(
+            term and term.lower() in lowered
+            for term in [
+                str(table.get("table_name", "")),
+                str(table.get("business_name", "")),
+            ]
+        )
+    ]
+    column_hits = [
+        column
+        for column in tools.columns
+        if any(
+            term and term.lower() in lowered
+            for term in [
+                str(column.get("column_name", "")),
+                str(column.get("business_name", "")),
+                *[str(item) for item in column.get("synonyms") or []],
+            ]
+        )
+    ]
+    seen_tables = {str(item.get("table_name")) for item in table_hits}
+    for column in column_hits:
+        table = tools.table_by_id.get(str(column.get("table_id")))
+        if table is not None and str(table.get("table_name")) not in seen_tables:
+            table_hits.append(table)
+            seen_tables.add(str(table.get("table_name")))
+    time_range = _time_range(question)
+    entities: list[dict[str, Any]] = [
+        {"type": "metric", "code": str(item.get("code"))} for item in metric_hits
+    ]
+    entities.extend({"type": "table", "name": str(item.get("table_name"))} for item in table_hits)
+    entities.extend(
+        {"type": "column", "name": str(item.get("column_name"))} for item in column_hits
+    )
+    if unknown_dimension is not None and metric_hits:
+        return _Intent(
+            intent="clarify",
+            confidence=0.35,
+            ambiguity=[
+                {
+                    "field": "dimension",
+                    "reason": "unregistered_field",
+                    "term": unknown_dimension,
+                }
+            ],
+            entities=entities,
+            metrics=metric_hits,
+            tables=table_hits,
+            columns=column_hits,
+            time_range=time_range,
+            question=question,
+            clarify=True,
+        )
+    if not metric_hits:
+        return _Intent(
+            intent="clarify",
+            confidence=0.3,
+            ambiguity=[{"field": "metric", "reason": "no_registered_metric"}],
+            entities=entities,
+            metrics=[],
+            tables=table_hits,
+            columns=column_hits,
+            time_range=time_range,
+            question=question,
+            clarify=True,
+        )
+    return _Intent(
+        intent="query",
+        confidence=0.92,
+        ambiguity=[],
+        entities=entities,
+        metrics=metric_hits,
+        tables=table_hits,
+        columns=column_hits,
+        time_range=time_range,
+        question=question,
+    )
+
+
+def _unregistered_dimension(question: str, tools: SemanticTools) -> str | None:
+    """Detect an explicit grouping phrase that no visible column can satisfy."""
+
+    known: set[str] = {"天", "日", "周", "月", "年", "季度", "时间", "趋势", "小时"}
+    for column in tools.columns:
+        for term in [
+            str(column.get("column_name", "")),
+            str(column.get("business_name", "")),
+            *[str(item) for item in column.get("synonyms") or []],
+        ]:
+            if term:
+                known.add(term.lower())
+    candidate_patterns = (
+        r"各([\u4e00-\u9fa5A-Za-z]{1,8})",
+        r"按([\u4e00-\u9fa5A-Za-z]{1,10}?)(?:统计|汇总|分组|看|分|$)",
+    )
+    for pattern in candidate_patterns:
+        for match in re.finditer(pattern, question):
+            phrase = match.group(1).lower()
+            if any(term and term in phrase for term in known):
+                continue
+            if phrase:
+                return phrase
+    return None
+
+
+def _build_plan(intent: _Intent, tools: SemanticTools) -> _Plan:
+    metric_codes = [str(item.get("code")) for item in intent.metrics]
+    time_columns = [
+        str(item.get("time_column")) for item in intent.metrics if item.get("time_column")
+    ]
+    tables = [str(item.get("table_name")) for item in intent.tables]
+    for metric in intent.metrics:
+        expression = str(metric.get("expression_sql") or "")
+        for table in tools.tables:
+            name = str(table.get("table_name"))
+            if name and re.search(rf"\b{re.escape(name)}\b", expression) and name not in tables:
+                tables.append(name)
+    excluded = {"created_at", "updated_at", "id"}
+    dimensions: list[str] = []
+    for column in intent.columns:
+        name = str(column.get("column_name"))
+        if name not in excluded and name not in dimensions:
+            dimensions.append(name)
+    grouped_time = bool(re.search(r"每天|每日|按天|趋势|逐日", intent.question))
+    return _Plan(
+        metrics=metric_codes,
+        tables=tables,
+        dimensions=dimensions,
+        time_range=intent.time_range,
+        time_column=time_columns[0] if time_columns else None,
+        group_by_time=grouped_time,
+    )
+
+
+def _semantic_context(tools: SemanticTools, intent: _Intent, plan: _Plan) -> dict[str, Any]:
+    return {
+        "metrics": [tools.explain_metric(str(item.get("code"))) for item in intent.metrics],
+        "tables": [tools.get_table_schema(str(item.get("table_name"))) for item in intent.tables],
+        "dimensions": plan.dimensions,
+        "time_column": plan.time_column,
+        "group_by_time": plan.group_by_time,
+    }
+
+
+def _time_range(question: str) -> str | None:
+    for pattern, label in _TIME_RANGE_PATTERNS:
+        match = re.search(pattern, question)
+        if match is None:
+            continue
+        if label.startswith("last_n_"):
+            number = next((group for group in match.groups() if group), None)
+            return f"{label}:{number or '7'}"
+        return label
+    return None
+
+
+def _base_variables(
+    ctx: TurnContext,
+    intent: _Intent,
+    plan: _Plan,
+    tools: SemanticTools,
+) -> dict[str, str]:
+    return {
+        "question": ctx.question,
+        "clarification": ctx.clarification or "",
+        "intent": json.dumps(
+            {"entities": intent.entities, "time_range": intent.time_range},
+            ensure_ascii=False,
+        ),
+        "plan": json.dumps(plan.as_dict(), ensure_ascii=False),
+        "semantic_context": json.dumps(_semantic_context(tools, intent, plan), ensure_ascii=False),
+        "history": json.dumps(
+            [
+                {
+                    "turn_index": item.turn_index,
+                    "question": item.question,
+                    "answer": item.answer,
+                    "status": item.status,
+                }
+                for item in ctx.history
+            ],
+            ensure_ascii=False,
+        ),
+    }
+
+
+def _prompt_template(snapshot: dict[str, Any], code: str) -> str:
+    prompts = snapshot.get("prompts") or {}
+    entry = prompts.get(code)
+    content: Any = None
+    if isinstance(entry, str):
+        content = entry
+    elif isinstance(entry, dict):
+        content = entry.get("content")
+    else:
+        content = None
+    if not isinstance(content, str) or not content.strip():
+        raise PromptTemplateMissingError(code)
+    return content
+
+
+def _render_prompt(template: str, variables: dict[str, str]) -> str:
+    return Template(template).safe_substitute(variables)
+
+
+def _dialect(snapshot: dict[str, Any]) -> Dialect:
+    values = {
+        str(item.get("dialect"))
+        for item in snapshot.get("datasources") or []
+        if item.get("dialect")
+    }
+    if values and values <= {"pg", "doris"}:
+        return "doris" if "doris" in values else "pg"
+    return "pg"
+
+
+def _parse_sql_output(raw: str) -> _SqlCandidate:
+    text = raw.strip()
+    fenced = re.match(r"^```(?:json|sql)?\s*(.*?)\s*```$", text, flags=re.S)
+    if fenced:
+        text = fenced.group(1).strip()
+    if text.startswith("{"):
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError:
+            payload = None
+        if isinstance(payload, dict):
+            sql = payload.get("sql")
+            if isinstance(sql, str) and sql.strip():
+                note = payload.get("reason")
+                return _SqlCandidate(
+                    sql=sql.strip(),
+                    note=str(note) if note is not None else None,
+                )
+    return _SqlCandidate(sql=text)
+
+
+def _preview(execution: SqlExecution) -> tuple[list[PreviewColumn], list[list[Any]]]:
+    columns = [
+        PreviewColumn(name=name, type=_value_type(_first_value(execution.rows, name)))
+        for name in execution.columns
+    ]
+    rows = [[_json_value(row.get(name)) for name in execution.columns] for row in execution.rows]
+    return columns, rows
+
+
+def _first_value(rows: list[dict[str, Any]], name: str) -> Any:
+    for row in rows:
+        value = row.get(name)
+        if value is not None:
+            return value
+    return None
+
+
+def _value_type(value: Any) -> str:
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, (float, Decimal)):
+        return "number"
+    if isinstance(value, (datetime, date)):
+        return "timestamp"
+    if value is None:
+        return "unknown"
+    return "string"
+
+
+def _json_value(value: Any) -> Any:
+    if isinstance(value, Decimal):
+        return float(value)
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    return value
+
+
+def _chart(columns: list[PreviewColumn], rows: list[list[Any]]) -> dict[str, Any]:
+    numeric = [column for column in columns if column.type in {"integer", "number"}]
+    dimensions = [column for column in columns if column.type not in {"integer", "number"}]
+    if len(numeric) == 1 and dimensions:
+        index = columns.index(numeric[0])
+        return {
+            "chart_type": "bar",
+            "x": dimensions[0].name,
+            "y": numeric[0].name,
+            "series": [
+                ChartSeries(
+                    name=numeric[0].name,
+                    data=[row[index] for row in rows],
+                )
+            ],
+            "reason": "dimension plus one measure",
+        }
+    names = [column.name for column in columns]
+    return {
+        "chart_type": "table",
+        "x": names[0] if names else None,
+        "y": None,
+        "series": [
+            ChartSeries(name=name, data=[row[index] for row in rows])
+            for index, name in enumerate(names)
+        ],
+        "reason": "multiple or non-numeric columns",
+    }
+
+
+def _error(
+    code: ErrorCode,
+    message: str,
+    details: dict[str, Any],
+    *,
+    recoverable: bool,
+    suggested_action: str | None = None,
+) -> ErrorEvent:
+    return ErrorEvent(
+        code=str(code),
+        message=message,
+        details=details,
+        recoverable=recoverable,
+        suggested_action=suggested_action,
+    )
+
+
+__all__ = ["AgentTurnGenerator", "PromptTemplateMissingError"]

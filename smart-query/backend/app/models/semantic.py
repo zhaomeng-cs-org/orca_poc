@@ -235,7 +235,7 @@ class AgentConfig(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
 
     name: Mapped[str] = mapped_column(String(128), nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
-    # LiteLLM-routed model id, e.g. "openai/gpt-4o-mini" is a LiteLLM string,
+    # LiteLLM-routed model id. It is a LiteLLM string resolved by the gateway,
     # never a direct vendor SDK call. Vendor SDKs stay forbidden in app code.
     llm_model: Mapped[str] = mapped_column(String(128), nullable=False)
     temperature: Mapped[float] = mapped_column(Float, nullable=False, server_default=text("0.0"))

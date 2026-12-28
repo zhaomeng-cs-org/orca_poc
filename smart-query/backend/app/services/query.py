@@ -250,6 +250,13 @@ async def finish_turn(
         trace = dict(row.trace or {})
         trace["events"] = event_names or []
         if usage is not None:
+            row.usage = usage
+            prompt_tokens = usage.get("input_tokens")
+            completion_tokens = usage.get("output_tokens")
+            if isinstance(prompt_tokens, int):
+                row.prompt_tokens = prompt_tokens
+            if isinstance(completion_tokens, int):
+                row.completion_tokens = completion_tokens
             trace["usage"] = usage
         row.trace = trace
         await session.commit()

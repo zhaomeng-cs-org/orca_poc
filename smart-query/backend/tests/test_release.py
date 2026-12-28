@@ -10,6 +10,9 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
+from app.models.rbac import Tenant
+from app.models.semantic import PromptTemplate
+from app.services.release import build_snapshot
 from fastapi import FastAPI
 from httpx import AsyncClient
 from sqlalchemy import select
@@ -21,6 +24,7 @@ SECRET_ENV = "SMQ_TEST_SEMANTIC_SECRET"
 # A barrier that never fills must fail the round, not hang the suite forever.
 BARRIER_TIMEOUT_SECONDS = 10.0
 SNAPSHOT_KEYS = {
+    "prompts",
     "datasources",
     "tables",
     "columns",
@@ -33,6 +37,47 @@ SNAPSHOT_KEYS = {
 @pytest.fixture
 def probe_secret(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(SECRET_ENV, json.dumps({"username": "smq", "password": "smq"}))
+
+
+async def test_snapshot_embeds_latest_active_prompt_content(admin_app: FastAPI) -> None:
+    code = f"sql_prompt_{uuid.uuid4().hex[:8]}"
+    async with admin_app.state.session_factory() as session:
+        tenant = await session.scalar(select(Tenant).where(Tenant.code == "default"))
+        assert tenant is not None
+        session.add_all(
+            [
+                PromptTemplate(
+                    tenant_id=tenant.id,
+                    code=code,
+                    name="old",
+                    content="OLD",
+                    version=1,
+                    status="active",
+                ),
+                PromptTemplate(
+                    tenant_id=tenant.id,
+                    code=code,
+                    name="new",
+                    content="NEW $question",
+                    variables=["question"],
+                    version=2,
+                    status="active",
+                ),
+                PromptTemplate(
+                    tenant_id=tenant.id,
+                    code=code,
+                    name="newer-archived",
+                    content="ARCHIVED",
+                    version=3,
+                    status="archived",
+                ),
+            ]
+        )
+        await session.commit()
+        snapshot = await build_snapshot(session, tenant.id, None)
+    assert snapshot["prompts"][code]["content"] == "NEW $question"
+    assert snapshot["prompts"][code]["version"] == 2
+    assert snapshot["prompts"][code]["variables"] == ["question"]
 
 
 async def _me(client: AsyncClient, headers: dict[str, str]) -> dict[str, Any]:

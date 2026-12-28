@@ -1,6 +1,6 @@
-# 智能问数 Smart Query · M1
+# 智能问数 Smart Query · M1/M2
 
-M0 交付**可运行、可迁移、可鉴权**的工程骨架；M1 在此基础上补充数据源注册/只读探活、语义层（模型/表/列/指标/同义词）以及发布快照/激活/回滚、配额策略、审计查询与 Agent/提示词版本管理：两个独立 FastAPI 服务、八版 Alembic 迁移（含权限码归一化、数据源结构化、语义层字段整改与发布/配额整改等数据迁移）、JWT + RBAC 全链路、权限指纹缓存、refresh token 轮换与吊销、pytest 端到端用例，以及可构建的 Vue 3 + TS 前端空壳。Agent 运行时、SQL 执行与配额计量仍留待后续里程碑。
+M0 交付**可运行、可迁移、可鉴权**的工程骨架；M1 在此基础上补充数据源注册/只读探活、语义层（模型/表/列/指标/同义词）以及发布快照/激活/回滚、配额策略、审计查询与 Agent/提示词版本管理：两个独立 FastAPI 服务、十版 Alembic 迁移（含权限码归一化、数据源结构化、语义层字段整改与发布/配额整改等数据迁移）、JWT + RBAC 全链路、权限指纹缓存、refresh token 轮换与吊销、pytest 端到端用例，以及可构建的 Vue 3 + TS 前端空壳。M2 已加入 SQL 安全层、会话/SSE 链路与 AgentScope + LiteLLM 编排；正式配额计量、导出/评测留待后续里程碑。
 
 > 本轮修订落实了架构侧确认的 5 项契约变更：统一响应/错误信封、扁平权限接口、`resource:action` 权限码、租户仅在登录时解析、access 30min / refresh 8h 与 refresh 轮换吊销。契约细节见 §6。
 
@@ -40,7 +40,7 @@ smart-query/
 │   │   ├── datasources/     # DatasourceAdapter：base / secret / pg / doris / registry
 │   │   ├── sqlguard/        # 统一 IR、PG/Doris 解析回写、行过滤/脱敏与唯一执行入口
 │   │   ├── admin/           # admin-svc：main.py + api/v1/{auth,rbac,datasources,semantic}.py
-│   │   └── query/           # query-svc：main.py + api/v1/{ping,sessions}.py + generators(mock) + sse
+│   │   └── query/           # query-svc：sessions + orchestrator/AgentScope + semantic_tools + sse + mock
 │   └── tests/               # pytest-asyncio + httpx AsyncClient + 增量 SSE ASGI transport + fixtures/（YAML/CSV 样例）
 └── frontend/                # Vue 3 + TS + Vite + Pinia + Vue Router（空壳）
     └── src/
@@ -49,7 +49,7 @@ smart-query/
         ├── router/ views/ assets/
 ```
 
-M2 已完成 SQL 安全层与数据面会话/SSE 骨架；Agent 运行时（AgentScope/LiteLLM）、Temporal / RocketMQ 编排、导出/评测与配额计量在后续块接入。依赖清单里以注释形式固定了 LiteLLM / AgentScope / Temporal / RocketMQ（尚未安装）。
+M2 已完成 SQL 安全层、数据面会话/SSE 骨架与 AgentScope + LiteLLM 编排；Temporal / RocketMQ 编排、导出/评测与配额计量在后续块接入。LiteLLM / AgentScope 已固定安装，Temporal / RocketMQ 仍以注释形式预留。
 
 ## 3. 快速开始
 
@@ -110,6 +110,12 @@ curl -s http://127.0.0.1:8001/api/v1/admin/auth/me/permissions \
 | `SMQ_DATASOURCE_STATEMENT_TIMEOUT_MS` | `5000` | PG `statement_timeout` |
 | `SMQ_DATASOURCE_PROBE_TIMEOUT_SECONDS` | `5` | 探活整体超时 |
 | `SMQ_DATASOURCE_ROW_LIMIT_DEFAULT` / `MAX` | `200` / `5000` | `run_select` 行数默认/上限 |
+| `SMQ_TURN_GENERATOR` | `agentscope` | 轮次生成器：`agentscope` 真实编排；`mock` 测试/联调脚本 |
+| `SMQ_TURN_MOCK_SCRIPT` | `normal` | mock 脚本：`normal` / `error` / `clarify` / `timeout` |
+| `SMQ_TURN_LLM_MAX_CALLS` | `3` | 整轮 LLM 调用上限（含 SQL 重试） |
+| `SMQ_TURN_LLM_TIMEOUT_SECONDS` | `25` | 整轮编排时长上限 |
+| `SMQ_LITELLM_API_BASE` | 空 | LiteLLM 网关地址 |
+| `SMQ_LITELLM_API_KEY` | 空 | LiteLLM 网关密钥（SecretStr） |
 
 后端从 `.env` 读取（在 `backend/` 下运行时也会尝试 `../.env`）。前端使用 `VITE_ADMIN_API_BASE` / `VITE_QUERY_API_BASE`，默认走相对路径由 Vite 代理。
 
@@ -120,7 +126,7 @@ curl -s http://127.0.0.1:8001/api/v1/admin/auth/me/permissions \
 - `cp_*`：控制面（RBAC / 语义层 / 指标 / 发布 / 配额策略）；
 - `dp_*`：数据面（会话 / 轮次 / SQL / 反馈 / 审计 / 配额用量）。
 
-九版迁移，均支持 `upgrade` / `downgrade` 重放（空库 `upgrade head → downgrade base → upgrade head` 已验证）：
+十一版迁移，均支持 `upgrade` / `downgrade` 重放（空库 `upgrade head → downgrade base → upgrade head` 已验证）：
 
 | 版本 | 内容 |
 | --- | --- |
@@ -133,6 +139,8 @@ curl -s http://127.0.0.1:8001/api/v1/admin/auth/me/permissions \
 | `0007_semantic_layer_m1` | 语义层字段整改：model 补 `dialect/schema_name`；table/column/metric 重命名并补齐 grain、可见性、语义类型、PII、owner、calibre、format 等；新增 `cp_metric_dimension`；同义词唯一键改为 `(target_type, target_id, term)`；旧 `config/physical_*/is_dimension/is_measure/format/unit` 迁移后删除，不留并存 |
 | `0008_release_quota_audit_agent` | `cp_release` 整改为快照/哈希/整数版本（`snapshot/snapshot_hash/published_at/published_by` + semantic/agent/prompt 版本）；新增 `cp_release_activation` 与单当前部分唯一索引；`cp_quota_policy` 改为 subject 策略（`subject_type/subject_key/period` + rows/runtime/LLM 上限），tenant/user 的实体 id 另存 nullable `scope_id` uuid，role 保持字符串码；`dp_audit_query_log` 加 `status`；`cp_agent_config` 加按 name 单调版本。降级时先删约束、再归并/清理数据、最后重建旧约束（见下方迁移 downgrade 顺序） |
 | `0009_agent_active_unique` | `cp_agent_config` 增加 `(tenant_id, name) WHERE status='active'` 部分唯一索引，作为并发发布只留一个 active 版本的最后防线（并发控制由 advisory lock 承担） |
+| `202612291100_query_turn_clarification` | `dp_query_turn` 加 `clarification`，加 `(tenant_id, created_at)` 索引；`down_revision=0009` |
+| `202612291200_query_turn_usage` | `dp_query_turn` 加 `usage` JSONB（按角色 token/耗时汇总）；文件名前缀与 revision id 同为日期串，`down_revision=202612291100` |
 
 `0004` 的行为（已在带旧数据的库上验证）：
 
@@ -446,7 +454,7 @@ data: {"error":{"code":"SMQ-AUTH-006","message":"...","trace_id":"...","details"
 | `POST` | `/api/v1/admin/releases/{id}/rollback` | `release:rollback` | 按 target 回滚到更早的 published 版本 |
 | `GET` | `/api/v1/admin/releases/active?target_type=&target_key=` | `release:read` | 当前生效 activation |
 
-- **快照形状固定**：`{datasources[],tables[],columns[],metrics[],synonyms[],access_policy{row_filters[],column_masks[]}}`。创建请求可带可选 `model_ids[]` 限定纳入的语义模型（测试隔离用），不改变形状；不传则纳入租户全部模型。快照不包含 `secret_ref`/密码。
+- **快照形状固定**：`{prompts{},datasources[],tables[],columns[],metrics[],synonyms[],access_policy{row_filters[],column_masks[]}}`。`prompts` 是该租户每个 `code` 的当前 active 提示词（含 `content/variables/version`），供编排按 `code` 读取；`tables[]` 额外带 `datasource_id` 以解析执行数据源。创建请求可带可选 `model_ids[]` 限定纳入的语义模型（测试隔离用），不改变形状；不传则纳入租户全部模型。快照不包含 `secret_ref`/密码。
 - **hash**：`json.dumps(snapshot, sort_keys=True, separators=(",", ":"), ensure_ascii=False)` 后 SHA-256；同一快照的对象键顺序变化不影响 hash（测试覆盖）。
 - **版本**：draft 创建时在 `pg_advisory_xact_lock(hashtextextended(tenant,0))` 下取 `max(version)+1`，并有 `(tenant_id, version)` 唯一约束兜底；并发创建不冲突（测试覆盖）。`semantic_version` 取纳入模型的最大 version，`agent_version`/`prompt_version` 取当前 `active` 版本（无则 0）。
 - **发布门禁（一次返回全部错误）**：复用 `validate_model()`，不重复实现。`errors[]` 每项为 `{resource_type,identifier,rule,message}`，`rule` 为 `gate_1..gate_5`；失败统一 `422 SMQ-REL-003`。
@@ -505,7 +513,7 @@ guard_sql(sql: str, dialect: Literal["pg", "doris"], snapshot, principal)
 
 - 解析器：PG 用 `pglast`（`parse_sql_json` 转 IR，回写经 `RawStream`），Doris 用 `sqlglot(dialect="doris")`。回写后的 SQL 可用本方解析器再次解析（round-trip 测试）。
 - IR 顶层为 `Query`：`columns / from_ / joins / where / group_by / having / order_by / limit / offset / ctes / unions / distinct`；表达式节点覆盖列、字面量、参数、函数、布尔/比较、IN/BETWEEN/IS NULL/LIKE、CASE、CAST、EXTRACT 与子查询。
-- 快照：`Snapshot.from_dict()` 直接消费 M1 release 的 `{datasources,tables,columns,metrics,synonyms,access_policy{row_filters,column_masks}}`。SQL 层只读快照，不访问数据库。`principal` 只要求 `tenant_id`。
+- 快照：`Snapshot.from_dict()` 直接消费 M1 release 的 `{prompts,datasources,tables,columns,metrics,synonyms,access_policy{row_filters,column_masks}}`；`prompts` 由编排层读取，SQL 层忽略。SQL 层只读快照，不访问数据库。`principal` 只要求 `tenant_id`。列的 `is_visible=false` 视为不在授权范围，引用即 `SMQ-DP-006`。
 
 **Layer 1（静态校验）**
 
@@ -564,10 +572,27 @@ guard_sql(sql: str, dialect: Literal["pg", "doris"], snapshot, principal)
 
 **生成器与配置**
 
-- `TurnGenerator` 协议为 `run(ctx) -> AsyncIterator[TurnEvent]`，事件是 Pydantic 模型；下一块用 AgentScope/LiteLLM 实现同一协议，**不改 SSE/事件契约**。
-- 本块只有 `MockTurnGenerator`，`SMQ_TURN_GENERATOR=mock`、`SMQ_TURN_MOCK_SCRIPT=normal|error|clarify|timeout`，用于打通正常、错误、澄清、超时四条路径；`timeout` 触发的终态错误码为 `SMQ-DP-008`。
+- `TurnGenerator` 协议为 `run(ctx) -> AsyncIterator[TurnEvent]`，事件是 Pydantic 模型；本块用 AgentScope/LiteLLM 实现同一协议，**不改 SSE/事件契约**。
+- `MockTurnGenerator` 保留供测试/联调：`SMQ_TURN_GENERATOR=mock`、`SMQ_TURN_MOCK_SCRIPT=normal|error|clarify|timeout`，打通正常、错误、澄清、超时四条路径；`timeout` 触发的终态错误码为 `SMQ-DP-008`。
 - `SMQ_SSE_TURN_TIMEOUT_SECONDS`（默认 300）控制单轮总预算；超时同样以 `error SMQ-DP-008` 结束并清理生成器。
 - 测试用 `tests/sse_client.py` 的增量 ASGI transport 真实读取流并模拟 `http.disconnect`（stock `httpx.ASGITransport` 会缓冲整个响应，无法测断连）。
+
+### 8.10 AgentScope + LiteLLM 编排（M2 第三块）
+
+**DAG 与角色**
+
+`parse_intent → retrieve_semantics → plan → generate_sql → lint_sql → execute → format`。AgentScope 负责运行 Agent/模型循环，LiteLLM 是唯一网关；业务代码不导入任何厂商 SDK，也不在 `app/` 写具体模型 id。
+
+- 模型只按角色引用：`intent`（小）、`plan`（中）、`sql`（强）、`format`（小）；LiteLLM 的 `model_name` 即角色别名，示例映射见 `deploy/litellm-config.yaml`。
+- 本 DAG 中 `parse_intent` / `retrieve_semantics` / `plan` / `format` 是确定性的（基于发布快照与工具），只有 `sql` 角色发起模型调用；四个角色模板都由快照提供，后续可切换到对应角色而不改外部契约。
+- 提示词只从快照 `prompts.<code>` 读取（本链路要求 `sql`）；缺失即 `accepted → error`（`details.reason=prompt_template_missing`），不启动任何模型调用。模板用 `string.Template` 渲染 `$question/$plan/$semantic_context/$intent/$history/$clarification`。
+- 固定五个只读工具，全部只看当前快照且过滤 `is_visible`：`list_tables`、`get_table_schema`、`search_metrics(keyword)`、`sample_values(column, limit≤20)`、`explain_metric(code)`。
+- 生成 SQL 必须走 `execute_guarded_sql`（M2 第一块唯一入口），没有第二条执行路径。模型返回 `{"sql": "...", "dialect": "..."}` 或裸 SQL；方言最终以快照数据源为准。
+- 自纠：校验/执行失败把 `{code,message,details}` 回喂模型，最多 2 次重试（共 3 次生成）；仍失败按校验类 `SMQ-DP-003` / 越权类 `SMQ-DP-006` / 执行类 `SMQ-DP-005` 终止。
+- 预算：整轮模型调用 ≤3、总时长 ≤25s；超限/超时统一 `SMQ-DP-004` 终态（`details.reason=llm_call_budget_exceeded|timeout`），终态后不再产出事件。
+- 结果映射到既有事件序：`accepted → intent → semantic_hits → sql_draft → sql_checked → rows_preview → chart_spec → done`；`clarify` 在 intent 后直接终态。`seq/turn_id` 仍由 SSE 传输层分配。
+- 每轮 `done.usage` 含按角色 `calls/input_tokens/output_tokens/time_seconds` 及总计，经 `finish_turn` 写入 `dp_query_turn.usage`，并同步 `prompt_tokens` / `completion_tokens` / `trace.usage`。
+- 执行数据源由快照表上的 `datasource_id` 选择；未找到时结构化 `SMQ-DP-005`（`reason=release_datasource_missing|datasource_not_found`），凭据只存在于适配器内部，不写日志/快照。
 
 ## 9. 测试
 
@@ -575,10 +600,10 @@ guard_sql(sql: str, dialect: Literal["pg", "doris"], snapshot, principal)
 make test
 ```
 
-- `pytest` + `pytest-asyncio` + `httpx.AsyncClient` + `asgi-lifespan`，真实走 ASGI 与 PostgreSQL/Redis；共 **224 条**。
+- `pytest` + `pytest-asyncio` + `httpx.AsyncClient` + `asgi-lifespan`，真实走 ASGI 与 PostgreSQL/Redis；共 **279 条**。
 - 会话开始时 DROP/CREATE 独立测试库 `smq_test`，执行 `alembic upgrade head`，并 flush Redis DB 15 —— 可重复运行。`tests/test_migration_0004.py` 另建临时库，在 0003 上灌入旧权限/角色/用户数据后升级到 head，断言旧授权直接映射为新码、无重复 link、孤立码被删。
 - 验证环境：Podman（`postgres:16-alpine`、`redis:7`），与 compose 文件、`.env.example` 的端口/账号一致。
-- 覆盖（共 224 条）：
+- 覆盖（共 279 条）：
   - 登录成功（字段集合/1800 秒/用户与租户）、密码错误、未知租户、显式/默认 tenant_code；
   - 缺 token / 坏 token / 无权限 403、授权 200（并断言权限目录恰为 26 个新码、无 `cp:/dp:` 残留）；
   - `/me` 与扁平 `/me/permissions`（permissions/roles/perm_fingerprint）；请求头无法切换租户；
@@ -603,11 +628,13 @@ make test
   - SQL 安全层（114 条，PG/Doris 双方言参数化）：43 类恶意 SQL（DDL/DML/多语句/注释分隔/写 CTE/跨 schema/隐藏/未知表/未知列/FROM/JOIN/子查询/EXISTS/标量子查询/UNION/注释藏表名/UDF/文件与系统函数/非法 EXTRACT 片段/FOR UPDATE）逐条断言错误码与 `rule/location/snippet`；LIMIT 缺省/上限/非法；行过滤绑定参数与 OR 优先级；PII 脱敏（含函数包裹、CTE、UNION）；`SELECT *` 展开与重名别名；PG/Doris IR 等价；回写 round-trip；快照可见性边界；唯一执行入口（校验先于 `run_select`、拒绝时零执行、LIMIT/参数透传）与源码扫描断言无第二条执行路径。
   - 会话与 SSE（12 条）：正常脚本完整事件序 / `seq` 0..n / 全帧带 `turn_id` / 恰好一个终态且最后；`clarify` 终态非错误、下一轮带 `clarification` 继续并落库；`error` 字段与终态后无后续帧；心跳 `ping` 插入数据帧之间且不改变 `seq`（通过 settings 缩短间隔）；真实增量 ASGI 流中断连 → 生成器 `finally` 执行、无 `done`、轮次 `cancelled`；终态后继续产出 → 日志 + `SseProtocolError`（传输层直测）；超时脚本返回 `SMQ-DP-008`；权限（无 `query:run` 403、他人会话 404、`session:read:all` 可读、无读权限 403、缺失会话 404）；配额超限 429 `SMQ-DP-007` 且不创建轮次；轮次状态与 `turn_count` 持久化。
   - 0009 迁移：0008 上无 `clarification`/索引，升级后存在；降级删除后再次升级，`alembic check` 通过。
+  - AgentScope 编排（53 条，含 3 条默认跳过的 live smoke）：30 条中文 golden question 以假模型替换 SQL 文本，真实走快照/工具/提示词/IR 校验/`execute_guarded_sql`，按 AST 断言表、聚合、时间过滤与维度，并断言事件序；6 条未登记指标/字段走 `clarify` 且零模型调用；自纠 1→2 次成功、3 次非法 SQL `SMQ-DP-003` 且零执行、执行错误重试后成功/耗尽 `SMQ-DP-005`、调用预算 `SMQ-DP-004`、慢模型超时 `SMQ-DP-004`；提示词缺失零调用、模板来自快照而非内联；工具过滤隐藏表/列/指标、模型请求隐藏列在执行层 `SMQ-DP-006`；`usage` 按角色写入 `dp_query_turn`；源码扫描无厂商 SDK 导入/具体模型 id。`@pytest.mark.llm` 3 条真实网关 smoke 默认跳过（`SMQ_RUN_LLM_TESTS=1` + `SMQ_LITELLM_API_BASE/API_KEY`）。
+  - `202612291200` 迁移：空库/0009 上 `usage` 列升级、降级删除、再次升级，`alembic check` 通过。
 - 依赖 compose 中的 PostgreSQL（5433）与 Redis（6380）；默认使用测试库 `smq_test` 与 Redis DB 15，可用 `SMQ_TEST_DATABASE_URL` / `SMQ_TEST_REDIS_URL` 覆盖（会话开始会 DROP/CREATE 测试库，切勿指向真实库）。
 
 ## 10. 依赖版本
 
-- 后端直接依赖已在 `pyproject.toml` 中**精确固定**（`==`）到本轮验证通过的版本（fastapi 0.169.1、sqlalchemy 2.0.59、alembic 1.20.1、pydantic 2.14.4、redis 6.4.0、pyjwt 2.15.1、aiomysql 0.3.2、PyYAML 6.0.2、python-multipart 0.0.20、pglast 8.9、sqlglot 30.41.0 等）。
+- 后端直接依赖已在 `pyproject.toml` 中**精确固定**（`==`）到本轮验证通过的版本（fastapi 0.169.1、sqlalchemy 2.0.59、alembic 1.20.1、pydantic 2.14.4、redis 6.4.0、pyjwt 2.15.1、aiomysql 0.3.2、PyYAML 6.0.5、python-multipart 0.0.20、pglast 8.9、sqlglot 30.41.0、agentscope 2.0.13、litellm 1.115.1 等）。
 - `backend/uv.lock` **不入库**：仓库所在网络的 git 代理限制单次上传约 100KB，`uv.lock`（约 364KB）推送被拒（`OversizedFiles`）。本地/CI 需要时用 `uv lock` 自行生成。
 - **CI 方案（M1 落地流水线时启用）**：CI 中先执行 `uv lock` 生成锁文件，缓存 key 使用 `pyproject.toml` 的哈希；安装阶段使用 `uv sync --locked`，随后运行 `uv lock --check` 校验锁文件与 `pyproject.toml` 一致。锁文件只在 CI/本地生成，不提交到仓库，避免与 `pyproject.toml` 双写漂移。
 - 前端 `frontend/package-lock.json` 已入库，`npm ci` 可复现安装。
@@ -634,16 +661,17 @@ make typecheck   # mypy(strict, app/tests/alembic env) + vue-tsc --noEmit
 - 语义层与发布已提供管理面 CRUD/校验/血缘图/快照/激活/回滚；发布门禁复用 `validate_model()`。数据面按 `release_id` 读取快照仍属 M2。
 - SQL 安全层与唯一执行入口 `execute_guarded_sql` 已就绪；问数/导出/评测/即席数据源 SQL 路由在后续 M2 块接入，接入时必须经该入口，不得直接调用适配器 `run_select`。
 - 配额本块提供策略 CRUD、生效值解析与数据面**预检**（超限 `429 SMQ-DP-007`），不做实际计量/扣减（`dp_quota_usage` 接入在 M3）。
-- 会话/SSE 本块使用 mock 生成器（`SMQ_TURN_GENERATOR=mock`），不调用 LLM；事件契约已冻结，下一块替换生成器实现不改传输层。新增终态错误码 `SMQ-DP-008`（轮次超时）为**追加**，未改名既有 `SMQ-DP-*`。
+- 会话/SSE 传输层未改；生成器默认 `agentscope`，`mock` 仅用于测试/联调。编排预算（3 次调用/25s）与 SSE 外层 `SMQ_SSE_TURN_TIMEOUT_SECONDS`（300s）是两层保护。新增终态错误码 `SMQ-DP-008`（轮次超时）与 `SMQ-DP-004/005/006` 均为**追加**，未改名既有 `SMQ-DP-*`。
 - 断连时的轮次取消持久化使用 shielded task 完成，因此客户端断开后不再接收任何帧；响应已完成时服务端仍可能记录协议违规日志（终态后的帧无法再送达客户端）。
 - 审计本块只提供只读查询；管理面不写审计，查询审计写入随数据面 SQL 执行落地。
 - Doris 仅 mock 验证，目标版本 2.1；M3 部署前必须完成 §7.3 的五项真实实例 smoke，通过前 `verification_status` 保持 `unverified`。
 - 用户禁用 / 角色变更目前没有管理接口（M1），失效依赖调用 `invalidate_permissions()`；access token 30 分钟内仍可能命中缓存，显式失效后立即生效。
-- M0 未接入 LiteLLM / AgentScope / Temporal / RocketMQ；业务代码中禁止任何厂商 SDK。
+- LiteLLM / AgentScope 已接入且业务代码禁止任何厂商 SDK；Temporal / RocketMQ 尚未接入。`app/` 中不出现具体模型 id，角色别名到模型组的映射只在 `deploy/litellm-config.yaml`。
+- **迁移编号冲突（待 M1 合并后处理）**：M1 分支的 `0009_agent_active_unique` 与本分支 `0009_query_turn_clarification` 冲突；本块新增 `202612291200_query_turn_usage` 仍以本分支 `0009` 为前驱。M1 合并/变基时必须先把 `0009_query_turn_clarification` 重编号到 `0010` 系列，再把 `202612291200_query_turn_usage.down_revision` 指向重编号后的 revision id；本块不提前修改。
 
 ## 13. 里程碑
 
 - **M0**：骨架、双服务、七版迁移、JWT + RBAC + 权限指纹、refresh 轮换吊销、测试、compose、前端空壳。
 - **M1**：数据源注册 CRUD + PG/Doris 适配器 + 只读探活（第一块）；语义层 / 指标 CRUD + YAML/CSV 导入 + validate + graph（第二块）；发布快照/门禁/激活/回滚、配额策略与生效值、审计查询、Agent/提示词版本（第三块，本次）；角色/用户管理留待后续。
-- **M2**：SQL 安全层（统一 IR、PG/Doris 解析回写、校验与行过滤/脱敏）与数据面会话/SSE 骨架（事件序、终态、心跳、断连取消、配额预检，mock 生成器）；Agent 运行时、Temporal / RocketMQ 编排与计量在后续块。
+- **M2**：SQL 安全层（统一 IR、PG/Doris 解析回写、校验与行过滤/脱敏）、数据面会话/SSE 骨架（事件序、终态、心跳、断连取消、配额预检）与 AgentScope + LiteLLM 问数编排（固定五工具、自纠、预算、按角色 usage）；Temporal / RocketMQ 编排与正式配额计量在后续块。
 - **M3**：SQL 执行、配额计量与审计闭环。
