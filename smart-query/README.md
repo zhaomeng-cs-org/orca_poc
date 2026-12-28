@@ -167,6 +167,12 @@ make migrate-check    # alembic check（模型与迁移零差异）
 
 例：`0008` 降级先删 version 唯一键，按 `(tenant_id,name)` 只保留最新 version、把该 version 暂存到 legacy `config` 后再删 `version` 列并重建唯一（再次升级时恢复版本号，不重编号）；配额降级在存在 `subject_type='role'` 行时**直接报错拒绝**（操作者需先导出/删除这些行），tenant/user 的 `scope_id` 保留，最后重建 `(tenant_id,name)` 唯一。`0007` 则在建立 metric status CHECK 之前先把 legacy `status` 归一化到草案枚举（`active→approved`、`archived→deprecated`、其余→`draft`）。
 
+#### 迁移文件命名与合并（项目规约）
+
+- **新迁移文件名前缀与 revision id 统一用 `YYYYMMDDHHMM`**（UTC 时间，如 `202601020304_add_xxx.py` 且 `revision = "202601020304"`），不再沿用 `0001`…`0009` 之类的序号；已存在的历史迁移保持原名，不改写。
+- **`down_revision` 指向实际前驱**的 revision id（即当前 head），不再依赖序号大小推断顺序；多分支合并时 `down_revision` 用元组列出被合并的多个 head。
+- **合并 alembic 冲突前先跑 `alembic heads` 确认只有一个 head**；若出现多个 head，先补一个 merge 迁移并再次用 `alembic heads`（及 `alembic check`）确认收敛为单 head，再提交。
+
 ## 6. 鉴权与 RBAC（契约）
 
 ### 6.1 Token
@@ -245,7 +251,7 @@ make migrate-check    # alembic check（模型与迁移零差异）
 | `SMQ-REL-001` | 发布不存在 | 404 | admin-svc |
 | `SMQ-REL-002` | 发布状态不允许该操作（非 draft/published） | 409 | admin-svc |
 | `SMQ-REL-003` | 发布门禁失败，`details.errors[]` 含全部 gate 1–5 | 422 | admin-svc |
-| `SMQ-REL-004` | 同一 target 当前 activation 并发冲突 | 409 | admin-svc |
+| `SMQ-REL-004` | 同一 target 当前 activation 并发冲突，`details.conflict_on{target_type,target_key,release_id,current_release_id}` + `details.suggested_action` | 409 | admin-svc |
 | `SMQ-REL-005` | target 没有当前生效发布 | 404 | admin-svc |
 | `SMQ-REL-006` | 已发布 release 不可修改/删除 | 409 | admin-svc |
 | `SMQ-QTA-001` | 配额策略或 subject 不存在 | 404 | admin-svc |
@@ -445,7 +451,7 @@ data: {"error":{"code":"SMQ-AUTH-006","message":"...","trace_id":"...","details"
   2. `gate_2`：快照内 datasource 只读探针必须通过；未验证的 Doris 允许跳过并以 mock 结果继续，返回 `warnings[]` 标明 `verification_status`。
   3. `gate_3`：`pii_level >= L1` 的列必须有 `mask_rule`。
   4. `gate_4`：指标必须有 `owner_id` 与 `calibre_note`。
-  5. `gate_5`：activation target 合法（user 必须是本租户用户、group 必须是本租户角色、tenant key 必须是当前租户），并由部分唯一索引保证每 target 仅一个 current；并发插入/切换在 flush 阶段命中该唯一索引时映射 `409 SMQ-REL-004`（publish 与 rollback 两条路径都捕获，不再冒泡 500）。
+  5. `gate_5`：activation target 合法（user 必须是本租户用户、group 必须是本租户角色、tenant key 必须是当前租户），并由部分唯一索引保证每 target 仅一个 current；并发插入/切换在 flush 阶段命中该唯一索引时映射 `409 SMQ-REL-004`（publish 与 rollback 两条路径都捕获，不再冒泡 500）。409 的 `details` 带 `conflict_on`（撞的 `target_type`/`target_key`、本次 `release_id`、被冲突的 `current_release_id`，无当前 activation 时为 `null`）与可执行的 `suggested_action`（重读当前 activation，必要时归档/取代后重试），客户端无需再查库即可定位冲突。
 - **逐项门禁摘要**：成功响应与失败 details 都带 `gates[]`，固定 5 项 `{gate,name,status,error_count,warning_count}`（`status` 为 `pass|fail`），只报失败项会让调用方分不清“没检查”和“通过了”；`errors[]` 保持不变。
 - **激活**：发布时旧 current 置 `is_current=false` 并回填 `superseded_by`，再插入新行；`(tenant_id,target_type,target_key) WHERE is_current` 部分唯一索引兜底。
 - **回滚**：只写新的 activation 指向该 target 历史中更早的 published 版本，release 行/状态/版本均不变；没有更早历史时该 target 进入 `skipped[]`（`no_earlier_published_release`），整个调用仍 200。成功后旧 activation 置 false 并回填 `superseded_by`。
@@ -513,7 +519,7 @@ make test
   - 语义 CRUD/RBAC：401/403、模型/表/列/指标/同义词生命周期、唯一冲突 409、publish/approve 权限门禁；
   - 导入：YAML/CSV JSON 与 multipart 结果一致、BOM、单文件与三件套、扩展名/Content-Type 拒绝、分片 Content-Type 与扩展名冲突 415、JSON 与 multipart 均 5 MiB 413（JSON 读前按 Content-Length 拒绝）、dry_run 差异、真实应用、二次导入幂等、坏 YAML/缺列头/逗号列表整单拒绝且零写入；
   - validate：表达式引用缺失/不可见表、PII 缺 mask、指标缺 owner/calibre、dialect 不一致；graph：metric_dimension + 表达式引用聚合到表/列。
-  - 发布：五类 gate 同一次调用全部返回（`details.errors[].rule` 含 gate_1–gate_5、每项含 resource_type/identifier/message，且不泄露凭据）、成功与失败响应均带 5 项 `gates[]` pass/fail 摘要、全通过发布、未验证 Doris 仅 warning、快照形状与 canonical SHA-256 复算一致、published 后 PATCH/DELETE 409、并发 draft 版本不冲突、同一 target 并发 publish/rollback 20/10 轮无 500 且失败侧为 409 `SMQ-REL-004`；
+  - 发布：五类 gate 同一次调用全部返回（`details.errors[].rule` 含 gate_1–gate_5、每项含 resource_type/identifier/message，且不泄露凭据）、成功与失败响应均带 5 项 `gates[]` pass/fail 摘要、全通过发布、未验证 Doris 仅 warning、快照形状与 canonical SHA-256 复算一致、published 后 PATCH/DELETE 409、并发 draft 版本不冲突、同一 target 并发 publish/rollback 20/10 轮无 500 且失败侧为 409 `SMQ-REL-004`（断言 `details.conflict_on` 的 target/release 指针对得上、`suggested_action` 非空）；
   - 激活：发布切换旧 activation（`is_current=false` + `superseded_by`）、active 查询、按 target 回滚到更早 published、无更早历史时 skipped、回滚不新增 release 版本、部分唯一索引冲突；配额：tenant/role/user 优先级与来源、跨 role 最严格合并、更新/删除回退、重复 409；审计：用户/状态/时间窗过滤、稳定分页、只读不新增行；Agent/提示词：同名连续版本、发布归档旧 active、并发发布同名两 draft 只留一个 active、published 不可改删、release 引用 active 版本；
   - 0008 带旧数据迁移：release content/checksum/created_by 重命名并保留快照、quota 旧列映射到 subject/caps（tenant/user 存 `scope_id` uuid）、agent 补 version、audit 补 status、activation 部分唯一索引；同 agent 多版本降级 0007 保留最新版本且再次升级后版本号不重置；存在 role 配额时降级报错拒绝（不静默删行），清理后降级成功并再次升级，`alembic check` 通过。
 - 依赖 compose 中的 PostgreSQL（5433）与 Redis（6380）；默认使用测试库 `smq_test` 与 Redis DB 15，可用 `SMQ_TEST_DATABASE_URL` / `SMQ_TEST_REDIS_URL` 覆盖（会话开始会 DROP/CREATE 测试库，切勿指向真实库）。
