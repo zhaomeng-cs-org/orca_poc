@@ -159,14 +159,19 @@ make test
 - 覆盖：登录成功 / 密码错误 / 未知租户、缺 token 401、坏 token 401、无权限 403、授权 200、`/me` 与 `/me/permissions`、RBAC 变更后旧 token 失效、禁用用户、健康检查、请求 ID 回显、错误信封、两个服务路由前缀隔离、query-svc 的 RBAC 校验。
 - 依赖 compose 中的 PostgreSQL（5433）与 Redis（6380）；默认使用测试库 `smq_test` 与 Redis DB 15，可用 `SMQ_TEST_DATABASE_URL` / `SMQ_TEST_REDIS_URL` 覆盖（会话开始会 DROP/CREATE 测试库，切勿指向真实库）。
 
-## 8. lint / 类型检查
+## 8. 依赖版本
+
+- 后端由 `uv sync` 解析并生成本地 `backend/uv.lock`；该文件**未入库**（仓库所在网络的推送体积上限约 100KB，`uv.lock` 超出），如需严格锁定请在可推送的环境执行 `git add -f backend/uv.lock` 后提交。`pyproject.toml` 已给出上下界约束。
+- 前端 `frontend/package-lock.json` 已入库，`npm ci` 可复现安装。
+
+## 9. lint / 类型检查
 
 ```bash
 make lint        # ruff check + ruff format --check + eslint + prettier
 make typecheck   # mypy(strict, app/tests/alembic env) + vue-tsc --noEmit
 ```
 
-## 9. 契约待确认 / 已知限制
+## 10. 契约待确认 / 已知限制
 
 - M0 新增的 M0-only 契约（`TokenResponse`、`PermissionsResponse` 字段名、`/auth/me/permissions` 路径、错误信封 `{"error":{"code","message","details"}}`）为**初版**，待架构侧确认后再固化；M0 未定义任何 SSE 事件名。
 - 权限点命名采用 `cp:/dp:` 前缀，M1 若调整资源粒度需同步 `DEFAULT_PERMISSIONS` 与迁移 seed。
@@ -175,7 +180,7 @@ make typecheck   # mypy(strict, app/tests/alembic env) + vue-tsc --noEmit
 - 前端仅空壳：登录页 + 概览页 + 404，无业务页面；接口基址通过 Vite 代理。
 - M0 未接入 LiteLLM / AgentScope / Temporal / RocketMQ；业务代码中禁止任何厂商 SDK。
 
-## 10. 里程碑
+## 11. 里程碑
 
 - **M0（本次）**：骨架、双服务、三版迁移、JWT + RBAC、权限指纹、测试、compose、前端空壳。
 - **M1**：数据源 / 语义层 / 指标管理、发布快照生成。
