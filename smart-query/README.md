@@ -259,6 +259,8 @@ make migrate-check    # alembic check（模型与迁移零差异）
 | `SMQ-AGT-001` | Agent/提示词版本不存在 | 404 | admin-svc |
 | `SMQ-AGT-002` | Agent/提示词版本唯一冲突 | 409 | admin-svc |
 | `SMQ-AGT-003` | 已发布 Agent/提示词版本不可修改/删除 | 409 | admin-svc |
+| `SMQ-DP-003` | SQL 未通过安全校验（`details.rule/location/snippet`） | 400 | query-svc |
+| `SMQ-DP-006` | SQL 引用发布快照之外的表/列或禁用函数 | 403 | query-svc |
 
 前端 `src/api/client.ts` 解析同一信封并暴露 `code / traceId / details / fieldErrors`。
 
@@ -490,6 +492,42 @@ data: {"error":{"code":"SMQ-AUTH-006","message":"...","trace_id":"...","details"
 
 **publish 的事务语义**：同名发布在 `pg_advisory_xact_lock(hashtextextended("agent-publish:<tenant>:<name>"))` 下串行执行，同一事务内先归档旧 active 再写新 active；`(tenant_id,name) WHERE is_active` 部分唯一索引（0009）只是最后防线，不承担并发控制。并发发布同名两个 draft 只会留下一个 active（测试覆盖）。
 
+### 8.8 SQL 安全层（M2 第一块）
+
+`app/sqlguard` 把 PG 与 Doris 的 SQL 解析到**同一份内部 IR**，安全校验与策略改写只作用于 IR，方言解析器/序列化器仅出现在两端；不存在两套方言校验规则。入口：
+
+```python
+guard_sql(sql: str, dialect: Literal["pg", "doris"], snapshot, principal)
+# -> GuardResult(sql, params, applied_policies[], warnings[], limit)
+# 或抛出统一错误信封：SMQ-DP-003（400）/ SMQ-DP-006（403）
+```
+
+- 解析器：PG 用 `pglast`（`parse_sql_json` 转 IR，回写经 `RawStream`），Doris 用 `sqlglot(dialect="doris")`。回写后的 SQL 可用本方解析器再次解析（round-trip 测试）。
+- IR 顶层为 `Query`：`columns / from_ / joins / where / group_by / having / order_by / limit / offset / ctes / unions / distinct`；表达式节点覆盖列、字面量、参数、函数、布尔/比较、IN/BETWEEN/IS NULL/LIKE、CASE、CAST、EXTRACT 与子查询。
+- 快照：`Snapshot.from_dict()` 直接消费 M1 release 的 `{datasources,tables,columns,metrics,synonyms,access_policy{row_filters,column_masks}}`。SQL 层只读快照，不访问数据库。`principal` 只要求 `tenant_id`。
+
+**Layer 1（静态校验）**
+
+1. 只接受单条 SELECT；CTE 必须是 SELECT，写 CTE（INSERT/UPDATE/DELETE）拒绝；DDL/DML/多语句在解析阶段拒绝。注释不参与语义，`--`、`/* */`、Doris `#` 均不能隐藏表名或关键字。
+2. 表白名单 = 快照中 `is_visible=true` 的表；带 `schema.table` / `db.table` 一律拒绝，不做跨库访问。
+3. 列白名单来自快照；`SELECT *` 展开为可见列并记 warning；多表展开重名时生成唯一别名（如 `c_id`），保证输出列名唯一。
+4. 函数白名单：聚合与常用标量函数放行；UDF、`pg_read_file` / `pg_ls_dir` / `lo_import` / `dblink` / `sleep` / `load_file` / `sys_exec` / `hdfs` / `broker` / `export` 等文件、系统、网络函数拒绝。
+5. 子查询、`EXISTS`、FROM 子查询与 `UNION [ALL]` 的每个分支都按同一套表白名单/列白名单校验，任一分枝越权即整条拒绝。
+6. `LIMIT`：缺省补 `200`；`>5000` 改写为 `5000` 并记 warning（不拒绝）；`LIMIT 0` / 负数拒绝。
+
+**Layer 2（策略改写）**
+
+- 行过滤：快照 `access_policy.row_filters` 以 `表.tenant_filter_column = 绑定参数` 注入 WHERE，与用户 WHERE 用 `AND` 合并，**参数绑定**（PG `$n` / Doris `?`），不在 SQL 文本中拼值；OR 条件整体被括号包住，不能绕过租户过滤。CTE、FROM 子查询、表达式子查询与 UNION 分支中出现的基础表都会注入。
+- 列脱敏：`pii_level` / `mask_rule` 命中的列改写为 `CASE WHEN col IS NULL THEN NULL ELSE '***' END`，保留 NULL 语义且不执行快照中的任意 SQL；直接列输出保持原列名，并记录 warning。
+- 改写后**再次执行 Layer 1 校验**，通过后才回写方言 SQL。`applied_policies[]` 逐项返回 `{type: row_filter|column_mask|limit, detail}`；同一 `table.column` 脱敏策略只报告一次。
+- 错误 `details` 含 `rule`、`location` 与截断后的原始 SQL `snippet`；错误响应、日志均不回显任何凭据。
+
+**唯一执行入口（M2 验收追加）**
+
+- 所有执行 SQL 的数据面入口（问数主链路、导出、评测、即席数据源 SQL 及后续路由）统一调用 `app.sqlguard.execute.execute_guarded_sql(sql, dialect, snapshot, principal, executor)`：先 `guard_sql` 校验/改写，**只有通过后才调用一次**适配器 `run_select`。返回 `SqlExecution`（安全 SQL、绑定参数、`applied_policies`、warnings、强制 `limit`、列/行/`truncated`）。
+- 强制 LIMIT（默认 200 / 上限 5000）与 SELECT 白名单只由安全层产生；`run_select` 是适配器受控底层，只接受安全层已改写的 SQL、参数和 LIMIT，**不暴露给任何路由或业务服务直接调用**。`tests/test_sqlguard.py::test_no_sql_execution_bypasses_the_guard` 扫描 `app/` 断言：`.run_select(` 的唯一调用点是 `sqlguard/execute.py`，定义只存在于两个适配器、抽象基类与执行协议；并断言入口源码中 `guard_sql(` 位于 `run_select(` 之前。被拒绝的 SQL 不会触达适配器（测试断言执行器零调用）。
+- 数据源连接探活（`probe_readonly`）只执行固定内建语句（`SELECT 1`、故意写入以证明只读、`ROLLBACK`），不接受调用方 SQL，也不走 `run_select`；它不是可注入 SQL 的执行入口，路由只触发固定探针。
+
 
 ## 9. 测试
 
@@ -497,10 +535,10 @@ data: {"error":{"code":"SMQ-AUTH-006","message":"...","trace_id":"...","details"
 make test
 ```
 
-- `pytest` + `pytest-asyncio` + `httpx.AsyncClient` + `asgi-lifespan`，真实走 ASGI 与 PostgreSQL/Redis；共 **91 条**。
+- `pytest` + `pytest-asyncio` + `httpx.AsyncClient` + `asgi-lifespan`，真实走 ASGI 与 PostgreSQL/Redis；共 **210 条**。
 - 会话开始时 DROP/CREATE 独立测试库 `smq_test`，执行 `alembic upgrade head`，并 flush Redis DB 15 —— 可重复运行。`tests/test_migration_0004.py` 另建临时库，在 0003 上灌入旧权限/角色/用户数据后升级到 head，断言旧授权直接映射为新码、无重复 link、孤立码被删。
 - 验证环境：Podman（`postgres:16-alpine`、`redis:7`），与 compose 文件、`.env.example` 的端口/账号一致。
-- 覆盖（共 91 条）：
+- 覆盖（共 210 条）：
   - 登录成功（字段集合/1800 秒/用户与租户）、密码错误、未知租户、显式/默认 tenant_code；
   - 缺 token / 坏 token / 无权限 403、授权 200（并断言权限目录恰为 26 个新码、无 `cp:/dp:` 残留）；
   - `/me` 与扁平 `/me/permissions`（permissions/roles/perm_fingerprint）；请求头无法切换租户；
@@ -522,11 +560,12 @@ make test
   - 发布：五类 gate 同一次调用全部返回（`details.errors[].rule` 含 gate_1–gate_5、每项含 resource_type/identifier/message，且不泄露凭据）、成功与失败响应均带 5 项 `gates[]` pass/fail 摘要、全通过发布、未验证 Doris 仅 warning、快照形状与 canonical SHA-256 复算一致、published 后 PATCH/DELETE 409、并发 draft 版本不冲突、同一 target 并发 publish/rollback 20/10 轮无 500 且失败侧为 409 `SMQ-REL-004`（断言 `details.conflict_on` 的 target/release 指针对得上、`suggested_action` 非空）；
   - 激活：发布切换旧 activation（`is_current=false` + `superseded_by`）、active 查询、按 target 回滚到更早 published、无更早历史时 skipped、回滚不新增 release 版本、部分唯一索引冲突；配额：tenant/role/user 优先级与来源、跨 role 最严格合并、更新/删除回退、重复 409；审计：用户/状态/时间窗过滤、稳定分页、只读不新增行；Agent/提示词：同名连续版本、发布归档旧 active、并发发布同名两 draft 只留一个 active、published 不可改删、release 引用 active 版本；
   - 0008 带旧数据迁移：release content/checksum/created_by 重命名并保留快照、quota 旧列映射到 subject/caps（tenant/user 存 `scope_id` uuid）、agent 补 version、audit 补 status、activation 部分唯一索引；同 agent 多版本降级 0007 保留最新版本且再次升级后版本号不重置；存在 role 配额时降级报错拒绝（不静默删行），清理后降级成功并再次升级，`alembic check` 通过。
+  - SQL 安全层（114 条，PG/Doris 双方言参数化）：43 类恶意 SQL（DDL/DML/多语句/注释分隔/写 CTE/跨 schema/隐藏/未知表/未知列/FROM/JOIN/子查询/EXISTS/标量子查询/UNION/注释藏表名/UDF/文件与系统函数/非法 EXTRACT 片段/FOR UPDATE）逐条断言错误码与 `rule/location/snippet`；LIMIT 缺省/上限/非法；行过滤绑定参数与 OR 优先级；PII 脱敏（含函数包裹、CTE、UNION）；`SELECT *` 展开与重名别名；PG/Doris IR 等价；回写 round-trip；快照可见性边界；唯一执行入口（校验先于 `run_select`、拒绝时零执行、LIMIT/参数透传）与源码扫描断言无第二条执行路径。
 - 依赖 compose 中的 PostgreSQL（5433）与 Redis（6380）；默认使用测试库 `smq_test` 与 Redis DB 15，可用 `SMQ_TEST_DATABASE_URL` / `SMQ_TEST_REDIS_URL` 覆盖（会话开始会 DROP/CREATE 测试库，切勿指向真实库）。
 
 ## 10. 依赖版本
 
-- 后端直接依赖已在 `pyproject.toml` 中**精确固定**（`==`）到本轮验证通过的版本（fastapi 0.169.1、sqlalchemy 2.0.59、alembic 1.20.1、pydantic 2.14.4、redis 6.4.0、pyjwt 2.15.1、aiomysql 0.3.2、PyYAML 6.0.2、python-multipart 0.0.20 等）。
+- 后端直接依赖已在 `pyproject.toml` 中**精确固定**（`==`）到本轮验证通过的版本（fastapi 0.169.1、sqlalchemy 2.0.59、alembic 1.20.1、pydantic 2.14.4、redis 6.4.0、pyjwt 2.15.1、aiomysql 0.3.2、PyYAML 6.0.2、python-multipart 0.0.20、pglast 8.9、sqlglot 30.41.0 等）。
 - `backend/uv.lock` **不入库**：仓库所在网络的 git 代理限制单次上传约 100KB，`uv.lock`（约 364KB）推送被拒（`OversizedFiles`）。本地/CI 需要时用 `uv lock` 自行生成。
 - **CI 方案（M1 落地流水线时启用）**：CI 中先执行 `uv lock` 生成锁文件，缓存 key 使用 `pyproject.toml` 的哈希；安装阶段使用 `uv sync --locked`，随后运行 `uv lock --check` 校验锁文件与 `pyproject.toml` 一致。锁文件只在 CI/本地生成，不提交到仓库，避免与 `pyproject.toml` 双写漂移。
 - 前端 `frontend/package-lock.json` 已入库，`npm ci` 可复现安装。
@@ -551,6 +590,7 @@ make typecheck   # mypy(strict, app/tests/alembic env) + vue-tsc --noEmit
 - 语义导入同时接受 JSON（`content` / `tables` / `columns` / `metrics` 字符串）与 multipart 文件；架构侧样例字段与内容格式保持不变。
 - **已知限制（multipart 大小）**：multipart 走 `request.form()`，Starlette 会先解析整个 multipart 再交给端点，因此 5 MiB 上限只能在解析后按 `UploadFile.size`/流式累计字节拒绝；解析前无法预判。生产环境必须同时配置反向代理/网关的请求体上限（传输层）作为 DoS 面防线。JSON 路径已做到读前截断（先看 Content-Length，再流式累计中断）。
 - 语义层与发布已提供管理面 CRUD/校验/血缘图/快照/激活/回滚；发布门禁复用 `validate_model()`。数据面按 `release_id` 读取快照仍属 M2。
+- SQL 安全层与唯一执行入口 `execute_guarded_sql` 已就绪；问数/导出/评测/即席数据源 SQL 路由在后续 M2 块接入，接入时必须经该入口，不得直接调用适配器 `run_select`。
 - 配额本块只提供策略 CRUD 与生效值解析，不做实际计量/拦截（`dp_quota_usage` 已存在，接入在 M3）。
 - 审计本块只提供只读查询；管理面不写审计，查询审计写入随数据面 SQL 执行落地。
 - Doris 仅 mock 验证，目标版本 2.1；M3 部署前必须完成 §7.3 的五项真实实例 smoke，通过前 `verification_status` 保持 `unverified`。
@@ -561,5 +601,5 @@ make typecheck   # mypy(strict, app/tests/alembic env) + vue-tsc --noEmit
 
 - **M0**：骨架、双服务、七版迁移、JWT + RBAC + 权限指纹、refresh 轮换吊销、测试、compose、前端空壳。
 - **M1**：数据源注册 CRUD + PG/Doris 适配器 + 只读探活（第一块）；语义层 / 指标 CRUD + YAML/CSV 导入 + validate + graph（第二块）；发布快照/门禁/激活/回滚、配额策略与生效值、审计查询、Agent/提示词版本（第三块，本次）；角色/用户管理留待后续。
-- **M2**：Agent 运行时 + SSE + 数据面按 release 生效、Temporal / RocketMQ 编排。
-- **M3**：SQL 安全与执行、配额计量与审计闭环。
+- **M2**：SQL 安全层（统一 IR、PG/Doris 解析回写、校验与行过滤/脱敏，本次第一块）；Agent 运行时 + SSE + 数据面按 release 生效、Temporal / RocketMQ 编排。
+- **M3**：SQL 执行、配额计量与审计闭环。

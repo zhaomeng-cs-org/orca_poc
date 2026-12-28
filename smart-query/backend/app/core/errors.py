@@ -81,6 +81,9 @@ class ErrorCode(StrEnum):
     AGENT_NOT_FOUND = "SMQ-AGT-001"
     AGENT_CONFLICT = "SMQ-AGT-002"
     AGENT_IMMUTABLE = "SMQ-AGT-003"
+    # data plane / SQL safety
+    SQL_VALIDATION_FAILED = "SMQ-DP-003"
+    SQL_FORBIDDEN = "SMQ-DP-006"
 
 
 class AppError(Exception):
@@ -228,6 +231,18 @@ class SemanticValidationError(AppError):
     code = ErrorCode.SEMANTIC_VALIDATION_FAILED
     http_status = status.HTTP_422_UNPROCESSABLE_CONTENT
     default_message = "Semantic validation failed"
+
+
+class SqlValidationError(AppError):
+    code = ErrorCode.SQL_VALIDATION_FAILED
+    http_status = status.HTTP_400_BAD_REQUEST
+    default_message = "SQL rejected by safety guard"
+
+
+class SqlPermissionError(AppError):
+    code = ErrorCode.SQL_FORBIDDEN
+    http_status = status.HTTP_403_FORBIDDEN
+    default_message = "SQL references data outside the released semantic layer"
 
 
 class ReleaseNotFoundError(AppError):

@@ -19,6 +19,8 @@ dependencies = [
     "aiomysql==0.3.2",
     "pyyaml==6.0.2",
     "python-multipart==0.0.20",
+    "pglast==8.9",
+    "sqlglot==30.41.0",
 ]
 
 [dependency-groups]
@@ -40,7 +42,6 @@ dev = [
 #   agentscope   -> agent runtime (M2)
 #   temporalio   -> durable orchestration (M2)
 #   rocketmq     -> async event bus (M2)
-#   sqlglot      -> SQL parse/guard layer (M3)
 # Vendor SDKs (openai/anthropic/dashscope/...) are explicitly forbidden.
 
 [tool.uv]
