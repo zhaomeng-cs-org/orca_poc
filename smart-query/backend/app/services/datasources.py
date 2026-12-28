@@ -43,7 +43,7 @@ def _target_of(datasource: Datasource) -> DatasourceTarget:
         database_name=datasource.database_name,
         schema_name=datasource.schema_name,
         username=datasource.username,
-        secret_ref=datasource.secret_ref or "",
+        secret_ref=datasource.secret_ref,
     )
 
 

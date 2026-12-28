@@ -9,10 +9,10 @@ validated, filtered and probed:
   ``last_tested_at`` and ``description``;
 * backfill from the legacy ``type``/``config`` JSON for any existing row;
 * replace the ``(tenant_id, name)`` uniqueness with ``(tenant_id, code)``,
-  tighten ``status`` to ``unknown|ok|failed`` and drop ``type``/``config``.
-
-``secret_ref`` stays nullable at the database level because legacy rows may
-have no reference; the API requires it on every create/update.
+  tighten ``status`` to ``unknown|ok|failed`` and drop ``type``/``config``;
+* add ``verification_status`` (``unverified|verified``, default ``unverified``)
+  and make ``secret_ref`` NOT NULL.  Verification only changes after a real
+  Doris/PG instance is probed; no mock path can mark a datasource verified.
 
 Downgrade restores ``type``/``config`` from the new columns (status becomes
 ``active``) so revision 0002's schema is usable again.
@@ -53,6 +53,15 @@ def upgrade() -> None:
         "cp_datasource", sa.Column("last_tested_at", sa.DateTime(timezone=True), nullable=True)
     )
     op.add_column("cp_datasource", sa.Column("description", sa.Text(), nullable=True))
+    op.add_column(
+        "cp_datasource",
+        sa.Column(
+            "verification_status",
+            sa.String(length=16),
+            server_default="unverified",
+            nullable=False,
+        ),
+    )
 
     # Backfill existing rows from the 0002 type/config representation.
     op.execute(
@@ -102,6 +111,14 @@ def upgrade() -> None:
     op.alter_column(
         "cp_datasource", "status", server_default=sa.text("'unknown'"), existing_type=sa.String(32)
     )
+    op.create_check_constraint(
+        op.f("ck_cp_datasource_verification_status"),
+        "cp_datasource",
+        "verification_status IN ('unverified', 'verified')",
+    )
+    # No placeholder values: every datasource must carry a secret reference.
+    # Residual rows without one fail the upgrade instead of being scrubbed.
+    op.alter_column("cp_datasource", "secret_ref", nullable=False)
     op.drop_column("cp_datasource", "type")
     op.drop_column("cp_datasource", "config")
 
@@ -119,6 +136,9 @@ def downgrade() -> None:
     )
     # Drop the 0006 CHECK constraints before status becomes the legacy 'active'.
     op.drop_constraint(op.f("ck_cp_datasource_status"), "cp_datasource", type_="check")
+    op.drop_constraint(
+        op.f("ck_cp_datasource_verification_status"), "cp_datasource", type_="check"
+    )
     op.drop_constraint(op.f("ck_cp_datasource_dialect"), "cp_datasource", type_="check")
 
     op.execute(
@@ -137,6 +157,7 @@ def downgrade() -> None:
             status = 'active'
         """
     )
+    op.alter_column("cp_datasource", "secret_ref", nullable=True)
     for column in ("type", "config"):
         op.alter_column("cp_datasource", column, nullable=False)
     op.alter_column(
@@ -155,6 +176,7 @@ def downgrade() -> None:
     )
 
     for column in (
+        "verification_status",
         "description",
         "last_tested_at",
         "readonly_probe_json",

@@ -6,8 +6,8 @@ Contract notes:
   tenant{id, code}``.
 * ``PermissionsResponse`` is flat: ``permissions`` + ``roles`` (display only) and
   the optional ``perm_fingerprint``.
-* M0 uses the login email as ``username`` until a dedicated username column is
-  introduced in M1.
+* ``username`` is the only login identifier. It accepts an email-shaped value;
+  there is no separate ``email`` login parameter.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
 
 class LoginRequest(BaseModel):
-    email: EmailStr
+    username: EmailStr = Field(description="唯一登录标识；当前与 email 同值")
     password: str = Field(min_length=1, max_length=256)
     tenant_code: str | None = Field(
         default=None,
@@ -34,7 +34,7 @@ class RefreshRequest(BaseModel):
 
 class UserSummary(BaseModel):
     id: uuid.UUID
-    username: str = Field(description="登录标识（M0 等同于 email）")
+    username: str = Field(description="唯一登录标识；当前与 email 同值")
     display_name: str
 
 

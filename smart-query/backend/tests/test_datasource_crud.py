@@ -108,9 +108,16 @@ async def test_crud_lifecycle_and_filters(
     body = created.json()
     assert body["code"] == payload["code"]
     assert body["status"] == "unknown"
+    assert body["verification_status"] == "unverified"
     assert body["last_tested_at"] is None
     assert body["secret_ref"] == pg_secret_ref
     assert "password" not in created.text
+
+    # No request path may promote a datasource to verified.
+    forged = await admin_client.post(
+        BASE, json=_payload(pg_secret_ref, verification_status="verified"), headers=headers
+    )
+    assert forged.status_code == 422
     datasource_id = body["id"]
 
     listed = await admin_client.get(
@@ -208,6 +215,7 @@ async def test_saved_datasource_probe_updates_status(
     assert refreshed.status_code == 200
     body = refreshed.json()
     assert body["status"] == "ok"
+    assert body["verification_status"] == "unverified"
     assert body["last_tested_at"] is not None
     assert body["readonly_probe_json"]["write_rejected"] is True
 

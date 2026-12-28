@@ -46,7 +46,7 @@ async def authenticate(
     *,
     session: AsyncSession,
     settings: Settings,
-    email: str,
+    username: str,
     password: str,
     tenant_code: str | None,
 ) -> User:
@@ -61,7 +61,7 @@ async def authenticate(
     user = await session.scalar(
         select(User)
         .join(Tenant, Tenant.id == User.tenant_id)
-        .where(Tenant.code == code, User.username == email.lower().strip())
+        .where(Tenant.code == code, User.username == username.lower().strip())
     )
     if user is None or not verify_password(password, user.password_hash):
         raise UnauthorizedError("Invalid username or password", code=ErrorCode.INVALID_CREDENTIALS)

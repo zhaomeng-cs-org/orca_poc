@@ -13,6 +13,9 @@ async def test_admin_healthz(admin_client: AsyncClient) -> None:
     assert body["status"] == "ok"
     assert body["checks"]["database"] == "ok"
     assert body["checks"]["redis"] == "ok"
+    datasources = body["checks"]["datasources"]
+    assert set(datasources) >= {"verified", "unverified", "available"}
+    assert datasources["verified"] >= 0
 
 
 async def test_query_healthz(query_client: AsyncClient) -> None:
