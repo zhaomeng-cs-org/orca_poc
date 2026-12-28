@@ -1,5 +1,6 @@
-name: smq
-
+# Project name comes from COMPOSE_PROJECT_NAME (set by the Makefile) so the
+# same file works with docker compose and podman-compose; the top-level `name:`
+# key is avoided because older podman-compose releases reject it.
 services:
   postgres:
     image: postgres:16-alpine
@@ -19,7 +20,7 @@ services:
       retries: 20
 
   redis:
-    image: redis:7-alpine
+    image: redis:7
     container_name: smq-redis
     command: ["redis-server", "--appendonly", "yes"]
     ports:

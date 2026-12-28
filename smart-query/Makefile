@@ -55,7 +55,7 @@ dev-query:
 	cd backend && uv run uvicorn app.query.main:app --reload --host 127.0.0.1 --port $(QUERY_PORT)
 
 compose-up:
-	cd deploy && docker compose up -d --wait
+	cd deploy && COMPOSE_PROJECT_NAME=smq docker compose up -d --wait
 
 compose-down:
-	cd deploy && docker compose down
+	cd deploy && COMPOSE_PROJECT_NAME=smq docker compose down
