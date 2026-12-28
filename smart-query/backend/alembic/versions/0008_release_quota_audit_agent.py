@@ -16,15 +16,15 @@ not been deployed, so destructive legacy columns are dropped.
 Quota subjects are identified by ``subject_type`` (``tenant``/``user``/
 ``role``) plus ``subject_key`` (text). A separate nullable ``scope_id`` uuid
 keeps the tenant/user entity id without overloading one column with two
-identifier systems; role subjects keep ``scope_id`` NULL. Downgrading to the
-legacy uuid-only schema can therefore keep tenant/user rows but cannot
-represent role rows: role policies are deleted on downgrade (the docstring of
-``downgrade`` records that retention boundary).
+identifier systems; role subjects keep ``scope_id`` NULL. The legacy uuid-only
+schema cannot represent role rows, so downgrade refuses to run while role
+policies exist instead of silently deleting them.
 
 Downgrade rebuilds the legacy ``(tenant_id, name)`` agent uniqueness by
 deleting all but the newest version per ``(tenant_id, name)`` before the
 ``version`` column is dropped, so repeated versions never collide with the
-restored constraint.
+restored constraint. The surviving version number is stashed in the legacy
+``config`` JSON and restored on the next upgrade.
 
 Revision ID: 0008
 Revises: 0007
@@ -293,6 +293,13 @@ def upgrade() -> None:
         "cp_agent_config",
         sa.Column("version", sa.Integer(), server_default=sa.text("1"), nullable=False),
     )
+    # A 0008 downgrade stashes the surviving version in legacy ``config`` so the
+    # round trip downgrade -> upgrade does not renumber it back to 1.
+    op.execute(
+        "UPDATE cp_agent_config SET version = (config ->> 'm1_version')::integer "
+        "WHERE config ? 'm1_version' AND (config ->> 'm1_version') ~ '^[0-9]+$'"
+    )
+    op.execute("UPDATE cp_agent_config SET config = config - 'm1_version' WHERE config ? 'm1_version'")
     op.drop_constraint(op.f("uq_cp_agent_config_tenant_id_name"), "cp_agent_config", type_="unique")
     op.create_unique_constraint(
         op.f("uq_cp_agent_config_tenant_id_name_version"),
@@ -331,11 +338,31 @@ def downgrade() -> None:
 
     Retention boundary: the legacy quota schema identifies a subject with a
     single ``scope_id`` uuid, so role policies (string role codes) have no
-    representable value there. They are deleted during downgrade; tenant and
-    user policies keep their ``scope_id`` uuid. Agent/prompt history beyond the
-    newest version per ``(tenant_id, name)`` is likewise dropped because the
-    legacy schema has no ``version`` column and a plain unique constraint.
+    representable value there. To avoid silently dropping production data the
+    downgrade **refuses to run** while any ``subject_type='role'`` row exists;
+    an operator must export or delete those rows first. Tenant and user
+    policies keep their ``scope_id`` uuid.
+
+    Agent/prompt history beyond the newest version per ``(tenant_id, name)`` is
+    dropped because the legacy schema has no ``version`` column and a plain
+    unique constraint. The surviving row's version number is stashed in the
+    legacy ``config`` JSON before the column is dropped and restored on a
+    subsequent upgrade, so it is not renumbered back to 1.
     """
+    bind = op.get_bind()
+    role_count = int(
+        bind.execute(
+            sa.text("SELECT count(*) FROM cp_quota_policy WHERE subject_type = 'role'")
+        ).scalar_one()
+    )
+    if role_count:
+        raise RuntimeError(
+            "Refusing to downgrade 0008: "
+            f"{role_count} role quota policy row(s) exist in cp_quota_policy. "
+            "The legacy 0007 schema stores quota subjects in a single uuid "
+            "scope_id and cannot represent role codes. Export or delete these "
+            "role policies, then re-run the downgrade."
+        )
     op.drop_constraint(op.f("ck_cp_prompt_template_status"), "cp_prompt_template", type_="check")
     op.drop_constraint(op.f("ck_cp_agent_config_status"), "cp_agent_config", type_="check")
     op.alter_column(
@@ -354,6 +381,11 @@ def downgrade() -> None:
         "DELETE FROM cp_agent_config AS older USING cp_agent_config AS newer "
         "WHERE older.tenant_id = newer.tenant_id AND older.name = newer.name "
         "AND older.version < newer.version"
+    )
+    # Preserve the surviving version number across a later re-upgrade.
+    op.execute(
+        "UPDATE cp_agent_config SET config = config || "
+        "jsonb_build_object('m1_version', version)"
     )
     op.drop_column("cp_agent_config", "version")
     op.create_unique_constraint(
@@ -397,8 +429,7 @@ def downgrade() -> None:
         "cp_quota_policy",
         sa.Column("max_cost", sa.Numeric(precision=18, scale=6), nullable=True),
     )
-    # The legacy scope column can only hold tenant/user uuids.
-    op.execute("DELETE FROM cp_quota_policy WHERE subject_type = 'role'")
+    # Role rows were rejected before any mutation; only tenant/user remain.
     op.drop_column("cp_quota_policy", "subject_key")
     op.drop_column("cp_quota_policy", "max_runtime_ms")
     op.drop_column("cp_quota_policy", "max_rows")
