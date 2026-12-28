@@ -218,6 +218,16 @@ class AgentConfig(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
     __tablename__ = "cp_agent_config"
     __table_args__ = (
         UniqueConstraint("tenant_id", "name", "version"),
+        # Final guard for concurrent publish: at most one active version per
+        # (tenant, name). Concurrency itself is serialised by an advisory lock;
+        # this partial index only enforces the invariant.
+        Index(
+            "uq_cp_agent_config_active_name",
+            "tenant_id",
+            "name",
+            unique=True,
+            postgresql_where=text("status = 'active'"),
+        ),
         CheckConstraint(
             "status IN ('draft', 'active', 'archived')", name="ck_cp_agent_config_status"
         ),

@@ -143,15 +143,32 @@ async def publish_agent(session: AsyncSession, agent: AgentConfig) -> AgentConfi
             "Only draft agent versions can be published",
             details={"reason": "agent_not_draft", "status": agent.status},
         )
+    # Serialise publishes of the same (tenant, name) so the archive-then-activate
+    # pair is atomic; the partial unique index is only the final guard.
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": f"agent-publish:{agent.tenant_id}:{agent.name}"},
+    )
+    # Another writer may have committed while we waited for the lock.
+    await session.refresh(agent)
+    if agent.status != "draft":
+        raise AgentImmutableError(
+            "Only draft agent versions can be published",
+            details={"reason": "agent_not_draft", "status": agent.status},
+        )
     previous = await session.scalar(
         select(AgentConfig).where(
             AgentConfig.tenant_id == agent.tenant_id,
             AgentConfig.name == agent.name,
             AgentConfig.status == "active",
+            AgentConfig.id != agent.id,
         )
     )
     if previous is not None:
         previous.status = "archived"
+        # Flush the archive before activating the new row: the partial unique
+        # index is checked per statement, so both updates cannot be batched.
+        await session.flush()
     agent.status = "active"
     await _commit(session, reason="duplicate_active_agent")
     await session.refresh(agent)
@@ -244,15 +261,27 @@ async def publish_prompt(session: AsyncSession, prompt: PromptTemplate) -> Promp
             "Only draft prompt versions can be published",
             details={"reason": "prompt_not_draft", "status": prompt.status},
         )
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": f"prompt-publish:{prompt.tenant_id}:{prompt.code}"},
+    )
+    await session.refresh(prompt)
+    if prompt.status != "draft":
+        raise AgentImmutableError(
+            "Only draft prompt versions can be published",
+            details={"reason": "prompt_not_draft", "status": prompt.status},
+        )
     previous = await session.scalar(
         select(PromptTemplate).where(
             PromptTemplate.tenant_id == prompt.tenant_id,
             PromptTemplate.code == prompt.code,
             PromptTemplate.status == "active",
+            PromptTemplate.id != prompt.id,
         )
     )
     if previous is not None:
         previous.status = "archived"
+        await session.flush()
     prompt.status = "active"
     await _commit(session, reason="duplicate_active_prompt")
     await session.refresh(prompt)
