@@ -493,12 +493,22 @@ async def test_concurrent_publish_same_target_never_returns_500(
             )
 
         responses = await asyncio.gather(*(publish(release["id"]) for release in releases))
+        release_ids = {release["release_id"] for release in releases}
         statuses = [response.status_code for response in responses]
         assert 500 not in statuses, [response.text for response in responses]
         for response in responses:
             assert response.status_code in {200, 409}, response.text
             if response.status_code == 409:
-                assert response.json()["error"]["code"] == "SMQ-REL-004"
+                error = response.json()["error"]
+                assert error["code"] == "SMQ-REL-004"
+                conflict_on = error["details"]["conflict_on"]
+                assert conflict_on["target_type"] == "tenant"
+                assert conflict_on["target_key"] == tenant_id
+                assert conflict_on["release_id"] in release_ids
+                if conflict_on["current_release_id"] is not None:
+                    assert uuid.UUID(conflict_on["current_release_id"])
+                assert isinstance(error["details"]["suggested_action"], str)
+                assert error["details"]["suggested_action"].strip()
                 conflict_rounds += 1
         # The invariant still holds: exactly one current activation per target.
         assert await _current_activation_count(admin_app, tenant_id, "tenant", tenant_id) == 1
@@ -539,7 +549,15 @@ async def test_concurrent_rollback_same_target_never_returns_500(
         for response in responses:
             assert response.status_code in {200, 409}, response.text
             if response.status_code == 409:
-                assert response.json()["error"]["code"] == "SMQ-REL-004"
+                error = response.json()["error"]
+                assert error["code"] == "SMQ-REL-004"
+                conflict_on = error["details"]["conflict_on"]
+                assert conflict_on["target_type"] == "tenant"
+                assert conflict_on["target_key"] == tenant_id
+                assert conflict_on["release_id"] == old_release["release_id"]
+                assert conflict_on["current_release_id"] == current_release["release_id"]
+                assert isinstance(error["details"]["suggested_action"], str)
+                assert error["details"]["suggested_action"].strip()
                 conflict_rounds += 1
         assert await _current_activation_count(admin_app, tenant_id, "tenant", tenant_id) == 1
     assert conflict_rounds >= 1
