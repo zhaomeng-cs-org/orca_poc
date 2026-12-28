@@ -21,5 +21,7 @@ app = create_service_app(
     routers=[api_router],
     seed_on_startup=False,
 )
+# Tests and the M2 to M3 transition may replace this before the first turn.
+app.state.turn_generator = None
 
 __all__ = ["app"]
