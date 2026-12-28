@@ -1,0 +1,165 @@
+"""Shared ASGI app factory used by both services.
+
+The two services are separate ASGI applications and separate uvicorn entry
+points; they only share this core, the models and the database schema.
+"""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
+from typing import Any
+
+from fastapi import APIRouter, FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from sqlalchemy.exc import SQLAlchemyError
+from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
+from starlette.responses import Response
+
+from app.core.bootstrap import seed_defaults
+from app.core.config import Settings
+from app.core.db import create_engine, create_session_factory, ping_database
+from app.core.errors import install_exception_handlers
+from app.core.logging import bind_request_id, clear_request_context, configure_logging, get_logger
+from app.core.redis import PermissionCache, create_redis, ping_redis
+
+logger = get_logger(__name__)
+
+
+def build_health_router(service_name: str) -> APIRouter:
+    router = APIRouter(tags=["ops"])
+
+    @router.get("/healthz", summary="Liveness/readiness probe")
+    async def healthz(request: Request) -> dict[str, Any]:
+        settings: Settings = request.app.state.settings
+        db_ok = await ping_database(
+            request.app.state.engine, timeout_seconds=settings.db_health_timeout_seconds
+        )
+        redis_ok = await ping_redis(
+            request.app.state.redis, timeout_seconds=settings.redis_socket_timeout_seconds
+        )
+        # Degraded (not fatal): the process is alive, the DB is the critical
+        # dependency. Redis loss is tolerated per SMQ_RBAC_FINGERPRINT_MODE.
+        return {
+            "status": "ok" if db_ok else "degraded",
+            "service": service_name,
+            "version": request.app.version,
+            "checks": {
+                "database": "ok" if db_ok else "unavailable",
+                "redis": "ok" if redis_ok else "unavailable",
+            },
+        }
+
+    return router
+
+
+class RequestContextMiddleware(BaseHTTPMiddleware):
+    """Bind a request id, log the request and echo the header back."""
+
+    def __init__(self, app: Any, *, header_name: str) -> None:
+        super().__init__(app)
+        self._header_name = header_name
+
+    async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
+        incoming = request.headers.get(self._header_name)
+        request_id = bind_request_id(incoming)
+        import time
+
+        started = time.perf_counter()
+        try:
+            response = await call_next(request)
+        except Exception:
+            logger.exception(
+                "request_failed",
+                method=request.method,
+                path=request.url.path,
+            )
+            clear_request_context()
+            raise
+        elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+        response.headers[self._header_name] = request_id
+        logger.info(
+            "request_completed",
+            method=request.method,
+            path=request.url.path,
+            status_code=response.status_code,
+            duration_ms=elapsed_ms,
+        )
+        clear_request_context()
+        return response
+
+
+def create_service_app(
+    *,
+    settings: Settings,
+    service_name: str,
+    router_prefix: str,
+    routers: Sequence[APIRouter],
+    seed_on_startup: bool = False,
+) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        configure_logging(level=settings.log_level, json_logs=settings.log_json)
+        engine = create_engine(settings)
+        session_factory = create_session_factory(engine)
+        redis = create_redis(settings)
+        app.state.settings = settings
+        app.state.engine = engine
+        app.state.session_factory = session_factory
+        app.state.redis = redis
+        app.state.permission_cache = PermissionCache(redis, settings)
+
+        if seed_on_startup and settings.bootstrap_on_startup:
+            try:
+                async with session_factory() as session:
+                    await seed_defaults(settings, session)
+            except SQLAlchemyError:
+                logger.exception("bootstrap_seed_skipped_database_unavailable")
+
+        logger.info("service_started", service=service_name, environment=settings.environment)
+        try:
+            yield
+        finally:
+            await redis.aclose()
+            await engine.dispose()
+            logger.info("service_stopped", service=service_name)
+
+    app = FastAPI(
+        title=f"{settings.app_name} — {service_name}",
+        version="0.1.0",
+        description=(
+            "Smart Query M0 skeleton. Control plane (`admin-svc`) and data plane "
+            "(`query-svc`) are independent ASGI apps sharing app.core/models."
+        ),
+        lifespan=lifespan,
+        docs_url=f"{router_prefix}/docs",
+        openapi_url=f"{router_prefix}/openapi.json",
+    )
+
+    app.add_middleware(RequestContextMiddleware, header_name=settings.request_id_header)
+    if settings.cors_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=settings.cors_origins,
+            allow_credentials=True,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
+
+    install_exception_handlers(app)
+    app.include_router(build_health_router(service_name))
+    for router in routers:
+        app.include_router(router, prefix=router_prefix)
+
+    @app.get("/", include_in_schema=False)
+    async def root() -> JSONResponse:
+        return JSONResponse(
+            {
+                "service": service_name,
+                "api_prefix": router_prefix,
+                "docs": f"{router_prefix}/docs",
+            }
+        )
+
+    return app

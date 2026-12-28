@@ -1,0 +1,103 @@
+"""Application settings loaded from environment variables (``SMQ_`` prefix)."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from typing import Annotated, Literal
+
+from pydantic import Field, SecretStr, field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+Environment = Literal["local", "test", "staging", "production"]
+FingerprintMode = Literal["degrade", "strict"]
+
+
+class Settings(BaseSettings):
+    """Central configuration.
+
+    Every value can be overridden with ``SMQ_<UPPER_SNAKE_CASE>`` env vars,
+    e.g. ``SMQ_DATABASE_URL``. Ports match ``deploy/docker-compose.yml`` and
+    ``.env.example`` (PostgreSQL 5433, Redis 6380 on the host, to coexist with
+    other local stacks).
+    """
+
+    model_config = SettingsConfigDict(
+        env_prefix="SMQ_",
+        env_file=(".env", "../.env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    # -- runtime ---------------------------------------------------------
+    app_name: str = "smart-query"
+    environment: Environment = "local"
+    debug: bool = False
+    log_level: str = "INFO"
+    log_json: bool = True
+    request_id_header: str = "X-Request-ID"
+
+    # -- database --------------------------------------------------------
+    database_url: str = "postgresql+asyncpg://smq:smq@localhost:5433/smq"
+    database_echo: bool = False
+    db_pool_size: int = 5
+    db_max_overflow: int = 5
+    db_pool_timeout_seconds: float = 5.0
+    db_health_timeout_seconds: float = 1.5
+
+    # -- redis -----------------------------------------------------------
+    redis_url: str = "redis://localhost:6380/0"
+    redis_socket_timeout_seconds: float = 1.0
+    redis_perm_ttl_seconds: int = 300
+    redis_key_prefix: str = "smq"
+    # What a protected endpoint does when Redis is unreachable:
+    #   degrade -> validate permissions straight from PostgreSQL (safe, slower)
+    #   strict  -> fail closed with 503 SERVICE_UNAVAILABLE
+    rbac_fingerprint_mode: FingerprintMode = "degrade"
+
+    # -- auth ------------------------------------------------------------
+    jwt_secret: SecretStr = SecretStr("dev-only-secret-change-me-0123456789abcdef")
+    jwt_algorithm: Literal["HS256"] = "HS256"
+    jwt_issuer: str = "smq-admin"
+    access_token_ttl_minutes: int = 60
+    password_min_length: int = 8
+
+    # -- bootstrap seed --------------------------------------------------
+    bootstrap_tenant_code: str = "default"
+    bootstrap_tenant_name: str = "Default Tenant"
+    bootstrap_admin_email: str = "admin@smq.io"
+    bootstrap_admin_display_name: str = "Super Admin"
+    bootstrap_admin_password: SecretStr = SecretStr("ChangeMe123!")
+    bootstrap_on_startup: bool = True
+
+    # -- http ------------------------------------------------------------
+    # NoDecode keeps "a,b" working instead of forcing JSON for env vars.
+    cors_origins: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    admin_port: int = 8001
+    query_port: int = 8002
+    admin_router_prefix: str = "/api/v1/admin"
+    query_router_prefix: str = "/api/v1/query"
+
+    @field_validator("cors_origins", mode="before")
+    @classmethod
+    def _split_cors_origins(cls, value: object) -> object:
+        if isinstance(value, str):
+            return [item.strip() for item in value.split(",") if item.strip()]
+        return value
+
+    @field_validator("database_url")
+    @classmethod
+    def _require_async_driver(cls, value: str) -> str:
+        if value.startswith("postgresql://"):
+            return value.replace("postgresql://", "postgresql+asyncpg://", 1)
+        return value
+
+    @property
+    def is_production(self) -> bool:
+        return self.environment == "production"
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Return process-wide settings (cached)."""
+    return Settings()
