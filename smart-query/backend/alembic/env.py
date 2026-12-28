@@ -49,7 +49,6 @@ MODEL_GROUPS: dict[str, set[str]] = {
         "cp_eval_set",
         "cp_eval_case",
         "cp_release",
-        "cp_release_target",
     },
     "query": {
         "cp_quota_policy",

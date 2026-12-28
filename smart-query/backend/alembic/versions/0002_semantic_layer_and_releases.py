@@ -3,7 +3,7 @@
 Creates: cp_datasource, cp_semantic_model, cp_semantic_table,
 cp_semantic_column, cp_metric, cp_metric_lineage, cp_synonym,
 cp_agent_config, cp_prompt_template, cp_eval_set, cp_eval_case,
-cp_release, cp_release_target.
+cp_release.
 
 cp_release is the immutable snapshot: ``release_id`` (UUID, unique) is the
 only handle the data plane resolves; ``content`` JSONB is frozen at publish
@@ -432,59 +432,6 @@ def upgrade() -> None:
     )
     op.create_index(op.f("ix_cp_metric_tenant_id"), "cp_metric", ["tenant_id"], unique=False)
     op.create_table(
-        "cp_release_target",
-        sa.Column("release_id", sa.Uuid(), nullable=False),
-        sa.Column("target_type", sa.String(length=32), nullable=False),
-        sa.Column("target_ref", sa.String(length=128), nullable=False),
-        sa.Column("status", sa.String(length=32), server_default="inactive", nullable=False),
-        sa.Column("activated_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column(
-            "config",
-            postgresql.JSONB(astext_type=sa.Text()),
-            server_default=sa.text("'{}'::jsonb"),
-            nullable=False,
-        ),
-        sa.Column("id", sa.Uuid(), nullable=False),
-        sa.Column("tenant_id", sa.Uuid(), nullable=False),
-        sa.Column(
-            "created_at",
-            sa.DateTime(timezone=True),
-            server_default=sa.text("now()"),
-            nullable=False,
-        ),
-        sa.Column(
-            "updated_at",
-            sa.DateTime(timezone=True),
-            server_default=sa.text("now()"),
-            nullable=False,
-        ),
-        sa.ForeignKeyConstraint(
-            ["release_id"],
-            ["cp_release.release_id"],
-            name=op.f("fk_cp_release_target_release_id_cp_release"),
-            ondelete="CASCADE",
-        ),
-        sa.ForeignKeyConstraint(
-            ["tenant_id"],
-            ["cp_tenant.id"],
-            name=op.f("fk_cp_release_target_tenant_id_cp_tenant"),
-            ondelete="CASCADE",
-        ),
-        sa.PrimaryKeyConstraint("id", name=op.f("pk_cp_release_target")),
-        sa.UniqueConstraint(
-            "release_id",
-            "target_type",
-            "target_ref",
-            name=op.f("uq_cp_release_target_release_id_target_type_target_ref"),
-        ),
-    )
-    op.create_index(
-        op.f("ix_cp_release_target_release_id"), "cp_release_target", ["release_id"], unique=False
-    )
-    op.create_index(
-        op.f("ix_cp_release_target_tenant_id"), "cp_release_target", ["tenant_id"], unique=False
-    )
-    op.create_table(
         "cp_semantic_table",
         sa.Column("semantic_model_id", sa.Uuid(), nullable=False),
         sa.Column("name", sa.String(length=128), nullable=False),
@@ -647,9 +594,6 @@ def downgrade() -> None:
     op.drop_index(op.f("ix_cp_semantic_table_tenant_id"), table_name="cp_semantic_table")
     op.drop_index(op.f("ix_cp_semantic_table_semantic_model_id"), table_name="cp_semantic_table")
     op.drop_table("cp_semantic_table")
-    op.drop_index(op.f("ix_cp_release_target_tenant_id"), table_name="cp_release_target")
-    op.drop_index(op.f("ix_cp_release_target_release_id"), table_name="cp_release_target")
-    op.drop_table("cp_release_target")
     op.drop_index(op.f("ix_cp_metric_tenant_id"), table_name="cp_metric")
     op.drop_index(op.f("ix_cp_metric_semantic_model_id"), table_name="cp_metric")
     op.drop_table("cp_metric")
