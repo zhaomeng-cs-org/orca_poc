@@ -1,0 +1,4 @@
+﻿table_name,column_name,data_type,business_name,description,semantic_type,is_filterable,pii_level,mask_rule,enum_values,synonyms
+orders_csv,order_id,bigint,订单ID,,id,true,L0,,,订单号
+orders_csv,region,varchar,区域,,dimension,true,L0,,,"地区|大区"
+orders_csv,amount,numeric,金额,,measure,true,L0,,,

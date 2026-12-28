@@ -215,7 +215,7 @@ async def login_tokens(
     tenant_code: str | None = None,
     headers: dict[str, str] | None = None,
 ) -> dict[str, object]:
-    payload: dict[str, object] = {"email": email, "password": password}
+    payload: dict[str, object] = {"username": email, "password": password}
     if tenant_code is not None:
         payload["tenant_code"] = tenant_code
     response = await client.post("/api/v1/admin/auth/login", json=payload, headers=headers or {})
@@ -233,6 +233,39 @@ async def login(client: AsyncClient, email: str, password: str) -> str:
 
 def auth_header(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
+
+
+async def create_datasource(
+    client: AsyncClient,
+    token: str,
+    *,
+    code: str | None = None,
+    dialect: str = "pg",
+) -> dict[str, object]:
+    """Register a datasource for semantic tests (no probe is performed)."""
+    suffix = uuid.uuid4().hex[:8]
+    payload = {
+        "code": code or f"ds_{suffix}",
+        "name": f"datasource {suffix}",
+        "dialect": dialect,
+        "host": "localhost",
+        "port": 5433 if dialect == "pg" else 9030,
+        "database_name": "smq",
+        "username": "smq",
+        "secret_ref": "env:SMQ_TEST_SEMANTIC_SECRET",
+    }
+    response = await client.post(
+        "/api/v1/admin/datasources", json=payload, headers=auth_header(token)
+    )
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert isinstance(body, dict)
+    return body
+
+
+@pytest.fixture
+async def semantic_datasource(admin_client: AsyncClient, admin_token: str) -> dict[str, object]:
+    return await create_datasource(admin_client, admin_token)
 
 
 LIMITED_EMAIL = "limited@example.com"

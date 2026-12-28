@@ -1,0 +1,2 @@
+﻿code,name,expression_sql,aggregation,time_column,format_unit,format_decimals,owner,calibre_note,status,synonyms,dimensions
+gmv_csv,成交额CSV,orders_csv.amount,sum,orders_csv.order_id,CNY,2,admin@example.com,仅统计支付成功,draft,销售额,orders_csv.region:default

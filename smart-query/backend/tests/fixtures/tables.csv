@@ -1,0 +1,2 @@
+﻿table_name,business_name,comment,grain,pk_columns,is_visible,tenant_filter_column
+orders_csv,订单CSV,CSV 导入表,order_id,order_id,true,tenant_id

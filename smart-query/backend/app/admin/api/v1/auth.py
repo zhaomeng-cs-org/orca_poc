@@ -60,7 +60,7 @@ async def login(
     user = await authenticate(
         session=session,
         settings=settings,
-        email=payload.email,
+        username=payload.username,
         password=payload.password,
         tenant_code=payload.tenant_code,
     )

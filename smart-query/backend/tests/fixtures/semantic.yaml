@@ -1,0 +1,57 @@
+model:
+  name: sales_orders
+  description: 订单域语义模型
+  dialect: pg
+  schema_name: public
+datasource_code: __DATASOURCE_CODE__
+tables:
+  - table_name: orders
+    business_name: 订单
+    comment: 订单事实表
+    grain: order_id
+    pk_columns: [order_id]
+    is_visible: true
+    tenant_filter_column: tenant_id
+    columns:
+      - column_name: order_id
+        data_type: bigint
+        business_name: 订单ID
+        semantic_type: id
+        is_filterable: true
+        pii_level: L0
+        synonyms: [订单号]
+      - column_name: region
+        data_type: varchar
+        business_name: 区域
+        semantic_type: dimension
+        synonyms: [地区, 大区]
+      - column_name: amount
+        data_type: numeric
+        business_name: 金额
+        semantic_type: measure
+      - column_name: paid_at
+        data_type: timestamp
+        business_name: 支付时间
+        semantic_type: time
+      - column_name: customer_email
+        data_type: varchar
+        business_name: 客户邮箱
+        semantic_type: text
+        pii_level: L2
+        mask_rule: email_mask
+metrics:
+  - code: gmv
+    name: 成交额
+    expression_sql: orders.amount
+    aggregation: sum
+    time_column: orders.paid_at
+    format:
+      unit: CNY
+      decimals: 2
+    synonyms: [销售额]
+    owner: admin@example.com
+    calibre_note: 仅统计支付成功的订单
+    status: draft
+    dimensions:
+      - column: orders.region
+        is_default: true

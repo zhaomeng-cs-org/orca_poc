@@ -61,6 +61,11 @@ class ErrorCode(StrEnum):
     SECRET_UNRESOLVED = "SMQ-DS-004"
     DATASOURCE_PROBE_FAILED = "SMQ-DS-005"
     DATASOURCE_CONFLICT = "SMQ-DS-006"
+    # semantic layer / metrics
+    SEMANTIC_NOT_FOUND = "SMQ-SEM-001"
+    SEMANTIC_CONFLICT = "SMQ-SEM-002"
+    SEMANTIC_IMPORT_INVALID = "SMQ-SEM-003"
+    SEMANTIC_VALIDATION_FAILED = "SMQ-SEM-004"
 
 
 class AppError(Exception):
@@ -172,6 +177,30 @@ class DatasourceConflictError(AppError):
     code = ErrorCode.DATASOURCE_CONFLICT
     http_status = status.HTTP_409_CONFLICT
     default_message = "Datasource conflict"
+
+
+class SemanticNotFoundError(AppError):
+    code = ErrorCode.SEMANTIC_NOT_FOUND
+    http_status = status.HTTP_404_NOT_FOUND
+    default_message = "Semantic resource not found"
+
+
+class SemanticConflictError(AppError):
+    code = ErrorCode.SEMANTIC_CONFLICT
+    http_status = status.HTTP_409_CONFLICT
+    default_message = "Semantic resource conflict"
+
+
+class SemanticImportError(AppError):
+    code = ErrorCode.SEMANTIC_IMPORT_INVALID
+    http_status = status.HTTP_422_UNPROCESSABLE_CONTENT
+    default_message = "Semantic import rejected"
+
+
+class SemanticValidationError(AppError):
+    code = ErrorCode.SEMANTIC_VALIDATION_FAILED
+    http_status = status.HTTP_422_UNPROCESSABLE_CONTENT
+    default_message = "Semantic validation failed"
 
 
 class PermissionCacheUnavailableError(ServiceUnavailableError):

@@ -18,7 +18,7 @@ from sqlalchemy import (
     Uuid,
     text,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base, TenantMixin, TimestampMixin, UUIDPrimaryKeyMixin
@@ -30,6 +30,10 @@ class Datasource(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
         UniqueConstraint("tenant_id", "code"),
         CheckConstraint("dialect IN ('pg', 'doris')", name="ck_cp_datasource_dialect"),
         CheckConstraint("status IN ('unknown', 'ok', 'failed')", name="ck_cp_datasource_status"),
+        CheckConstraint(
+            "verification_status IN ('unverified', 'verified')",
+            name="ck_cp_datasource_verification_status",
+        ),
     )
 
     code: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -41,24 +45,37 @@ class Datasource(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
     schema_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
     username: Mapped[str] = mapped_column(String(128), nullable=False)
     # Reference into a secret manager; raw credentials never live in this table.
-    secret_ref: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    secret_ref: Mapped[str] = mapped_column(String(255), nullable=False)
     readonly_probe_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="unknown")
     last_tested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Only a real-instance verification may promote this; mock tests never do.
+    verification_status: Mapped[str] = mapped_column(
+        String(16), nullable=False, server_default="unverified"
+    )
 
 
 class SemanticModel(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
     __tablename__ = "cp_semantic_model"
-    __table_args__ = (UniqueConstraint("tenant_id", "name"),)
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "name"),
+        CheckConstraint("dialect IN ('pg', 'doris')", name="ck_cp_semantic_model_dialect"),
+        CheckConstraint(
+            "status IN ('draft', 'active', 'archived')", name="ck_cp_semantic_model_status"
+        ),
+    )
 
     datasource_id: Mapped[uuid.UUID] = mapped_column(
         Uuid, ForeignKey("cp_datasource.id", ondelete="RESTRICT"), nullable=False, index=True
     )
     name: Mapped[str] = mapped_column(String(128), nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    dialect: Mapped[str] = mapped_column(String(16), nullable=False)
+    schema_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
     version: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
     status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="draft")
+    # Legacy 0002 payload; kept so existing rows survive migration 0007.
     config: Mapped[dict[str, Any]] = mapped_column(
         JSONB, nullable=False, server_default=text("'{}'::jsonb")
     )
@@ -66,18 +83,25 @@ class SemanticModel(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
 
 class SemanticTable(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
     __tablename__ = "cp_semantic_table"
-    __table_args__ = (UniqueConstraint("semantic_model_id", "name"),)
+    __table_args__ = (UniqueConstraint("model_id", "table_name"),)
 
-    semantic_model_id: Mapped[uuid.UUID] = mapped_column(
+    model_id: Mapped[uuid.UUID] = mapped_column(
         Uuid,
         ForeignKey("cp_semantic_model.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
-    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    table_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    business_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    grain: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    pk_columns: Mapped[list[str]] = mapped_column(
+        ARRAY(String(128)), nullable=False, server_default=text("'{}'::varchar[]")
+    )
+    is_visible: Mapped[bool] = mapped_column(nullable=False, server_default=text("true"))
+    tenant_filter_column: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # Legacy 0002 fields, retained for data compatibility.
     physical_schema: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    physical_table: Mapped[str] = mapped_column(String(128), nullable=False)
-    description: Mapped[str | None] = mapped_column(Text, nullable=True)
     config: Mapped[dict[str, Any]] = mapped_column(
         JSONB, nullable=False, server_default=text("'{}'::jsonb")
     )
@@ -85,18 +109,38 @@ class SemanticTable(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
 
 class SemanticColumn(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
     __tablename__ = "cp_semantic_column"
-    __table_args__ = (UniqueConstraint("semantic_table_id", "name"),)
+    __table_args__ = (
+        UniqueConstraint("table_id", "column_name"),
+        CheckConstraint(
+            "semantic_type IN ('dimension', 'time', 'measure', 'id', 'text')",
+            name="ck_cp_semantic_column_semantic_type",
+        ),
+        CheckConstraint(
+            "pii_level IN ('L0', 'L1', 'L2', 'L3')", name="ck_cp_semantic_column_pii_level"
+        ),
+    )
 
-    semantic_table_id: Mapped[uuid.UUID] = mapped_column(
+    table_id: Mapped[uuid.UUID] = mapped_column(
         Uuid,
         ForeignKey("cp_semantic_table.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
-    name: Mapped[str] = mapped_column(String(128), nullable=False)
-    physical_column: Mapped[str] = mapped_column(String(128), nullable=False)
+    column_name: Mapped[str] = mapped_column(String(128), nullable=False)
     data_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    business_name: Mapped[str] = mapped_column(String(128), nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    semantic_type: Mapped[str] = mapped_column(String(16), nullable=False, server_default="text")
+    is_filterable: Mapped[bool] = mapped_column(nullable=False, server_default=text("true"))
+    pii_level: Mapped[str] = mapped_column(String(2), nullable=False, server_default="L0")
+    mask_rule: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    enum_values: Mapped[list[Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    synonyms: Mapped[list[str]] = mapped_column(
+        ARRAY(String(128)), nullable=False, server_default=text("'{}'::varchar[]")
+    )
+    # Legacy 0002 flags, retained for data compatibility.
     is_dimension: Mapped[bool] = mapped_column(nullable=False, server_default=text("false"))
     is_measure: Mapped[bool] = mapped_column(nullable=False, server_default=text("false"))
     config: Mapped[dict[str, Any]] = mapped_column(
@@ -106,24 +150,57 @@ class SemanticColumn(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
 
 class Metric(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
     __tablename__ = "cp_metric"
-    __table_args__ = (UniqueConstraint("tenant_id", "code"),)
+    __table_args__ = (
+        UniqueConstraint("model_id", "code"),
+        CheckConstraint(
+            "status IN ('draft', 'approved', 'deprecated')", name="ck_cp_metric_status"
+        ),
+    )
 
-    semantic_model_id: Mapped[uuid.UUID | None] = mapped_column(
-        Uuid, ForeignKey("cp_semantic_model.id", ondelete="SET NULL"), nullable=True, index=True
+    model_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("cp_semantic_model.id", ondelete="CASCADE"), nullable=True, index=True
     )
     code: Mapped[str] = mapped_column(String(128), nullable=False)
     name: Mapped[str] = mapped_column(String(128), nullable=False)
+    expression_sql: Mapped[str] = mapped_column(Text, nullable=False)
+    aggregation: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    time_column: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    format_config: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    synonyms: Mapped[list[str]] = mapped_column(
+        ARRAY(String(128)), nullable=False, server_default=text("'{}'::varchar[]")
+    )
+    owner_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("cp_user.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    calibre_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="draft")
+    version: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
+    parent_metric_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("cp_metric.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    # Legacy 0002 fields, retained for data compatibility.
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     metric_type: Mapped[str] = mapped_column(String(32), nullable=False, server_default="atomic")
-    expression: Mapped[str] = mapped_column(Text, nullable=False)
-    aggregation: Mapped[str | None] = mapped_column(String(32), nullable=True)
     format: Mapped[str | None] = mapped_column(String(64), nullable=True)
     unit: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    version: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
-    status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="draft")
     config: Mapped[dict[str, Any]] = mapped_column(
         JSONB, nullable=False, server_default=text("'{}'::jsonb")
     )
+
+
+class MetricDimension(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
+    __tablename__ = "cp_metric_dimension"
+    __table_args__ = (UniqueConstraint("metric_id", "column_id"),)
+
+    metric_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("cp_metric.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    column_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("cp_semantic_column.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    is_default: Mapped[bool] = mapped_column(nullable=False, server_default=text("false"))
 
 
 class MetricLineage(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
@@ -142,11 +219,16 @@ class MetricLineage(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
 
 class Synonym(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
     __tablename__ = "cp_synonym"
-    __table_args__ = (UniqueConstraint("tenant_id", "term", "target_type"),)
+    __table_args__ = (
+        UniqueConstraint("target_type", "target_id", "term"),
+        CheckConstraint(
+            "target_type IN ('table', 'column', 'metric')", name="ck_cp_synonym_target_type"
+        ),
+    )
 
     term: Mapped[str] = mapped_column(String(128), nullable=False)
     target_type: Mapped[str] = mapped_column(String(32), nullable=False)
-    target_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    target_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True, index=True)
     target_ref: Mapped[str | None] = mapped_column(String(255), nullable=True)
     weight: Mapped[float] = mapped_column(Float, nullable=False, server_default=text("1.0"))
 

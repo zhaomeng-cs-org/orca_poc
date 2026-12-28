@@ -39,6 +39,27 @@ def build_health_router(service_name: str) -> APIRouter:
         redis_ok = await ping_redis(
             request.app.state.redis, timeout_seconds=settings.redis_socket_timeout_seconds
         )
+        datasource_verification: dict[str, Any] = {
+            "verified": 0,
+            "unverified": 0,
+            "available": db_ok,
+        }
+        if db_ok:
+            try:
+                from sqlalchemy import func, select
+
+                from app.models.semantic import Datasource
+
+                async with request.app.state.session_factory() as session:
+                    rows = await session.execute(
+                        select(Datasource.verification_status, func.count()).group_by(
+                            Datasource.verification_status
+                        )
+                    )
+                    for verification_status, count in rows:
+                        datasource_verification[str(verification_status)] = int(count)
+            except Exception:
+                datasource_verification["available"] = False
         # Degraded (not fatal): the process is alive, the DB is the critical
         # dependency. Redis loss is tolerated per SMQ_RBAC_FINGERPRINT_MODE.
         return {
@@ -48,6 +69,9 @@ def build_health_router(service_name: str) -> APIRouter:
             "checks": {
                 "database": "ok" if db_ok else "unavailable",
                 "redis": "ok" if redis_ok else "unavailable",
+                # Doris/PG datasources stay "unverified" until a real instance
+                # passes the M3 smoke suite; mocks cannot promote them.
+                "datasources": datasource_verification,
             },
         }
 

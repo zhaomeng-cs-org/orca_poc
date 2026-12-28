@@ -17,6 +17,7 @@ dependencies = [
     "structlog==25.5.0",
     "uvicorn[standard]==0.58.0",
     "aiomysql==0.3.2",
+    "pyyaml==6.0.2",
 ]
 
 [dependency-groups]
@@ -28,6 +29,7 @@ dev = [
     "pytest-asyncio==1.5.0",
     "ruff==0.17.8",
     "types-passlib==1.7.7.20260211",
+    "types-pyyaml==6.0.12.20250915",
 ]
 
 # M0 only installs the skeleton. Reserved for later milestones (M1+), kept here

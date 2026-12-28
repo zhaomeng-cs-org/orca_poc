@@ -72,9 +72,10 @@ class DatasourceRead(BaseModel):
     database_name: str
     schema_name: str | None
     username: str
-    secret_ref: str | None
+    secret_ref: str
     readonly_probe_json: dict[str, Any] | None
     status: DatasourceStatus
+    verification_status: Literal["unverified", "verified"] = "unverified"
     last_tested_at: datetime | None
     description: str | None
     created_at: datetime

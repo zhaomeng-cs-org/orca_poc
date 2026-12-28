@@ -55,7 +55,7 @@ EXPECTED_CODES = {
 async def test_login_success(admin_client: AsyncClient) -> None:
     response = await admin_client.post(
         "/api/v1/admin/auth/login",
-        json={"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD},
+        json={"username": ADMIN_EMAIL, "password": ADMIN_PASSWORD},
     )
     assert response.status_code == 200, response.text
     body = response.json()
@@ -90,7 +90,7 @@ async def test_login_explicit_tenant_code(admin_client: AsyncClient) -> None:
 async def test_login_wrong_password(admin_client: AsyncClient) -> None:
     response = await admin_client.post(
         "/api/v1/admin/auth/login",
-        json={"email": ADMIN_EMAIL, "password": "definitely-wrong"},
+        json={"username": ADMIN_EMAIL, "password": "definitely-wrong"},
     )
     assert response.status_code == 401
     error = response.json()["error"]
@@ -103,13 +103,24 @@ async def test_login_unknown_tenant(admin_client: AsyncClient) -> None:
     response = await admin_client.post(
         "/api/v1/admin/auth/login",
         json={
-            "email": ADMIN_EMAIL,
+            "username": ADMIN_EMAIL,
             "password": ADMIN_PASSWORD,
             "tenant_code": "no-such-tenant",
         },
     )
     assert response.status_code == 401
     assert response.json()["error"]["code"] == "SMQ-AUTH-001"
+
+
+async def test_login_has_no_email_parameter(admin_client: AsyncClient) -> None:
+    """The single login path takes ``username``; ``email`` is not accepted."""
+    response = await admin_client.post(
+        "/api/v1/admin/auth/login",
+        json={"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD},
+    )
+    assert response.status_code == 422
+    fields = {item["field"] for item in response.json()["error"]["details"]["field_errors"]}
+    assert "body.username" in fields
 
 
 async def test_missing_token_is_401(admin_client: AsyncClient) -> None:
@@ -129,7 +140,7 @@ async def test_invalid_token_is_401(admin_client: AsyncClient) -> None:
 async def test_validation_error_uses_field_errors(admin_client: AsyncClient) -> None:
     response = await admin_client.post(
         "/api/v1/admin/auth/login",
-        json={"email": "not-an-email", "password": ""},
+        json={"username": "not-an-email", "password": ""},
     )
     assert response.status_code == 422
     body = response.json()
@@ -137,7 +148,7 @@ async def test_validation_error_uses_field_errors(admin_client: AsyncClient) -> 
     field_errors = body["error"]["details"]["field_errors"]
     assert isinstance(field_errors, list) and field_errors
     fields = {item["field"] for item in field_errors}
-    assert "body.email" in fields
+    assert "body.username" in fields
     assert "body.password" in fields
     for item in field_errors:
         assert set(item) == {"field", "message", "type"}
@@ -270,7 +281,7 @@ async def test_limited_user_cannot_login_after_disable(
         await session.commit()
 
     response = await admin_client.post(
-        "/api/v1/admin/auth/login", json={"email": email, "password": password}
+        "/api/v1/admin/auth/login", json={"username": email, "password": password}
     )
     assert response.status_code == 401
     assert response.json()["error"]["code"] == "SMQ-AUTH-005"

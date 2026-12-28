@@ -95,7 +95,8 @@ async def test_0006_backfills_structured_datasource_columns(
     try:
         row = await conn.fetchrow(
             "SELECT code, dialect, host, port, database_name, schema_name, username, "
-            "description, status, secret_ref FROM cp_datasource WHERE id = $1",
+            "description, status, secret_ref, verification_status "
+            "FROM cp_datasource WHERE id = $1",
             DATASOURCE_ID,
         )
         assert row is not None
@@ -109,6 +110,13 @@ async def test_0006_backfills_structured_datasource_columns(
         assert row["description"] == "legacy row"
         assert row["status"] == "unknown"
         assert row["secret_ref"] == "env:LEGACY_DS"
+        assert row["verification_status"] == "unverified"
+
+        nullable = await conn.fetchval(
+            "SELECT is_nullable FROM information_schema.columns "
+            "WHERE table_name='cp_datasource' AND column_name='secret_ref'"
+        )
+        assert nullable == "NO"
     finally:
         await conn.close()
 
