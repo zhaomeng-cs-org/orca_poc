@@ -199,6 +199,14 @@ async def test_publish_passes_all_gates_and_hash_is_stable(
     assert body["activation"]["is_current"] is True
     assert body["activation"]["target_type"] == "tenant"
     assert body["warnings"] == []
+    assert [gate["gate"] for gate in body["gates"]] == [
+        "gate_1",
+        "gate_2",
+        "gate_3",
+        "gate_4",
+        "gate_5",
+    ]
+    assert {gate["status"] for gate in body["gates"]} == {"pass"}
 
     active = await admin_client.get("/api/v1/admin/releases/active", headers=headers)
     assert active.status_code == 200
@@ -281,6 +289,15 @@ async def test_publish_reports_every_gate_at_once(
     errors = error["details"]["errors"]
     rules = {item["rule"] for item in errors}
     assert {"gate_1", "gate_2", "gate_3", "gate_4", "gate_5"} <= rules
+    gates = error["details"]["gates"]
+    assert [gate["gate"] for gate in gates] == [
+        "gate_1",
+        "gate_2",
+        "gate_3",
+        "gate_4",
+        "gate_5",
+    ]
+    assert all(gate["status"] == "fail" for gate in gates)
     for item in errors:
         assert item["resource_type"]
         assert item["identifier"]

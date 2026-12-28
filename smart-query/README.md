@@ -119,7 +119,7 @@ curl -s http://127.0.0.1:8001/api/v1/admin/auth/me/permissions \
 - `cp_*`：控制面（RBAC / 语义层 / 指标 / 发布 / 配额策略）；
 - `dp_*`：数据面（会话 / 轮次 / SQL / 反馈 / 审计 / 配额用量）。
 
-八版迁移，均支持 `upgrade` / `downgrade` 重放（空库 `upgrade head → downgrade base → upgrade head` 已验证）：
+九版迁移，均支持 `upgrade` / `downgrade` 重放（空库 `upgrade head → downgrade base → upgrade head` 已验证）：
 
 | 版本 | 内容 |
 | --- | --- |
@@ -130,7 +130,8 @@ curl -s http://127.0.0.1:8001/api/v1/admin/auth/me/permissions \
 | `0005_user_username` | 新增 `cp_user.username`（NOT NULL），回填 `username = email`，建 `(tenant_id, username)` 唯一约束；保留 `(tenant_id, email)` 唯一约束 |
 | `0006_datasource_registration` | 将 `cp_datasource` 从 `type/config` JSON 迁移为结构化列（`code/dialect/host/port/database_name/schema_name/username/readonly_probe_json/last_tested_at/description/verification_status`），`secret_ref` 收紧为 NOT NULL，加 `(tenant_id, code)` 唯一与 `dialect/status/verification_status` CHECK，删除旧列 |
 | `0007_semantic_layer_m1` | 语义层字段整改：model 补 `dialect/schema_name`；table/column/metric 重命名并补齐 grain、可见性、语义类型、PII、owner、calibre、format 等；新增 `cp_metric_dimension`；同义词唯一键改为 `(target_type, target_id, term)`；旧 `config/physical_*/is_dimension/is_measure/format/unit` 迁移后删除，不留并存 |
-| `0008_release_quota_audit_agent` | `cp_release` 整改为快照/哈希/整数版本（`snapshot/snapshot_hash/published_at/published_by` + semantic/agent/prompt 版本）；新增 `cp_release_activation` 与单当前部分唯一索引；`cp_quota_policy` 改为 subject 策略（`subject_type/subject_key/period` + rows/runtime/LLM 上限）；`dp_audit_query_log` 加 `status`；`cp_agent_config` 加按 name 单调版本 |
+| `0008_release_quota_audit_agent` | `cp_release` 整改为快照/哈希/整数版本（`snapshot/snapshot_hash/published_at/published_by` + semantic/agent/prompt 版本）；新增 `cp_release_activation` 与单当前部分唯一索引；`cp_quota_policy` 改为 subject 策略（`subject_type/subject_key/period` + rows/runtime/LLM 上限），tenant/user 的实体 id 另存 nullable `scope_id` uuid，role 保持字符串码；`dp_audit_query_log` 加 `status`；`cp_agent_config` 加按 name 单调版本。降级时先删约束、再归并/清理数据、最后重建旧约束（见下方迁移 downgrade 顺序） |
+| `0009_agent_active_unique` | `cp_agent_config` 增加 `(tenant_id, name) WHERE status='active'` 部分唯一索引，作为并发发布只留一个 active 版本的最后防线（并发控制由 advisory lock 承担） |
 
 `0004` 的行为（已在带旧数据的库上验证）：
 
@@ -155,6 +156,16 @@ make migrate          # alembic upgrade head
 make migrate-down     # alembic downgrade base
 make migrate-check    # alembic check（模型与迁移零差异）
 ```
+
+#### 迁移 downgrade 操作顺序（项目规约）
+
+凡 downgrade 需要重建唯一索引/约束、或把数据收窄到旧 schema 能表达的形态，一律按下面顺序写，禁止用 `ELSE NULL` 之类的方式绕过 NOT NULL：
+
+1. **先 drop** 与新数据形态冲突的索引/约束（唯一、CHECK、外键）；
+2. **再改数据**：归并重复行、映射枚举值、丢弃旧 schema 无法表达的行（必须在 docstring 明确信息保留边界）；
+3. **最后重建** 旧索引/约束。
+
+例：`0008` 降级先删 version 唯一键，按 `(tenant_id,name)` 只保留最新 version 再删 `version` 列并重建唯一；配额降级先删 M1 约束，删除 legacy uuid 列无法表达的 role 行，保留 tenant/user 的 `scope_id`，最后重建 `(tenant_id,name)` 唯一。`0007` 则在建立 metric status CHECK 之前先把 legacy `status` 归一化到草案枚举（`active→approved`、`archived→deprecated`、其余→`draft`）。
 
 ## 6. 鉴权与 RBAC（契约）
 
@@ -208,8 +219,8 @@ make migrate-check    # alembic check（模型与迁移零差异）
 | `SMQ-COMMON-404` | 路由或通用资源不存在 | 404 | 两服务 |
 | `SMQ-COMMON-405` | 方法不允许 | 405 | 两服务 |
 | `SMQ-COMMON-503` | 依赖不可用 | 503 | 两服务 |
-| `SMQ-COMMON-413` | 上传文件超过大小上限 | 413 | admin-svc |
-| `SMQ-COMMON-415` | 不支持的请求 Content-Type | 415 | admin-svc |
+| `SMQ-COMMON-413` | 上传/请求体超过大小上限（JSON 与 multipart 一致，读前按 Content-Length 拒绝、流式按累计字节中断） | 413 | admin-svc |
+| `SMQ-COMMON-415` | 不支持的请求 Content-Type；或 multipart 分片 Content-Type 与文件名后缀冲突（`details.errors[].code=content_type_mismatch`） | 415 | admin-svc |
 | `SMQ-AUTH-001` | 用户名/密码错误或租户不可用（合并，避免枚举） | 401 | 两服务 |
 | `SMQ-AUTH-002` | 缺少 access token | 401 | 两服务 |
 | `SMQ-AUTH-003` | access token 非法 | 401 | 两服务 |
@@ -394,7 +405,8 @@ data: {"error":{"code":"SMQ-AUTH-006","message":"...","trace_id":"...","details"
 同一个导入 URL 按 Content-Type 分派，两种传输解析后走完全相同的 `parse_import` / diff / apply 路径，结果一致：
 
 - **前端 `multipart/form-data`**：`file` 为上传文件（只接受 `.yaml`/`.yml`/`.csv`，UTF-8，容忍 BOM），`dry_run` 为表单布尔值（缺省 `true`）。单文件只含 `tables.csv` 时按列头识别类型，未提供的 CSV 部分按空表处理；也可用 `tables`/`columns`/`metrics` 三个文件字段一次上传三份 CSV。文件超过 5 MiB 按大小直接 `413 SMQ-COMMON-413`，不整体读入内存；不支持的 Content-Type 返回 `415 SMQ-COMMON-415`。
-- **CI `application/json`**（文件原文不做改写）：
+  - **扩展名优先、其次分片 Content-Type、最后内容嗅探**：先要求扩展名 ∈ `{.yaml,.yml,.csv}`；若分片自带具体 Content-Type 但与扩展名族冲突（例如 `.yaml` + `text/csv`）返回 `415 SMQ-COMMON-415` 且 `details.errors[].code=content_type_mismatch`，绝不静默按扩展名解析。映射：yaml 族 `application/yaml`、`text/yaml`、`application/x-yaml`、`text/x-yaml`、`application/vnd.yaml`；csv 族 `text/csv`、`application/csv`、`text/plain`、`application/vnd.ms-excel`；`application/octet-stream` 或缺失表示不声明格式，退回按扩展名。三方一致后才解析。
+- **CI `application/json`**（文件原文不做改写）：请求体同样受 5 MiB 限制，先看 `Content-Length` 超限直接 `413` 不读 body，缺失/伪造时按流式累计字节中断，绝不整读进内存后再判断。
 
 ```json
 {"format": "yaml", "content": "<YAML 文本>", "dry_run": true}
@@ -434,13 +446,14 @@ data: {"error":{"code":"SMQ-AUTH-006","message":"...","trace_id":"...","details"
   3. `gate_3`：`pii_level >= L1` 的列必须有 `mask_rule`。
   4. `gate_4`：指标必须有 `owner_id` 与 `calibre_note`。
   5. `gate_5`：activation target 合法（user 必须是本租户用户、group 必须是本租户角色、tenant key 必须是当前租户），并由部分唯一索引保证每 target 仅一个 current；并发插入冲突映射 `409 SMQ-REL-004`。
+- **逐项门禁摘要**：成功响应与失败 details 都带 `gates[]`，固定 5 项 `{gate,name,status,error_count,warning_count}`（`status` 为 `pass|fail`），只报失败项会让调用方分不清“没检查”和“通过了”；`errors[]` 保持不变。
 - **激活**：发布时旧 current 置 `is_current=false` 并回填 `superseded_by`，再插入新行；`(tenant_id,target_type,target_key) WHERE is_current` 部分唯一索引兜底。
 - **回滚**：只写新的 activation 指向该 target 历史中更早的 published 版本，release 行/状态/版本均不变；没有更早历史时该 target 进入 `skipped[]`（`no_earlier_published_release`），整个调用仍 200。成功后旧 activation 置 false 并回填 `superseded_by`。
 - **不可变**：published 后 PATCH/DELETE 返回 `409 SMQ-REL-006`；publish 只接受 draft（否则 `SMQ-REL-002`）。
 
 ### 8.5 配额策略（M1 第三块）
 
-权限点：`quota:read|write`。`cp_quota_policy` 使用方案原生列：`subject_type(tenant|user|role)`、`subject_key`、`period(day|month)`、`max_queries`、`max_rows`、`max_runtime_ms`、`max_llm_tokens`、`is_active`，唯一键 `(tenant_id,subject_type,subject_key,period)`；legacy 的 `name/scope_*/max_tokens/max_cost/enabled/config` 在 0008 中被移除（未部署）。
+权限点：`quota:read|write`。`cp_quota_policy` 使用方案原生列：`subject_type(tenant|user|role)`、`subject_key`、`period(day|month)`、`max_queries`、`max_rows`、`max_runtime_ms`、`max_llm_tokens`、`is_active`，唯一键 `(tenant_id,subject_type,subject_key,period)`；tenant/user 的 uuid 另存 nullable `scope_id`（role 为 NULL，两种标识体系不混列），CHECK 约束二者一致；legacy 的 `name/scope_*/max_tokens/max_cost/enabled/config` 在 0008 中被移除（未部署）。
 
 | 方法 | 路径 | 权限 | 说明 |
 | --- | --- | --- | --- |
@@ -469,6 +482,8 @@ data: {"error":{"code":"SMQ-AUTH-006","message":"...","trace_id":"...","details"
 
 版本分配在 `pg_advisory_xact_lock` + `max(version)+1` 下完成，`(tenant_id,name,version)` / `(tenant_id,code,version)` 唯一兜底。active/archived 版本不可修改/删除（`409 SMQ-AGT-003`）。`status` 统一为 `draft|active|archived`；release 的 `agent_version`/`prompt_version` 取当前 active 的最大 version。
 
+**publish 的事务语义**：同名发布在 `pg_advisory_xact_lock(hashtextextended("agent-publish:<tenant>:<name>"))` 下串行执行，同一事务内先归档旧 active 再写新 active；`(tenant_id,name) WHERE is_active` 部分唯一索引（0009）只是最后防线，不承担并发控制。并发发布同名两个 draft 只会留下一个 active（测试覆盖）。
+
 
 ## 9. 测试
 
@@ -494,13 +509,13 @@ make test
   - 真实 PostgreSQL 探活：`select_ok/write_rejected/tx_readonly` 全真、探针后无残留对象、行数上限与 `truncated`、错误密码/端口不可达映射、响应与 `caplog` 无密码；
   - secret 解析（env JSON / `user:password` / k8s 文件与目录 / 缺失/不可读）与错误信息不泄露引用；
   - Doris 适配器边界：只读会话/事务 SQL、写入探针、回滚、错误号映射、截断（mock，无真实 Doris）；
-  - 0007 带旧数据迁移：表/列/指标重命名与 dialect/semantic_type 回填、旧 config/physical_*/format 迁移后删列、`cp_metric_dimension` 建表、同义词新唯一键，降级恢复 0002 列结构（不恢复已清理值）；YAML/CSV 样例在清理前后导入回放结果一致；
+  - 0007 带旧数据迁移：表/列/指标重命名与 dialect/semantic_type 回填、legacy metric `status` 归一化（active→approved、archived→deprecated）、旧 config/physical_*/format 迁移后删列、`cp_metric_dimension` 建表、同义词新唯一键，降级恢复 0002 列结构（不恢复已清理值）；YAML/CSV 样例在清理前后导入回放结果一致；
   - 语义 CRUD/RBAC：401/403、模型/表/列/指标/同义词生命周期、唯一冲突 409、publish/approve 权限门禁；
-  - 导入：YAML/CSV JSON 与 multipart 结果一致、BOM、单文件与三件套、扩展名/Content-Type 拒绝、5 MiB 413、dry_run 差异、真实应用、二次导入幂等、坏 YAML/缺列头/逗号列表整单拒绝且零写入；
+  - 导入：YAML/CSV JSON 与 multipart 结果一致、BOM、单文件与三件套、扩展名/Content-Type 拒绝、分片 Content-Type 与扩展名冲突 415、JSON 与 multipart 均 5 MiB 413（JSON 读前按 Content-Length 拒绝）、dry_run 差异、真实应用、二次导入幂等、坏 YAML/缺列头/逗号列表整单拒绝且零写入；
   - validate：表达式引用缺失/不可见表、PII 缺 mask、指标缺 owner/calibre、dialect 不一致；graph：metric_dimension + 表达式引用聚合到表/列。
-  - 发布：五类 gate 同一次调用全部返回（`details.errors[].rule` 含 gate_1–gate_5、每项含 resource_type/identifier/message，且不泄露凭据）、全通过发布、未验证 Doris 仅 warning、快照形状与 canonical SHA-256 复算一致、published 后 PATCH/DELETE 409、并发 draft 版本不冲突；
-  - 激活：发布切换旧 activation（`is_current=false` + `superseded_by`）、active 查询、按 target 回滚到更早 published、无更早历史时 skipped、回滚不新增 release 版本、部分唯一索引冲突；配额：tenant/role/user 优先级与来源、跨 role 最严格合并、更新/删除回退、重复 409；审计：用户/状态/时间窗过滤、稳定分页、只读不新增行；Agent/提示词：同名连续版本、发布归档旧 active、published 不可改删、release 引用 active 版本；
-  - 0008 带旧数据迁移：release content/checksum/created_by 重命名并保留快照、quota 旧列映射到 subject/caps、agent 补 version、audit 补 status、activation 部分唯一索引；降级恢复 0007 列名后再次升级，`alembic check` 通过。
+  - 发布：五类 gate 同一次调用全部返回（`details.errors[].rule` 含 gate_1–gate_5、每项含 resource_type/identifier/message，且不泄露凭据）、成功与失败响应均带 5 项 `gates[]` pass/fail 摘要、全通过发布、未验证 Doris 仅 warning、快照形状与 canonical SHA-256 复算一致、published 后 PATCH/DELETE 409、并发 draft 版本不冲突；
+  - 激活：发布切换旧 activation（`is_current=false` + `superseded_by`）、active 查询、按 target 回滚到更早 published、无更早历史时 skipped、回滚不新增 release 版本、部分唯一索引冲突；配额：tenant/role/user 优先级与来源、跨 role 最严格合并、更新/删除回退、重复 409；审计：用户/状态/时间窗过滤、稳定分页、只读不新增行；Agent/提示词：同名连续版本、发布归档旧 active、并发发布同名两 draft 只留一个 active、published 不可改删、release 引用 active 版本；
+  - 0008 带旧数据迁移：release content/checksum/created_by 重命名并保留快照、quota 旧列映射到 subject/caps（tenant/user 存 `scope_id` uuid）、agent 补 version、audit 补 status、activation 部分唯一索引；含 role 配额与同 agent 多版本的数据降级 0007 不报错（role 行按边界丢弃、保留最新 agent 版本）后再次升级，`alembic check` 通过。
 - 依赖 compose 中的 PostgreSQL（5433）与 Redis（6380）；默认使用测试库 `smq_test` 与 Redis DB 15，可用 `SMQ_TEST_DATABASE_URL` / `SMQ_TEST_REDIS_URL` 覆盖（会话开始会 DROP/CREATE 测试库，切勿指向真实库）。
 
 ## 10. 依赖版本

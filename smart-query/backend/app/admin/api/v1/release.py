@@ -129,7 +129,7 @@ async def publish_release(
 ) -> ReleasePublishResult:
     release = await service.get_release(session, principal.tenant_id, release_id)
     settings: Settings = request.app.state.settings
-    release, activation, warnings = await service.publish_release(
+    release, activation, warnings, gates = await service.publish_release(
         session,
         principal.tenant_id,
         release,
@@ -141,6 +141,7 @@ async def publish_release(
         release=ReleaseRead.model_validate(release),
         activation=ActivationRead.model_validate(activation),
         warnings=warnings,
+        gates=gates,
     )
 
 
