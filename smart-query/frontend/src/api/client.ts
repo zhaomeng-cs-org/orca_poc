@@ -2,18 +2,26 @@
 
 export type Service = 'admin' | 'query'
 
+export interface FieldError {
+  field: string
+  message: string
+  type: string
+}
+
+/** Identical error envelope on admin-svc and query-svc. */
 export interface ApiErrorPayload {
   error: {
     code: string
     message: string
+    trace_id: string
     details: Record<string, unknown>
   }
-  request_id?: string
 }
 
 export class ApiError extends Error {
   readonly code: string
   readonly status: number
+  readonly traceId: string
   readonly details: Record<string, unknown>
 
   constructor(
@@ -21,12 +29,20 @@ export class ApiError extends Error {
     message: string,
     status: number,
     details: Record<string, unknown> = {},
+    traceId = '',
   ) {
     super(message)
     this.name = 'ApiError'
     this.code = code
     this.status = status
     this.details = details
+    this.traceId = traceId
+  }
+
+  /** 422 responses carry structured field errors under `details.field_errors`. */
+  get fieldErrors(): FieldError[] {
+    const raw = this.details.field_errors
+    return Array.isArray(raw) ? (raw as FieldError[]) : []
   }
 }
 
@@ -52,7 +68,13 @@ function isApiErrorPayload(value: unknown): value is ApiErrorPayload {
     return false
   }
   const error = (value as { error: unknown }).error
-  return typeof error === 'object' && error !== null && 'code' in error && 'message' in error
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    'message' in error &&
+    'trace_id' in error
+  )
 }
 
 export async function apiRequest<T>(
@@ -85,6 +107,7 @@ export async function apiRequest<T>(
         payload.error.message,
         response.status,
         payload.error.details,
+        payload.error.trace_id,
       )
     }
     throw new ApiError('SMQ-COMMON-500', `HTTP ${response.status}`, response.status)

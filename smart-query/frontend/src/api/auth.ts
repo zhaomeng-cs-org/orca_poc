@@ -1,47 +1,65 @@
-/** M0 auth API — field names mirror app/schemas/auth.py. */
+/** M0 auth API — field names mirror app/schemas/auth.py (architecture-approved). */
 
 import { apiRequest } from './client'
 
 export interface UserSummary {
   id: string
-  tenant_id: string
-  email: string
+  /** M0: same as the login email until a dedicated username column lands. */
+  username: string
   display_name: string
-  is_superuser: boolean
 }
 
-export interface LoginResponse {
+export interface TenantSummary {
+  id: string
+  code: string
+}
+
+/** Frozen contract: access_token, refresh_token, token_type, expires_in, user, tenant. */
+export interface TokenResponse {
   access_token: string
+  refresh_token: string
   token_type: 'bearer'
+  /** Access-token lifetime in seconds (1800). */
   expires_in: number
-  perm_fp: string
   user: UserSummary
+  tenant: TenantSummary
 }
 
-export interface MeResponse extends UserSummary {
-  status: string
-}
-
-export interface PermissionsResponse {
-  user_id: string
-  tenant_id: string
-  perm_fp: string
+export interface MeResponse {
+  id: string
+  username: string
+  display_name: string
+  tenant: TenantSummary
+  roles: string[]
   is_superuser: boolean
+}
+
+/** Flat permission list; `roles` is display-only and carries no authorization. */
+export interface PermissionsResponse {
   permissions: string[]
+  roles: string[]
+  perm_fingerprint: string | null
 }
 
 export async function login(
   email: string,
   password: string,
   tenantCode?: string,
-): Promise<LoginResponse> {
-  return apiRequest<LoginResponse>('admin', '/auth/login', {
+): Promise<TokenResponse> {
+  return apiRequest<TokenResponse>('admin', '/auth/login', {
     method: 'POST',
     body: {
       email,
       password,
       ...(tenantCode ? { tenant_code: tenantCode } : {}),
     },
+  })
+}
+
+export async function refresh(refreshToken: string): Promise<TokenResponse> {
+  return apiRequest<TokenResponse>('admin', '/auth/refresh', {
+    method: 'POST',
+    body: { refresh_token: refreshToken },
   })
 }
 
