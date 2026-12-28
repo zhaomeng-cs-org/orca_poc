@@ -149,6 +149,7 @@ async def create_user(
             user = User(
                 tenant_id=tenant.id,
                 email=email,
+                username=email,
                 display_name=email.split("@")[0],
                 password_hash=hash_password(password),
             )

@@ -102,7 +102,7 @@ async def seed_defaults(settings: Settings, session: AsyncSession) -> SeedSummar
 
     admin = await session.scalar(
         select(User).where(
-            User.tenant_id == tenant.id, User.email == settings.bootstrap_admin_email
+            User.tenant_id == tenant.id, User.username == settings.bootstrap_admin_email
         )
     )
     user_created = False
@@ -110,6 +110,7 @@ async def seed_defaults(settings: Settings, session: AsyncSession) -> SeedSummar
         admin = User(
             tenant_id=tenant.id,
             email=settings.bootstrap_admin_email,
+            username=settings.bootstrap_admin_email,
             display_name=settings.bootstrap_admin_display_name,
             password_hash=hash_password(settings.bootstrap_admin_password.get_secret_value()),
             is_superuser=True,

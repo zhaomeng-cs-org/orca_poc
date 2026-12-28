@@ -38,8 +38,7 @@ def _token_response(tokens: AuthTokens) -> TokenResponse:
         expires_in=tokens.access.expires_in,
         user=UserSummary(
             id=tokens.user.id,
-            # M0: username == login email (dedicated username column lands in M1).
-            username=tokens.user.email,
+            username=tokens.user.username,
             display_name=tokens.user.display_name,
         ),
         tenant=TenantSummary(id=tokens.user.tenant_id, code=tokens.tenant_code),

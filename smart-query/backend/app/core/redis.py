@@ -33,6 +33,7 @@ class PrincipalSnapshot(BaseModel):
     user_id: uuid.UUID
     tenant_id: uuid.UUID
     email: str
+    username: str
     display_name: str
     is_superuser: bool
     status: str
