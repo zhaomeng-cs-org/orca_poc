@@ -1,14 +1,19 @@
 """Revision 4 — normalize permission codes to ``resource:action``.
 
 The ``cp:`` / ``dp:`` prefix is dropped and the architecture-approved action
-vocabulary is applied. Mapped legacy codes are renamed in place (role links are
-preserved, merging into an existing target row when present); legacy codes with
-no counterpart are deleted. New catalogue entries are inserted for every tenant
-so a migrated database is usable before the next seed run.
+vocabulary is applied. Legacy codes are renamed in place and keep their role
+links; when the target row already exists the links are merged into it and
+duplicated ``(role_id, permission_id)`` pairs are skipped. ``cp:permission:read``
+has no row of its own in the new catalogue, so it folds into ``role:read`` and
+existing grants survive the rename instead of needing a manual re-grant.
+Only truly orphaned legacy codes (no counterpart at all) are deleted together
+with their links. New catalogue entries are inserted for every tenant so a
+migrated database is usable before the next seed run.
 
 Downgrade restores the legacy names/metadata and re-creates the deleted legacy
-catalogue rows, but **role links for deleted legacy codes are not restorable**
-(the rows were removed in upgrade). This is documented in README.
+catalogue rows, but **role links of the deleted orphan codes are not
+restorable** (the rows were removed during upgrade). The system has not been
+deployed yet, so this asymmetry is accepted; it is documented in README.
 
 Revision ID: 0004
 Revises: 0003
@@ -91,7 +96,13 @@ LEGACY_CATALOGUE: dict[str, tuple[str, str, str, str, str]] = {
         "write",
         "创建/修改数据源",
     ),
-    "cp:semantic:read": ("cp:semantic:read", "查看语义层", "semantic", "read", "读取语义模型/表/字段"),
+    "cp:semantic:read": (
+        "cp:semantic:read",
+        "查看语义层",
+        "semantic",
+        "read",
+        "读取语义模型/表/字段",
+    ),
     "cp:semantic:write": (
         "cp:semantic:write",
         "管理语义层",
@@ -162,17 +173,29 @@ LEGACY_TO_NEW: dict[str, str] = {
     "dp:query:read": "session:read:self",
 }
 
+# Legacy codes that fold into an existing new code instead of owning a row.
+# Their role links are merged into the target (duplicates skipped) and the old
+# row is removed; this is what keeps pre-existing grants working after upgrade.
+LEGACY_ALIASES: dict[str, str] = {
+    "cp:permission:read": "role:read",
+}
+
+# Renames in execution order: direct mappings first so the alias target above
+# already exists when the merge runs.
+LEGACY_RENAMES: tuple[tuple[str, str], ...] = (
+    *LEGACY_TO_NEW.items(),
+    *LEGACY_ALIASES.items(),
+)
+
 NEW_TO_LEGACY: dict[str, str] = {new: old for old, new in LEGACY_TO_NEW.items()}
 
-# Codes present in the legacy catalogue but intentionally dropped by the new one.
+# Codes present in the legacy catalogue but truly orphaned by the new one.
 LEGACY_ONLY: tuple[str, ...] = tuple(
-    code for code in LEGACY_CATALOGUE if code not in LEGACY_TO_NEW
+    code for code in LEGACY_CATALOGUE if code not in LEGACY_TO_NEW and code not in LEGACY_ALIASES
 )
 
 # Codes introduced by the new catalogue (dropped on downgrade).
-NEW_ONLY: tuple[str, ...] = tuple(
-    code for code in NEW_BY_CODE if code not in NEW_TO_LEGACY
-)
+NEW_ONLY: tuple[str, ...] = tuple(code for code in NEW_BY_CODE if code not in NEW_TO_LEGACY)
 
 
 def _tenants(bind: sa.Connection) -> list[str]:
@@ -256,15 +279,13 @@ def _rename_permission(
             ),
             {"new_id": new_id, "old_id": old_id},
         )
-        bind.execute(
-            sa.text("DELETE FROM cp_permission WHERE id = :id"), {"id": old_id}
-        )
+        bind.execute(sa.text("DELETE FROM cp_permission WHERE id = :id"), {"id": old_id})
 
 
 def upgrade() -> None:
     bind = op.get_bind()
 
-    for old_code, new_code in LEGACY_TO_NEW.items():
+    for old_code, new_code in LEGACY_RENAMES:
         _rename_permission(bind, old_code=old_code, new_definition=NEW_BY_CODE[new_code])
 
     # Drop every remaining prefixed code (tenant/permission/eval/feedback legacy).
