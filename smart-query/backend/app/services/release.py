@@ -647,6 +647,27 @@ async def _run_gates(
 # --------------------------------------------------------------------------
 # activation / rollback
 # --------------------------------------------------------------------------
+def _activation_conflict() -> ReleaseActivationConflictError:
+    return ReleaseActivationConflictError(
+        "Only one current activation is allowed per target",
+        details={"reason": "activation_conflict"},
+    )
+
+
+async def _flush_activation(session: AsyncSession) -> None:
+    """Flush the activation INSERT/UPDATE, mapping the unique race to 409.
+
+    The partial unique index is checked per statement, so a concurrent publish
+    or rollback of the same target surfaces here rather than at commit. Leaving
+    it uncaught would bubble up as a 500 IntegrityError.
+    """
+    try:
+        await session.flush()
+    except IntegrityError:
+        await session.rollback()
+        raise _activation_conflict() from None
+
+
 async def _commit_activation(
     session: AsyncSession, activation: ReleaseActivation
 ) -> ReleaseActivation:
@@ -654,10 +675,7 @@ async def _commit_activation(
         await session.commit()
     except IntegrityError:
         await session.rollback()
-        raise ReleaseActivationConflictError(
-            "Only one current activation is allowed per target",
-            details={"reason": "activation_conflict"},
-        ) from None
+        raise _activation_conflict() from None
     await session.refresh(activation)
     return activation
 
@@ -693,7 +711,7 @@ async def activate(
         reason=reason,
     )
     session.add(activation)
-    await session.flush()
+    await _flush_activation(session)
     if old is not None:
         old.superseded_by = activation.id
     return await _commit_activation(session, activation)
@@ -878,7 +896,7 @@ async def rollback_release(
             reason=payload.reason or f"rollback from {release.version}",
         )
         session.add(activation)
-        await session.flush()
+        await _flush_activation(session)
         current.superseded_by = activation.id
         activated.append(await _commit_activation(session, activation))
     logger.info(
