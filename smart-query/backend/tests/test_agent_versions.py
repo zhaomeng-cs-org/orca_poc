@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 
+from app.models.semantic import AgentConfig
+from fastapi import FastAPI
 from httpx import AsyncClient
+from sqlalchemy import select
 
 from tests.conftest import auth_header
 
@@ -115,3 +119,43 @@ async def test_agent_and_prompt_version_publish_is_immutable(
     assert (
         await admin_client.get("/api/v1/admin/agents", headers=auth_header(limited_token))
     ).status_code == 403
+
+
+async def test_concurrent_publish_leaves_single_active_version(
+    admin_client: AsyncClient, admin_app: FastAPI, admin_token: str
+) -> None:
+    """Two drafts of one agent published concurrently must leave one active."""
+    headers = auth_header(admin_token)
+    name = f"concurrent_{uuid.uuid4().hex[:8]}"
+    ids: list[str] = []
+    for _ in range(2):
+        body = await _agent(admin_client, headers, name)
+        ids.append(str(body["id"]))
+
+    async def publish(agent_id: str) -> int:
+        response = await admin_client.post(
+            f"/api/v1/admin/agents/{agent_id}/publish", headers=headers
+        )
+        return response.status_code
+
+    statuses = await asyncio.gather(publish(ids[0]), publish(ids[1]))
+    # The advisory lock serialises the archive-then-activate pair, so both
+    # publishes should succeed while only one row stays active.
+    assert list(statuses) == [200, 200], statuses
+
+    me = await admin_client.get("/api/v1/admin/auth/me", headers=headers)
+    tenant_id = uuid.UUID(me.json()["tenant"]["id"])
+    factory = admin_app.state.session_factory
+    async with factory() as session:
+        active = list(
+            (
+                await session.scalars(
+                    select(AgentConfig).where(
+                        AgentConfig.tenant_id == tenant_id,
+                        AgentConfig.name == name,
+                        AgentConfig.status == "active",
+                    )
+                )
+            ).all()
+        )
+    assert len(active) == 1, f"{len(active)} active versions of {name}"
