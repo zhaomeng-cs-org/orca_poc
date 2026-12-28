@@ -60,6 +60,22 @@ router = APIRouter(tags=["semantic"])
 
 MAX_IMPORT_BYTES = 5 * 1024 * 1024
 _IMPORT_SUFFIXES = {".yaml", ".yml", ".csv"}
+# Part Content-Type is checked against the filename suffix before parsing.
+# Generic/binary types carry no format claim and defer to the suffix; anything
+# that names a concrete format must agree with the suffix family.
+_GENERIC_PART_TYPES = frozenset({"", "application/octet-stream", "binary/octet-stream"})
+_PART_TYPE_FAMILIES = {
+    "yaml": frozenset(
+        {
+            "application/yaml",
+            "text/yaml",
+            "application/x-yaml",
+            "text/x-yaml",
+            "application/vnd.yaml",
+        }
+    ),
+    "csv": frozenset({"text/csv", "application/csv", "text/plain", "application/vnd.ms-excel"}),
+}
 _CSV_HEADERS = {
     TABLE_HEADERS: "tables",
     COLUMN_HEADERS: "columns",
@@ -526,6 +542,37 @@ def _suffix_of(upload: UploadFile) -> str:
     return Path(upload.filename or "").suffix.lower()
 
 
+def _check_part_content_type(upload: UploadFile, suffix: str, label: str) -> None:
+    """Reject a part whose declared Content-Type disagrees with its suffix.
+
+    A generic/absent type defers to the filename; a concrete type must belong
+    to the suffix family (yaml maps to application/yaml etc., csv to text/csv
+    or text/plain). Conflict is a 415, never a silent suffix-only fallback.
+    """
+    declared = (upload.content_type or "").split(";")[0].strip().lower()
+    if declared in _GENERIC_PART_TYPES:
+        return
+    family = "yaml" if suffix in {".yaml", ".yml"} else "csv"
+    if declared in _PART_TYPE_FAMILIES[family]:
+        return
+    raise UnsupportedMediaTypeError(
+        "File extension and part Content-Type disagree",
+        details={
+            "errors": [
+                {
+                    "code": "content_type_mismatch",
+                    "path": upload.filename or label,
+                    "message": (
+                        f"{suffix} does not accept part Content-Type {declared!r}; "
+                        f"expected one of {sorted(_PART_TYPE_FAMILIES[family])}"
+                    ),
+                    "severity": "error",
+                }
+            ]
+        },
+    )
+
+
 def _form_bool(value: Any) -> bool:
     if value is None or value == "":
         return True
@@ -651,6 +698,7 @@ async def _multipart_payload(request: Request) -> ImportRequest:
                     ]
                 },
             )
+        _check_part_content_type(file, suffix, "file")
         text = await _read_upload(file)
         if suffix in {".yaml", ".yml"}:
             if named:
@@ -687,6 +735,7 @@ async def _multipart_payload(request: Request) -> ImportRequest:
                     ]
                 },
             )
+        _check_part_content_type(upload, ".csv", field)
         parts[field] = await _read_upload(upload)
 
     return ImportRequest(
@@ -698,11 +747,39 @@ async def _multipart_payload(request: Request) -> ImportRequest:
     )
 
 
+async def _read_limited_body(request: Request) -> bytes:
+    """Read the JSON body with the import cap enforced *before* buffering.
+
+    A declared Content-Length over the cap is rejected without reading the
+    body; the stream is then counted as it arrives, because Content-Length can
+    be forged or omitted. Nothing is buffered without a size check.
+    """
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            if int(declared) > MAX_IMPORT_BYTES:
+                raise PayloadTooLargeError(
+                    f"Import body exceeds {MAX_IMPORT_BYTES} bytes",
+                    details={"max_bytes": MAX_IMPORT_BYTES, "size": int(declared)},
+                )
+        except ValueError:
+            pass
+    chunks = bytearray()
+    async for chunk in request.stream():
+        chunks.extend(chunk)
+        if len(chunks) > MAX_IMPORT_BYTES:
+            raise PayloadTooLargeError(
+                f"Import body exceeds {MAX_IMPORT_BYTES} bytes",
+                details={"max_bytes": MAX_IMPORT_BYTES},
+            )
+    return bytes(chunks)
+
+
 async def _import_payload(request: Request) -> ImportRequest:
     media_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
     if media_type == "application/json":
         try:
-            return ImportRequest.model_validate_json(await request.body())
+            return ImportRequest.model_validate_json(await _read_limited_body(request))
         except ValidationError as exc:
             raise RequestValidationError(exc.errors()) from None
     if media_type == "multipart/form-data":

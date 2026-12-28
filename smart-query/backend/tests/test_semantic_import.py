@@ -365,3 +365,65 @@ async def test_multipart_rejects_oversized_file(
     body = too_big.json()
     assert body["error"]["code"] == "SMQ-COMMON-413"
     assert body["error"]["details"]["max_bytes"] == MAX_IMPORT_BYTES
+
+
+async def test_json_import_rejects_oversized_body_before_reading(
+    admin_client: AsyncClient,
+    admin_token: str,
+    semantic_datasource: dict[str, object],
+) -> None:
+    """The JSON path shares the 5 MiB cap and rejects from Content-Length."""
+    headers = auth_header(admin_token)
+    model_id = await _model(admin_client, headers, semantic_datasource["id"])
+
+    too_big = await admin_client.post(
+        _import_url(model_id),
+        json={"format": "yaml", "content": "x" * (MAX_IMPORT_BYTES + 1)},
+        headers=headers,
+    )
+    assert too_big.status_code == 413, too_big.text
+    body = too_big.json()
+    assert body["error"]["code"] == "SMQ-COMMON-413"
+    assert body["error"]["details"]["max_bytes"] == MAX_IMPORT_BYTES
+
+
+async def test_multipart_part_content_type_must_match_suffix(
+    admin_client: AsyncClient,
+    admin_token: str,
+    semantic_datasource: dict[str, object],
+) -> None:
+    headers = auth_header(admin_token)
+    model_id = await _model(admin_client, headers, semantic_datasource["id"])
+    yaml_bytes = _yaml_bytes(str(semantic_datasource["code"]))
+
+    yaml_as_csv = await admin_client.post(
+        _import_url(model_id),
+        files={"file": ("semantic.yaml", yaml_bytes, "text/csv")},
+        headers=headers,
+    )
+    assert yaml_as_csv.status_code == 415, yaml_as_csv.text
+    assert yaml_as_csv.json()["error"]["code"] == "SMQ-COMMON-415"
+    assert yaml_as_csv.json()["error"]["details"]["errors"][0]["code"] == "content_type_mismatch"
+
+    csv_as_yaml = await admin_client.post(
+        _import_url(model_id),
+        files={
+            "tables": (
+                "tables.csv",
+                (FIXTURES / "tables.csv").read_bytes(),
+                "application/yaml",
+            )
+        },
+        headers=headers,
+    )
+    assert csv_as_yaml.status_code == 415, csv_as_yaml.text
+    assert csv_as_yaml.json()["error"]["details"]["errors"][0]["code"] == "content_type_mismatch"
+
+    # A matching concrete type still parses.
+    matching = await admin_client.post(
+        _import_url(model_id),
+        files={"file": ("semantic.yaml", yaml_bytes, "application/yaml")},
+        data={"dry_run": "true"},
+        headers=headers,
+    )
+    assert matching.status_code == 200, matching.text
