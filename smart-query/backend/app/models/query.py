@@ -37,10 +37,18 @@ class QuotaPolicy(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
             "subject_type IN ('tenant', 'user', 'role')", name="ck_cp_quota_policy_subject_type"
         ),
         CheckConstraint("period IN ('day', 'month')", name="ck_cp_quota_policy_period"),
+        CheckConstraint(
+            "(subject_type = 'role' AND scope_id IS NULL) "
+            "OR (subject_type IN ('tenant', 'user') AND scope_id IS NOT NULL)",
+            name="ck_cp_quota_policy_scope_id",
+        ),
     )
 
     subject_type: Mapped[str] = mapped_column(String(16), nullable=False)
     subject_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    # Tenant/user entity id kept apart from the text identifier so the two
+    # identifier systems never share one column; NULL for role subjects.
+    scope_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
     period: Mapped[str] = mapped_column(String(16), nullable=False, server_default="month")
     max_queries: Mapped[int | None] = mapped_column(Integer, nullable=True)
     max_rows: Mapped[int | None] = mapped_column(Integer, nullable=True)

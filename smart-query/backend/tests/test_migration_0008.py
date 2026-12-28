@@ -188,6 +188,121 @@ async def _legacy_columns() -> tuple[set[str], set[str], set[str], set[str]]:
         await conn.close()
 
 
+async def _seed_head_rows() -> None:
+    """Seed rows that only the M1 schema can express: a role quota policy and
+    two versions of the same agent name."""
+    conn = await asyncpg.connect(MIGRATION_DSN)
+    try:
+        await conn.execute(
+            "INSERT INTO cp_tenant (id, code, name) VALUES ($1, 'legacy8b', 'Legacy 8b')",
+            TENANT_ID,
+        )
+        await conn.execute(
+            "INSERT INTO cp_quota_policy "
+            "(id, tenant_id, subject_type, subject_key, scope_id, period, max_queries) "
+            "VALUES ($1, $2, 'tenant', $3, $4, 'month', 10)",
+            uuid.uuid4(),
+            TENANT_ID,
+            str(TENANT_ID),
+            TENANT_ID,
+        )
+        await conn.execute(
+            "INSERT INTO cp_quota_policy "
+            "(id, tenant_id, subject_type, subject_key, scope_id, period, max_queries) "
+            "VALUES ($1, $2, 'role', 'analyst', NULL, 'month', 3)",
+            QUOTA_ID,
+            TENANT_ID,
+        )
+        await conn.execute(
+            "INSERT INTO cp_agent_config "
+            "(id, tenant_id, name, llm_model, status, version) "
+            "VALUES ($1, $2, 'multi agent', 'openai/gpt-4o-mini', 'draft', 1)",
+            AGENT_ID,
+            TENANT_ID,
+        )
+        await conn.execute(
+            "INSERT INTO cp_agent_config "
+            "(id, tenant_id, name, llm_model, status, version) "
+            "VALUES ($1, $2, 'multi agent', 'openai/gpt-4o-mini', 'active', 2)",
+            uuid.uuid4(),
+            TENANT_ID,
+        )
+    finally:
+        await conn.close()
+
+
+async def _head_rows_after_downgrade() -> dict[str, object]:
+    conn = await asyncpg.connect(MIGRATION_DSN)
+    try:
+        quota = await conn.fetch(
+            "SELECT scope_type, scope_id, max_queries FROM cp_quota_policy ORDER BY scope_type"
+        )
+        agents = await conn.fetch(
+            "SELECT name, status FROM cp_agent_config WHERE name='multi agent'"
+        )
+        return {
+            "quota": [dict(row) for row in quota],
+            "agents": [dict(row) for row in agents],
+        }
+    finally:
+        await conn.close()
+
+
+def test_0008_downgrade_handles_role_quotas_and_multi_version_agents() -> None:
+    """Role quota rows and >1 agent versions must not break downgrade."""
+    asyncio.run(_recreate_database())
+    try:
+        _run_alembic("upgrade", "head")
+        asyncio.run(_seed_head_rows())
+
+        # The regression: role quota data used to violate NOT NULL on scope_id
+        # and duplicate agent names used to violate the restored unique key.
+        _run_alembic("downgrade", "0007")
+
+        rows = asyncio.run(_head_rows_after_downgrade())
+        quota = rows["quota"]
+        agents = rows["agents"]
+        assert isinstance(quota, list) and isinstance(agents, list)
+        # The legacy uuid-only scope cannot represent role codes: role row is
+        # dropped, tenant row keeps its uuid.
+        assert len(quota) == 1
+        assert quota[0]["scope_type"] == "tenant"
+        assert quota[0]["scope_id"] == TENANT_ID
+        assert quota[0]["max_queries"] == 10
+        # Dedupe keeps the newest version and the legacy unique key is restored.
+        assert len(agents) == 1
+        assert agents[0]["status"] == "active"
+
+        _run_alembic("upgrade", "head")
+        _run_alembic("check")
+        version = asyncio.run(_agent_version("multi agent"))
+        assert version == 1
+        # Role policies were intentionally dropped on downgrade and stay gone.
+        assert asyncio.run(_role_quota_count()) == 0
+    finally:
+        asyncio.run(_drop_database())
+
+
+async def _agent_version(name: str) -> int:
+    conn = await asyncpg.connect(MIGRATION_DSN)
+    try:
+        value = await conn.fetchval("SELECT version FROM cp_agent_config WHERE name=$1", name)
+        return int(value)
+    finally:
+        await conn.close()
+
+
+async def _role_quota_count() -> int:
+    conn = await asyncpg.connect(MIGRATION_DSN)
+    try:
+        value = await conn.fetchval(
+            "SELECT count(*) FROM cp_quota_policy WHERE subject_type='role'"
+        )
+        return int(value)
+    finally:
+        await conn.close()
+
+
 def test_0008_downgrade_and_reupgrade() -> None:
     asyncio.run(_recreate_database())
     try:
