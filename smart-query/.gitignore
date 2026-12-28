@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.hypothesis/
+.coverage
+htmlcov/
+
+# Node / Vite
+node_modules/
+dist/
+*.local
+
+# Local secrets and generated files
+.env
+.env.*
+!.env.example
+*.log
+
+# Alembic autogenerate leftovers
+alembic/versions/__pycache__/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
