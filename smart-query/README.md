@@ -162,10 +162,10 @@ make migrate-check    # alembic check（模型与迁移零差异）
 凡 downgrade 需要重建唯一索引/约束、或把数据收窄到旧 schema 能表达的形态，一律按下面顺序写，禁止用 `ELSE NULL` 之类的方式绕过 NOT NULL：
 
 1. **先 drop** 与新数据形态冲突的索引/约束（唯一、CHECK、外键）；
-2. **再改数据**：归并重复行、映射枚举值、丢弃旧 schema 无法表达的行（必须在 docstring 明确信息保留边界）；
+2. **再改数据**：归并重复行、映射枚举值；旧 schema 无法表达的数据应**拒绝降级并提示操作者先导出/删除**，不得静默丢弃（必须在 docstring 明确信息保留边界）；
 3. **最后重建** 旧索引/约束。
 
-例：`0008` 降级先删 version 唯一键，按 `(tenant_id,name)` 只保留最新 version 再删 `version` 列并重建唯一；配额降级先删 M1 约束，删除 legacy uuid 列无法表达的 role 行，保留 tenant/user 的 `scope_id`，最后重建 `(tenant_id,name)` 唯一。`0007` 则在建立 metric status CHECK 之前先把 legacy `status` 归一化到草案枚举（`active→approved`、`archived→deprecated`、其余→`draft`）。
+例：`0008` 降级先删 version 唯一键，按 `(tenant_id,name)` 只保留最新 version、把该 version 暂存到 legacy `config` 后再删 `version` 列并重建唯一（再次升级时恢复版本号，不重编号）；配额降级在存在 `subject_type='role'` 行时**直接报错拒绝**（操作者需先导出/删除这些行），tenant/user 的 `scope_id` 保留，最后重建 `(tenant_id,name)` 唯一。`0007` 则在建立 metric status CHECK 之前先把 legacy `status` 归一化到草案枚举（`active→approved`、`archived→deprecated`、其余→`draft`）。
 
 ## 6. 鉴权与 RBAC（契约）
 
@@ -219,7 +219,7 @@ make migrate-check    # alembic check（模型与迁移零差异）
 | `SMQ-COMMON-404` | 路由或通用资源不存在 | 404 | 两服务 |
 | `SMQ-COMMON-405` | 方法不允许 | 405 | 两服务 |
 | `SMQ-COMMON-503` | 依赖不可用 | 503 | 两服务 |
-| `SMQ-COMMON-413` | 上传/请求体超过大小上限（JSON 与 multipart 一致，读前按 Content-Length 拒绝、流式按累计字节中断） | 413 | admin-svc |
+| `SMQ-COMMON-413` | 上传/请求体超过大小上限（JSON 读前按 Content-Length 拒绝、流式按累计字节中断；multipart 在表单解析后按 UploadFile 大小/流式上限拒绝，见 §12 传输层限制） | 413 | admin-svc |
 | `SMQ-COMMON-415` | 不支持的请求 Content-Type；或 multipart 分片 Content-Type 与文件名后缀冲突（`details.errors[].code=content_type_mismatch`） | 415 | admin-svc |
 | `SMQ-AUTH-001` | 用户名/密码错误或租户不可用（合并，避免枚举） | 401 | 两服务 |
 | `SMQ-AUTH-002` | 缺少 access token | 401 | 两服务 |
@@ -404,7 +404,7 @@ data: {"error":{"code":"SMQ-AUTH-006","message":"...","trace_id":"...","details"
 
 同一个导入 URL 按 Content-Type 分派，两种传输解析后走完全相同的 `parse_import` / diff / apply 路径，结果一致：
 
-- **前端 `multipart/form-data`**：`file` 为上传文件（只接受 `.yaml`/`.yml`/`.csv`，UTF-8，容忍 BOM），`dry_run` 为表单布尔值（缺省 `true`）。单文件只含 `tables.csv` 时按列头识别类型，未提供的 CSV 部分按空表处理；也可用 `tables`/`columns`/`metrics` 三个文件字段一次上传三份 CSV。文件超过 5 MiB 按大小直接 `413 SMQ-COMMON-413`，不整体读入内存；不支持的 Content-Type 返回 `415 SMQ-COMMON-415`。
+- **前端 `multipart/form-data`**：`file` 为上传文件（只接受 `.yaml`/`.yml`/`.csv`，UTF-8，容忍 BOM），`dry_run` 为表单布尔值（缺省 `true`）。单文件只含 `tables.csv` 时按列头识别类型，未提供的 CSV 部分按空表处理；也可用 `tables`/`columns`/`metrics` 三个文件字段一次上传三份 CSV。multipart 在 `request.form()` 解析后按 `UploadFile.size`/流式累计上限返回 `413 SMQ-COMMON-413`（无法在解析前预判，见 §12）；不支持的 Content-Type 返回 `415 SMQ-COMMON-415`。
   - **扩展名优先、其次分片 Content-Type、最后内容嗅探**：先要求扩展名 ∈ `{.yaml,.yml,.csv}`；若分片自带具体 Content-Type 但与扩展名族冲突（例如 `.yaml` + `text/csv`）返回 `415 SMQ-COMMON-415` 且 `details.errors[].code=content_type_mismatch`，绝不静默按扩展名解析。映射：yaml 族 `application/yaml`、`text/yaml`、`application/x-yaml`、`text/x-yaml`、`application/vnd.yaml`；csv 族 `text/csv`、`application/csv`、`text/plain`、`application/vnd.ms-excel`；`application/octet-stream` 或缺失表示不声明格式，退回按扩展名。三方一致后才解析。
 - **CI `application/json`**（文件原文不做改写）：请求体同样受 5 MiB 限制，先看 `Content-Length` 超限直接 `413` 不读 body，缺失/伪造时按流式累计字节中断，绝不整读进内存后再判断。
 
@@ -445,7 +445,7 @@ data: {"error":{"code":"SMQ-AUTH-006","message":"...","trace_id":"...","details"
   2. `gate_2`：快照内 datasource 只读探针必须通过；未验证的 Doris 允许跳过并以 mock 结果继续，返回 `warnings[]` 标明 `verification_status`。
   3. `gate_3`：`pii_level >= L1` 的列必须有 `mask_rule`。
   4. `gate_4`：指标必须有 `owner_id` 与 `calibre_note`。
-  5. `gate_5`：activation target 合法（user 必须是本租户用户、group 必须是本租户角色、tenant key 必须是当前租户），并由部分唯一索引保证每 target 仅一个 current；并发插入冲突映射 `409 SMQ-REL-004`。
+  5. `gate_5`：activation target 合法（user 必须是本租户用户、group 必须是本租户角色、tenant key 必须是当前租户），并由部分唯一索引保证每 target 仅一个 current；并发插入/切换在 flush 阶段命中该唯一索引时映射 `409 SMQ-REL-004`（publish 与 rollback 两条路径都捕获，不再冒泡 500）。
 - **逐项门禁摘要**：成功响应与失败 details 都带 `gates[]`，固定 5 项 `{gate,name,status,error_count,warning_count}`（`status` 为 `pass|fail`），只报失败项会让调用方分不清“没检查”和“通过了”；`errors[]` 保持不变。
 - **激活**：发布时旧 current 置 `is_current=false` 并回填 `superseded_by`，再插入新行；`(tenant_id,target_type,target_key) WHERE is_current` 部分唯一索引兜底。
 - **回滚**：只写新的 activation 指向该 target 历史中更早的 published 版本，release 行/状态/版本均不变；没有更早历史时该 target 进入 `skipped[]`（`no_earlier_published_release`），整个调用仍 200。成功后旧 activation 置 false 并回填 `superseded_by`。
@@ -453,7 +453,7 @@ data: {"error":{"code":"SMQ-AUTH-006","message":"...","trace_id":"...","details"
 
 ### 8.5 配额策略（M1 第三块）
 
-权限点：`quota:read|write`。`cp_quota_policy` 使用方案原生列：`subject_type(tenant|user|role)`、`subject_key`、`period(day|month)`、`max_queries`、`max_rows`、`max_runtime_ms`、`max_llm_tokens`、`is_active`，唯一键 `(tenant_id,subject_type,subject_key,period)`；tenant/user 的 uuid 另存 nullable `scope_id`（role 为 NULL，两种标识体系不混列），CHECK 约束二者一致；legacy 的 `name/scope_*/max_tokens/max_cost/enabled/config` 在 0008 中被移除（未部署）。
+权限点：`quota:read|write`。`cp_quota_policy` 使用方案原生列：`subject_type(tenant|user|role)`、`subject_key`、`period(day|month)`、`max_queries`、`max_rows`、`max_runtime_ms`、`max_llm_tokens`、`is_active`，唯一键 `(tenant_id,subject_type,subject_key,period)`；tenant/user 的 uuid 另存 nullable `scope_id`（role 为 NULL，两种标识体系不混列），CHECK 约束二者一致；legacy 的 `name/scope_*/max_tokens/max_cost/enabled/config` 在 0008 中被移除（未部署）。`0008` 降级时若仍存在 `subject_type='role'` 行会**报错拒绝**（legacy uuid 列无法表达角色码），需先导出/删除角色配额再降级。
 
 | 方法 | 路径 | 权限 | 说明 |
 | --- | --- | --- | --- |
@@ -513,9 +513,9 @@ make test
   - 语义 CRUD/RBAC：401/403、模型/表/列/指标/同义词生命周期、唯一冲突 409、publish/approve 权限门禁；
   - 导入：YAML/CSV JSON 与 multipart 结果一致、BOM、单文件与三件套、扩展名/Content-Type 拒绝、分片 Content-Type 与扩展名冲突 415、JSON 与 multipart 均 5 MiB 413（JSON 读前按 Content-Length 拒绝）、dry_run 差异、真实应用、二次导入幂等、坏 YAML/缺列头/逗号列表整单拒绝且零写入；
   - validate：表达式引用缺失/不可见表、PII 缺 mask、指标缺 owner/calibre、dialect 不一致；graph：metric_dimension + 表达式引用聚合到表/列。
-  - 发布：五类 gate 同一次调用全部返回（`details.errors[].rule` 含 gate_1–gate_5、每项含 resource_type/identifier/message，且不泄露凭据）、成功与失败响应均带 5 项 `gates[]` pass/fail 摘要、全通过发布、未验证 Doris 仅 warning、快照形状与 canonical SHA-256 复算一致、published 后 PATCH/DELETE 409、并发 draft 版本不冲突；
+  - 发布：五类 gate 同一次调用全部返回（`details.errors[].rule` 含 gate_1–gate_5、每项含 resource_type/identifier/message，且不泄露凭据）、成功与失败响应均带 5 项 `gates[]` pass/fail 摘要、全通过发布、未验证 Doris 仅 warning、快照形状与 canonical SHA-256 复算一致、published 后 PATCH/DELETE 409、并发 draft 版本不冲突、同一 target 并发 publish/rollback 20/10 轮无 500 且失败侧为 409 `SMQ-REL-004`；
   - 激活：发布切换旧 activation（`is_current=false` + `superseded_by`）、active 查询、按 target 回滚到更早 published、无更早历史时 skipped、回滚不新增 release 版本、部分唯一索引冲突；配额：tenant/role/user 优先级与来源、跨 role 最严格合并、更新/删除回退、重复 409；审计：用户/状态/时间窗过滤、稳定分页、只读不新增行；Agent/提示词：同名连续版本、发布归档旧 active、并发发布同名两 draft 只留一个 active、published 不可改删、release 引用 active 版本；
-  - 0008 带旧数据迁移：release content/checksum/created_by 重命名并保留快照、quota 旧列映射到 subject/caps（tenant/user 存 `scope_id` uuid）、agent 补 version、audit 补 status、activation 部分唯一索引；含 role 配额与同 agent 多版本的数据降级 0007 不报错（role 行按边界丢弃、保留最新 agent 版本）后再次升级，`alembic check` 通过。
+  - 0008 带旧数据迁移：release content/checksum/created_by 重命名并保留快照、quota 旧列映射到 subject/caps（tenant/user 存 `scope_id` uuid）、agent 补 version、audit 补 status、activation 部分唯一索引；同 agent 多版本降级 0007 保留最新版本且再次升级后版本号不重置；存在 role 配额时降级报错拒绝（不静默删行），清理后降级成功并再次升级，`alembic check` 通过。
 - 依赖 compose 中的 PostgreSQL（5433）与 Redis（6380）；默认使用测试库 `smq_test` 与 Redis DB 15，可用 `SMQ_TEST_DATABASE_URL` / `SMQ_TEST_REDIS_URL` 覆盖（会话开始会 DROP/CREATE 测试库，切勿指向真实库）。
 
 ## 10. 依赖版本
@@ -538,10 +538,12 @@ make typecheck   # mypy(strict, app/tests/alembic env) + vue-tsc --noEmit
 - `username` 已由 `0005` 落为独立列（当前值等于 email）；登录、token、`/me` 均按 `username` 查询与展示。
 - 权限码映射：`dp:query:execute → query:run`、`dp:query:read → session:read:self`、`cp:permission:read → role:read`；旧 role-link 会合并并去重，升级后无需人工重授。仅 5 个孤立旧码（`cp:tenant:read/write`、`cp:eval:read/write`、`dp:feedback:write`）被删除。
 - 迁移 `0004` 降级无法恢复被删除旧码的 role-link（见 §5）。
+- 迁移 `0008` 降级会丢弃同一 agent 名下除最新版以外的历史版本（legacy 无 `version` 列），但最新版本的版本号会暂存进 legacy `config` 并在再次升级时恢复，不会重置为 1；存在 role 配额行时降级直接报错（见 §5、§8.5）。
 - refresh 轮换未实现“重放检测后吊销整个 token family”；当前仅单 jti 吊销 + 用户级批量吊销，如需更强防护在 M1 扩展。
 - Redis 仅用于权限指纹缓存与 refresh 吊销表；分布式锁/限流（Redis 定位）在 M1/M2 接入，M0 不预置业务逻辑。
 - 前端仅空壳：登录页 + 概览页 + 404；静默刷新逻辑已在 store 中实现，统一请求拦截器随 M1 业务页面落地。
-- 语义导入当前接受 JSON 传输（`content` / `tables` / `columns` / `metrics` 字符串），未实现 multipart 文件上传；架构侧样例字段与内容格式保持不变。
+- 语义导入同时接受 JSON（`content` / `tables` / `columns` / `metrics` 字符串）与 multipart 文件；架构侧样例字段与内容格式保持不变。
+- **已知限制（multipart 大小）**：multipart 走 `request.form()`，Starlette 会先解析整个 multipart 再交给端点，因此 5 MiB 上限只能在解析后按 `UploadFile.size`/流式累计字节拒绝；解析前无法预判。生产环境必须同时配置反向代理/网关的请求体上限（传输层）作为 DoS 面防线。JSON 路径已做到读前截断（先看 Content-Length，再流式累计中断）。
 - 语义层与发布已提供管理面 CRUD/校验/血缘图/快照/激活/回滚；发布门禁复用 `validate_model()`。数据面按 `release_id` 读取快照仍属 M2。
 - 配额本块只提供策略 CRUD 与生效值解析，不做实际计量/拦截（`dp_quota_usage` 已存在，接入在 M3）。
 - 审计本块只提供只读查询；管理面不写审计，查询审计写入随数据面 SQL 执行落地。

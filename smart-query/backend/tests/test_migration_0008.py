@@ -40,6 +40,22 @@ def _run_alembic(*args: str) -> None:
     )
 
 
+def _run_alembic_failing(*args: str) -> str:
+    env = {**os.environ, "SMQ_DATABASE_URL": MIGRATION_DB_URL}
+    result = subprocess.run(  # noqa: S603 - fixed argv, not user input
+        [sys.executable, "-m", "alembic", *args],
+        cwd=BACKEND_DIR,
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert result.returncode != 0, result.stdout
+    return f"{result.stdout}\n{result.stderr}"
+
+
 async def _recreate_database() -> None:
     conn = await asyncpg.connect(ADMIN_DSN)
     try:
@@ -188,9 +204,9 @@ async def _legacy_columns() -> tuple[set[str], set[str], set[str], set[str]]:
         await conn.close()
 
 
-async def _seed_head_rows() -> None:
-    """Seed rows that only the M1 schema can express: a role quota policy and
-    two versions of the same agent name."""
+async def _seed_head_rows(*, with_role: bool) -> None:
+    """Seed M1-only rows: tenant quota, two agent versions, optionally a role
+    quota policy (which the legacy schema cannot represent)."""
     conn = await asyncpg.connect(MIGRATION_DSN)
     try:
         await conn.execute(
@@ -206,13 +222,14 @@ async def _seed_head_rows() -> None:
             str(TENANT_ID),
             TENANT_ID,
         )
-        await conn.execute(
-            "INSERT INTO cp_quota_policy "
-            "(id, tenant_id, subject_type, subject_key, scope_id, period, max_queries) "
-            "VALUES ($1, $2, 'role', 'analyst', NULL, 'month', 3)",
-            QUOTA_ID,
-            TENANT_ID,
-        )
+        if with_role:
+            await conn.execute(
+                "INSERT INTO cp_quota_policy "
+                "(id, tenant_id, subject_type, subject_key, scope_id, period, max_queries) "
+                "VALUES ($1, $2, 'role', 'analyst', NULL, 'month', 3)",
+                QUOTA_ID,
+                TENANT_ID,
+            )
         await conn.execute(
             "INSERT INTO cp_agent_config "
             "(id, tenant_id, name, llm_model, status, version) "
@@ -231,7 +248,7 @@ async def _seed_head_rows() -> None:
         await conn.close()
 
 
-async def _head_rows_after_downgrade() -> dict[str, object]:
+async def _rows_after_downgrade() -> dict[str, object]:
     conn = await asyncpg.connect(MIGRATION_DSN)
     try:
         quota = await conn.fetch(
@@ -248,23 +265,20 @@ async def _head_rows_after_downgrade() -> dict[str, object]:
         await conn.close()
 
 
-def test_0008_downgrade_handles_role_quotas_and_multi_version_agents() -> None:
-    """Role quota rows and >1 agent versions must not break downgrade."""
+def test_0008_downgrade_handles_multi_version_agents() -> None:
+    """>1 agent versions must not break downgrade, and the surviving version
+    number must survive the downgrade/upgrade round trip."""
     asyncio.run(_recreate_database())
     try:
         _run_alembic("upgrade", "head")
-        asyncio.run(_seed_head_rows())
-
-        # The regression: role quota data used to violate NOT NULL on scope_id
-        # and duplicate agent names used to violate the restored unique key.
+        asyncio.run(_seed_head_rows(with_role=False))
         _run_alembic("downgrade", "0007")
 
-        rows = asyncio.run(_head_rows_after_downgrade())
+        rows = asyncio.run(_rows_after_downgrade())
         quota = rows["quota"]
         agents = rows["agents"]
         assert isinstance(quota, list) and isinstance(agents, list)
-        # The legacy uuid-only scope cannot represent role codes: role row is
-        # dropped, tenant row keeps its uuid.
+        # Tenant rows keep their uuid scope across the legacy shape.
         assert len(quota) == 1
         assert quota[0]["scope_type"] == "tenant"
         assert quota[0]["scope_id"] == TENANT_ID
@@ -275,10 +289,32 @@ def test_0008_downgrade_handles_role_quotas_and_multi_version_agents() -> None:
 
         _run_alembic("upgrade", "head")
         _run_alembic("check")
-        version = asyncio.run(_agent_version("multi agent"))
-        assert version == 1
-        # Role policies were intentionally dropped on downgrade and stay gone.
-        assert asyncio.run(_role_quota_count()) == 0
+        # The surviving version number is preserved, not reset to 1.
+        assert asyncio.run(_agent_version("multi agent")) == 2
+    finally:
+        asyncio.run(_drop_database())
+
+
+def test_0008_downgrade_refuses_when_role_quotas_exist() -> None:
+    """Role quota rows are not silently dropped; downgrade refuses."""
+    asyncio.run(_recreate_database())
+    try:
+        _run_alembic("upgrade", "head")
+        asyncio.run(_seed_head_rows(with_role=True))
+
+        output = _run_alembic_failing("downgrade", "0007")
+        assert "role quota policy" in output
+
+        # Nothing was mutated: the M1 schema and role row are intact.
+        assert asyncio.run(_role_quota_count()) == 1
+        conn = asyncio.run(_column_exists("cp_quota_policy", "subject_key"))
+        assert conn is True
+
+        # After the operator removes the role policy, downgrade proceeds.
+        asyncio.run(_delete_role_quotas())
+        _run_alembic("downgrade", "0007")
+        # The legacy shape remains with only the tenant policy.
+        assert asyncio.run(_legacy_tenant_quota_count()) == 1
     finally:
         asyncio.run(_drop_database())
 
@@ -299,6 +335,39 @@ async def _role_quota_count() -> int:
             "SELECT count(*) FROM cp_quota_policy WHERE subject_type='role'"
         )
         return int(value)
+    finally:
+        await conn.close()
+
+
+async def _delete_role_quotas() -> None:
+    conn = await asyncpg.connect(MIGRATION_DSN)
+    try:
+        await conn.execute("DELETE FROM cp_quota_policy WHERE subject_type='role'")
+    finally:
+        await conn.close()
+
+
+async def _legacy_tenant_quota_count() -> int:
+    conn = await asyncpg.connect(MIGRATION_DSN)
+    try:
+        value = await conn.fetchval(
+            "SELECT count(*) FROM cp_quota_policy WHERE scope_type='tenant'"
+        )
+        return int(value)
+    finally:
+        await conn.close()
+
+
+async def _column_exists(table: str, column: str) -> bool:
+    conn = await asyncpg.connect(MIGRATION_DSN)
+    try:
+        value = await conn.fetchval(
+            "SELECT count(*) FROM information_schema.columns "
+            "WHERE table_name=$1 AND column_name=$2",
+            table,
+            column,
+        )
+        return bool(value)
     finally:
         await conn.close()
 
