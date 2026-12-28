@@ -61,10 +61,10 @@ async def authenticate(
     user = await session.scalar(
         select(User)
         .join(Tenant, Tenant.id == User.tenant_id)
-        .where(Tenant.code == code, User.email == email.lower().strip())
+        .where(Tenant.code == code, User.username == email.lower().strip())
     )
     if user is None or not verify_password(password, user.password_hash):
-        raise UnauthorizedError("Invalid email or password", code=ErrorCode.INVALID_CREDENTIALS)
+        raise UnauthorizedError("Invalid username or password", code=ErrorCode.INVALID_CREDENTIALS)
     if user.status != "active":
         raise UnauthorizedError("Account is disabled", code=ErrorCode.PRINCIPAL_DISABLED)
 

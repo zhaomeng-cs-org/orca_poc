@@ -39,6 +39,7 @@ class Principal:
     user_id: uuid.UUID
     tenant_id: uuid.UUID
     email: str
+    username: str
     display_name: str
     is_superuser: bool
     status: str
@@ -46,11 +47,6 @@ class Principal:
     permissions: frozenset[str]
     roles: frozenset[str]
     jti: str
-
-    @property
-    def username(self) -> str:
-        """Login identifier; M0 uses email until a dedicated username lands."""
-        return self.email
 
     def has_permission(self, code: str) -> bool:
         return self.is_superuser or code in self.permissions
@@ -92,6 +88,7 @@ async def build_principal_snapshot(session: AsyncSession, user: User) -> Princip
         user_id=user.id,
         tenant_id=user.tenant_id,
         email=user.email,
+        username=user.username,
         display_name=user.display_name,
         is_superuser=user.is_superuser,
         status=user.status,
@@ -185,6 +182,7 @@ async def get_current_principal(
         user_id=snapshot.user_id,
         tenant_id=snapshot.tenant_id,
         email=snapshot.email,
+        username=snapshot.username,
         display_name=snapshot.display_name,
         is_superuser=snapshot.is_superuser,
         status=snapshot.status,
