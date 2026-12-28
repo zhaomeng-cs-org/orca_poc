@@ -117,7 +117,7 @@ curl -s http://127.0.0.1:8001/api/v1/admin/auth/me/permissions \
 | 版本 | 内容 |
 | --- | --- |
 | `0001_rbac_and_tenancy` | `cp_tenant, cp_user, cp_role, cp_permission, cp_role_permission, cp_user_role` |
-| `0002_semantic_layer_and_releases` | `cp_datasource, cp_semantic_model, cp_semantic_table, cp_semantic_column, cp_metric, cp_metric_lineage, cp_synonym, cp_agent_config, cp_prompt_template, cp_eval_set, cp_eval_case, cp_release, cp_release_target` |
+| `0002_semantic_layer_and_releases` | `cp_datasource, cp_semantic_model, cp_semantic_table, cp_semantic_column, cp_metric, cp_metric_lineage, cp_synonym, cp_agent_config, cp_prompt_template, cp_eval_set, cp_eval_case, cp_release` |
 | `0003_sessions_audit_quotas` | `cp_quota_policy, dp_query_session, dp_query_turn, dp_query_sql, dp_query_feedback, dp_audit_query_log, dp_quota_usage` |
 | `0004_permission_code_normalization` | **数据迁移**：权限码去 `cp:/dp:` 前缀、按新目录重命名并补齐 26 个权限点（不改表结构） |
 
@@ -134,7 +134,7 @@ curl -s http://127.0.0.1:8001/api/v1/admin/auth/me/permissions \
 - 除 `cp_tenant` 外**所有表都带 `tenant_id`**（FK → `cp_tenant.id`，ON DELETE CASCADE，带索引）。
 - 主键统一 UUID（应用侧 `uuid4`），`created_at` / `updated_at` 均有 `server_default now()`；关联表 `cp_user_role` / `cp_role_permission` 单独建表。
 - 命名约定统一（`pk_/fk_/uq_/ix_`），保证 autogenerate 无噪声；`alembic check` 输出 `No new upgrade operations detected.`
-- `cp_release` 是**不可变快照**：`release_id`（UUID, unique）是对外唯一句柄，`content` JSONB 冻结发布内容，重新发布产生新行；`cp_release_target` 通过 `release_id` 关联，数据面只按 `release_id` 读取。
+- `cp_release` 是**不可变快照**：`release_id`（UUID, unique）是对外唯一句柄，`content` JSONB 冻结发布内容，重新发布产生新行；数据面只按 `release_id` 读取。M0 不建发布 target 表，target/激活结构由 M1 的 `cp_release_activation` 承担。
 - `release_id`、`sql_hash`、`dp_quota_usage(tenant_id, policy_id, period_start)` 等均建了唯一索引。
 
 常用命令：

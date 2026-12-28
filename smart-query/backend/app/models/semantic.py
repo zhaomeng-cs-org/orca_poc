@@ -230,22 +230,3 @@ class Release(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
         Uuid, ForeignKey("cp_user.id", ondelete="SET NULL"), nullable=True
     )
     released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-
-
-class ReleaseTarget(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
-    __tablename__ = "cp_release_target"
-    __table_args__ = (UniqueConstraint("release_id", "target_type", "target_ref"),)
-
-    release_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid,
-        ForeignKey("cp_release.release_id", ondelete="CASCADE"),
-        nullable=False,
-        index=True,
-    )
-    target_type: Mapped[str] = mapped_column(String(32), nullable=False)
-    target_ref: Mapped[str] = mapped_column(String(128), nullable=False)
-    status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="inactive")
-    activated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    config: Mapped[dict[str, Any]] = mapped_column(
-        JSONB, nullable=False, server_default=text("'{}'::jsonb")
-    )
