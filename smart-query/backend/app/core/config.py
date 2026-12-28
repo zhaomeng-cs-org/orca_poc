@@ -63,6 +63,16 @@ class Settings(BaseSettings):
     refresh_token_ttl_hours: int = 8
     password_min_length: int = 8
 
+    # -- datasource adapters ---------------------------------------------
+    datasource_pool_min_size: int = 0
+    datasource_pool_max_size: int = 5
+    datasource_connect_timeout_seconds: float = 5.0
+    datasource_command_timeout_seconds: float = 10.0
+    datasource_statement_timeout_ms: int = 5000
+    datasource_probe_timeout_seconds: float = 5.0
+    datasource_row_limit_default: int = 200
+    datasource_row_limit_max: int = 5000
+
     # -- bootstrap seed --------------------------------------------------
     bootstrap_tenant_code: str = "default"
     bootstrap_tenant_name: str = "Default Tenant"

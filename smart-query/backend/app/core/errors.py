@@ -54,6 +54,13 @@ class ErrorCode(StrEnum):
     # domain placeholders used from M1 onwards
     DATASOURCE_NOT_FOUND = "SMQ-CP-001"
     RELEASE_NOT_FOUND = "SMQ-CP-002"
+    # datasource registration / probing
+    DATASOURCE_CONNECTION_FAILED = "SMQ-DS-001"
+    DATASOURCE_AUTH_FAILED = "SMQ-DS-002"
+    DATASOURCE_TIMEOUT = "SMQ-DS-003"
+    SECRET_UNRESOLVED = "SMQ-DS-004"
+    DATASOURCE_PROBE_FAILED = "SMQ-DS-005"
+    DATASOURCE_CONFLICT = "SMQ-DS-006"
 
 
 class AppError(Exception):
@@ -129,6 +136,42 @@ class ServiceUnavailableError(AppError):
     code = ErrorCode.SERVICE_UNAVAILABLE
     http_status = status.HTTP_503_SERVICE_UNAVAILABLE
     default_message = "Service temporarily unavailable"
+
+
+class DatasourceConnectionError(AppError):
+    code = ErrorCode.DATASOURCE_CONNECTION_FAILED
+    http_status = status.HTTP_502_BAD_GATEWAY
+    default_message = "Datasource connection failed"
+
+
+class DatasourceAuthError(AppError):
+    code = ErrorCode.DATASOURCE_AUTH_FAILED
+    http_status = status.HTTP_502_BAD_GATEWAY
+    default_message = "Datasource authentication failed"
+
+
+class DatasourceTimeoutError(AppError):
+    code = ErrorCode.DATASOURCE_TIMEOUT
+    http_status = status.HTTP_502_BAD_GATEWAY
+    default_message = "Datasource operation timed out"
+
+
+class SecretUnresolvedError(AppError):
+    code = ErrorCode.SECRET_UNRESOLVED
+    http_status = status.HTTP_400_BAD_REQUEST
+    default_message = "Datasource secret reference cannot be resolved"
+
+
+class DatasourceProbeError(AppError):
+    code = ErrorCode.DATASOURCE_PROBE_FAILED
+    http_status = status.HTTP_502_BAD_GATEWAY
+    default_message = "Datasource read-only probe failed"
+
+
+class DatasourceConflictError(AppError):
+    code = ErrorCode.DATASOURCE_CONFLICT
+    http_status = status.HTTP_409_CONFLICT
+    default_message = "Datasource conflict"
 
 
 class PermissionCacheUnavailableError(ServiceUnavailableError):

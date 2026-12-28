@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import (
+    CheckConstraint,
     DateTime,
     Float,
     ForeignKey,
@@ -25,16 +26,26 @@ from app.models.base import Base, TenantMixin, TimestampMixin, UUIDPrimaryKeyMix
 
 class Datasource(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
     __tablename__ = "cp_datasource"
-    __table_args__ = (UniqueConstraint("tenant_id", "name"),)
-
-    name: Mapped[str] = mapped_column(String(128), nullable=False)
-    type: Mapped[str] = mapped_column(String(32), nullable=False)
-    config: Mapped[dict[str, Any]] = mapped_column(
-        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "code"),
+        CheckConstraint("dialect IN ('pg', 'doris')", name="ck_cp_datasource_dialect"),
+        CheckConstraint("status IN ('unknown', 'ok', 'failed')", name="ck_cp_datasource_status"),
     )
+
+    code: Mapped[str] = mapped_column(String(64), nullable=False)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    dialect: Mapped[str] = mapped_column(String(16), nullable=False)
+    host: Mapped[str] = mapped_column(String(255), nullable=False)
+    port: Mapped[int] = mapped_column(Integer, nullable=False)
+    database_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    schema_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    username: Mapped[str] = mapped_column(String(128), nullable=False)
     # Reference into a secret manager; raw credentials never live in this table.
     secret_ref: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="active")
+    readonly_probe_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="unknown")
+    last_tested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class SemanticModel(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
