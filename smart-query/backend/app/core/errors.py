@@ -53,7 +53,6 @@ class ErrorCode(StrEnum):
     PERMISSION_CACHE_UNAVAILABLE = "SMQ-RBAC-002"
     # domain placeholders used from M1 onwards
     DATASOURCE_NOT_FOUND = "SMQ-CP-001"
-    RELEASE_NOT_FOUND = "SMQ-CP-002"
     # datasource registration / probing
     DATASOURCE_CONNECTION_FAILED = "SMQ-DS-001"
     DATASOURCE_AUTH_FAILED = "SMQ-DS-002"
@@ -66,6 +65,20 @@ class ErrorCode(StrEnum):
     SEMANTIC_CONFLICT = "SMQ-SEM-002"
     SEMANTIC_IMPORT_INVALID = "SMQ-SEM-003"
     SEMANTIC_VALIDATION_FAILED = "SMQ-SEM-004"
+    # releases / activation
+    RELEASE_NOT_FOUND = "SMQ-REL-001"
+    RELEASE_STATE_INVALID = "SMQ-REL-002"
+    RELEASE_GATE_FAILED = "SMQ-REL-003"
+    RELEASE_ACTIVATION_CONFLICT = "SMQ-REL-004"
+    RELEASE_NOT_ACTIVE = "SMQ-REL-005"
+    RELEASE_IMMUTABLE = "SMQ-REL-006"
+    # quota policies
+    QUOTA_NOT_FOUND = "SMQ-QTA-001"
+    QUOTA_CONFLICT = "SMQ-QTA-002"
+    # agent configuration / prompt versions
+    AGENT_NOT_FOUND = "SMQ-AGT-001"
+    AGENT_CONFLICT = "SMQ-AGT-002"
+    AGENT_IMMUTABLE = "SMQ-AGT-003"
 
 
 class AppError(Exception):
@@ -201,6 +214,72 @@ class SemanticValidationError(AppError):
     code = ErrorCode.SEMANTIC_VALIDATION_FAILED
     http_status = status.HTTP_422_UNPROCESSABLE_CONTENT
     default_message = "Semantic validation failed"
+
+
+class ReleaseNotFoundError(AppError):
+    code = ErrorCode.RELEASE_NOT_FOUND
+    http_status = status.HTTP_404_NOT_FOUND
+    default_message = "Release not found"
+
+
+class ReleaseStateError(AppError):
+    code = ErrorCode.RELEASE_STATE_INVALID
+    http_status = status.HTTP_409_CONFLICT
+    default_message = "Release state does not allow this operation"
+
+
+class ReleaseGateError(AppError):
+    code = ErrorCode.RELEASE_GATE_FAILED
+    http_status = status.HTTP_422_UNPROCESSABLE_CONTENT
+    default_message = "Release gate check failed"
+
+
+class ReleaseActivationConflictError(AppError):
+    code = ErrorCode.RELEASE_ACTIVATION_CONFLICT
+    http_status = status.HTTP_409_CONFLICT
+    default_message = "Release activation conflict"
+
+
+class ReleaseNotActiveError(AppError):
+    code = ErrorCode.RELEASE_NOT_ACTIVE
+    http_status = status.HTTP_404_NOT_FOUND
+    default_message = "No active release for target"
+
+
+class ReleaseImmutableError(AppError):
+    code = ErrorCode.RELEASE_IMMUTABLE
+    http_status = status.HTTP_409_CONFLICT
+    default_message = "Published release is immutable"
+
+
+class QuotaNotFoundError(AppError):
+    code = ErrorCode.QUOTA_NOT_FOUND
+    http_status = status.HTTP_404_NOT_FOUND
+    default_message = "Quota policy not found"
+
+
+class QuotaConflictError(AppError):
+    code = ErrorCode.QUOTA_CONFLICT
+    http_status = status.HTTP_409_CONFLICT
+    default_message = "Quota policy conflict"
+
+
+class AgentNotFoundError(AppError):
+    code = ErrorCode.AGENT_NOT_FOUND
+    http_status = status.HTTP_404_NOT_FOUND
+    default_message = "Agent or prompt resource not found"
+
+
+class AgentConflictError(AppError):
+    code = ErrorCode.AGENT_CONFLICT
+    http_status = status.HTTP_409_CONFLICT
+    default_message = "Agent or prompt version conflict"
+
+
+class AgentImmutableError(AppError):
+    code = ErrorCode.AGENT_IMMUTABLE
+    http_status = status.HTTP_409_CONFLICT
+    default_message = "Published agent or prompt version is immutable"
 
 
 class PermissionCacheUnavailableError(ServiceUnavailableError):

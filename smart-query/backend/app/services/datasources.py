@@ -169,6 +169,11 @@ async def _probe(target: DatasourceTarget, settings: Settings) -> ProbeResult:
         await adapter.close()
 
 
+async def probe_datasource(datasource: Datasource, settings: Settings) -> ProbeResult:
+    """Run a read-only probe without persisting status (publish gating)."""
+    return await _probe(_target_of(datasource), settings)
+
+
 async def test_datasource(
     session: AsyncSession,
     datasource: Datasource,

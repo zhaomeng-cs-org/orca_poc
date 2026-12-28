@@ -1,6 +1,6 @@
 # 智能问数 Smart Query · M1
 
-M0 交付**可运行、可迁移、可鉴权**的工程骨架；M1 在此基础上补充数据源注册/只读探活与语义层（模型/表/列/指标/同义词）：两个独立 FastAPI 服务、七版 Alembic 迁移（含权限码归一化、数据源结构化、语义层字段整改三次数据迁移）、JWT + RBAC 全链路、权限指纹缓存、refresh token 轮换与吊销、pytest 端到端用例，以及可构建的 Vue 3 + TS 前端空壳。发布/激活、Agent 与 SQL 执行仍留待后续里程碑。
+M0 交付**可运行、可迁移、可鉴权**的工程骨架；M1 在此基础上补充数据源注册/只读探活、语义层（模型/表/列/指标/同义词）以及发布快照/激活/回滚、配额策略、审计查询与 Agent/提示词版本管理：两个独立 FastAPI 服务、八版 Alembic 迁移（含权限码归一化、数据源结构化、语义层字段整改与发布/配额整改等数据迁移）、JWT + RBAC 全链路、权限指纹缓存、refresh token 轮换与吊销、pytest 端到端用例，以及可构建的 Vue 3 + TS 前端空壳。Agent 运行时、SQL 执行与配额计量仍留待后续里程碑。
 
 > 本轮修订落实了架构侧确认的 5 项契约变更：统一响应/错误信封、扁平权限接口、`resource:action` 权限码、租户仅在登录时解析、access 30min / refresh 8h 与 refresh 轮换吊销。契约细节见 §6。
 
@@ -31,7 +31,7 @@ smart-query/
 │   ├── alembic.ini
 │   ├── alembic/
 │   │   ├── env.py           # 异步 Alembic，SMQ_DATABASE_URL 注入
-│   │   └── versions/        # 0001–0007：RBAC、语义层、会话审计、权限码归一化、username、数据源、语义层整改
+│   │   └── versions/        # 0001–0008：RBAC、语义层、会话审计、权限码归一化、username、数据源、语义层整改、发布/配额/审计/Agent 版本
 │   ├── app/
 │   │   ├── core/            # config / db / redis / security / rbac / errors / contracts / logging / bootstrap / app_factory
 │   │   ├── models/          # base(mixins) / rbac / semantic / query
@@ -119,7 +119,7 @@ curl -s http://127.0.0.1:8001/api/v1/admin/auth/me/permissions \
 - `cp_*`：控制面（RBAC / 语义层 / 指标 / 发布 / 配额策略）；
 - `dp_*`：数据面（会话 / 轮次 / SQL / 反馈 / 审计 / 配额用量）。
 
-七版迁移，均支持 `upgrade` / `downgrade` 重放（空库 `upgrade head → downgrade base → upgrade head` 已验证）：
+八版迁移，均支持 `upgrade` / `downgrade` 重放（空库 `upgrade head → downgrade base → upgrade head` 已验证）：
 
 | 版本 | 内容 |
 | --- | --- |
@@ -130,6 +130,7 @@ curl -s http://127.0.0.1:8001/api/v1/admin/auth/me/permissions \
 | `0005_user_username` | 新增 `cp_user.username`（NOT NULL），回填 `username = email`，建 `(tenant_id, username)` 唯一约束；保留 `(tenant_id, email)` 唯一约束 |
 | `0006_datasource_registration` | 将 `cp_datasource` 从 `type/config` JSON 迁移为结构化列（`code/dialect/host/port/database_name/schema_name/username/readonly_probe_json/last_tested_at/description/verification_status`），`secret_ref` 收紧为 NOT NULL，加 `(tenant_id, code)` 唯一与 `dialect/status/verification_status` CHECK，删除旧列 |
 | `0007_semantic_layer_m1` | 语义层字段整改：model 补 `dialect/schema_name`；table/column/metric 重命名并补齐 grain、可见性、语义类型、PII、owner、calibre、format 等；新增 `cp_metric_dimension`；同义词唯一键改为 `(target_type, target_id, term)` |
+| `0008_release_quota_audit_agent` | `cp_release` 整改为快照/哈希/整数版本（`snapshot/snapshot_hash/published_at/published_by` + semantic/agent/prompt 版本）；新增 `cp_release_activation` 与单当前部分唯一索引；`cp_quota_policy` 改为 subject 策略（`subject_type/subject_key/period` + rows/runtime/LLM 上限）；`dp_audit_query_log` 加 `status`；`cp_agent_config` 加按 name 单调版本 |
 
 `0004` 的行为（已在带旧数据的库上验证）：
 
@@ -144,7 +145,7 @@ curl -s http://127.0.0.1:8001/api/v1/admin/auth/me/permissions \
 - 除 `cp_tenant` 外**所有表都带 `tenant_id`**（FK → `cp_tenant.id`，ON DELETE CASCADE，带索引）。
 - 主键统一 UUID（应用侧 `uuid4`），`created_at` / `updated_at` 均有 `server_default now()`；关联表 `cp_user_role` / `cp_role_permission` 单独建表。
 - 命名约定统一（`pk_/fk_/uq_/ix_`），保证 autogenerate 无噪声；`alembic check` 输出 `No new upgrade operations detected.`
-- `cp_release` 是**不可变快照**：`release_id`（UUID, unique）是对外唯一句柄，`content` JSONB 冻结发布内容，重新发布产生新行；数据面只按 `release_id` 读取。M0 不建发布 target 表，target/激活结构由 M1 的 `cp_release_activation` 承担。
+- `cp_release` 是**不可变快照**：`release_id`（UUID, unique）是对外唯一句柄，`snapshot` JSONB 冻结发布内容，`snapshot_hash` 是规范化 JSON 的 SHA-256；发布后行不再变更，重新发布产生新的租户内单调版本。`cp_release_activation` 记录 target 级生效关系，`(tenant_id,target_type,target_key) WHERE is_current` 部分唯一索引保证每 target 仅一个当前版本；回滚只写 activation，不改 release 状态。
 - `release_id`、`sql_hash`、`dp_quota_usage(tenant_id, policy_id, period_start)` 等均建了唯一索引。
 
 常用命令：
@@ -218,7 +219,6 @@ make migrate-check    # alembic check（模型与迁移零差异）
 | `SMQ-RBAC-001` | 缺少权限（`details.required_permission`） | 403 | 两服务 |
 | `SMQ-RBAC-002` | 严格模式下权限缓存不可用 | 503 | 两服务 |
 | `SMQ-CP-001` | 数据源不存在 | 404 | admin-svc |
-| `SMQ-CP-002` | 发布快照不存在（M1 预留） | 404 | admin-svc |
 | `SMQ-DS-001` | 数据源连接失败 | 502 | admin-svc |
 | `SMQ-DS-002` | 数据源认证失败 | 502 | admin-svc |
 | `SMQ-DS-003` | 数据源操作超时 | 502 | admin-svc |
@@ -228,7 +228,18 @@ make migrate-check    # alembic check（模型与迁移零差异）
 | `SMQ-SEM-001` | 语义模型/表/列/指标/同义词不存在 | 404 | admin-svc |
 | `SMQ-SEM-002` | 语义层唯一约束冲突 | 409 | admin-svc |
 | `SMQ-SEM-003` | YAML/CSV 导入被整单拒绝 | 422 | admin-svc |
-| `SMQ-SEM-004` | 发布门禁校验失败 | 422 | admin-svc |
+| `SMQ-SEM-004` | validate 接口发现语义错误 | 422 | admin-svc |
+| `SMQ-REL-001` | 发布不存在 | 404 | admin-svc |
+| `SMQ-REL-002` | 发布状态不允许该操作（非 draft/published） | 409 | admin-svc |
+| `SMQ-REL-003` | 发布门禁失败，`details.errors[]` 含全部 gate 1–5 | 422 | admin-svc |
+| `SMQ-REL-004` | 同一 target 当前 activation 并发冲突 | 409 | admin-svc |
+| `SMQ-REL-005` | target 没有当前生效发布 | 404 | admin-svc |
+| `SMQ-REL-006` | 已发布 release 不可修改/删除 | 409 | admin-svc |
+| `SMQ-QTA-001` | 配额策略或 subject 不存在 | 404 | admin-svc |
+| `SMQ-QTA-002` | 同 subject + period 配额重复 | 409 | admin-svc |
+| `SMQ-AGT-001` | Agent/提示词版本不存在 | 404 | admin-svc |
+| `SMQ-AGT-002` | Agent/提示词版本唯一冲突 | 409 | admin-svc |
+| `SMQ-AGT-003` | 已发布 Agent/提示词版本不可修改/删除 | 409 | admin-svc |
 
 前端 `src/api/client.ts` 解析同一信封并暴露 `code / traceId / details / fieldErrors`。
 
@@ -397,16 +408,73 @@ JSON 传输（文件原文不做改写）：
 
 `0007` 不重建既有表、不删除既有数据：`cp_semantic_table/column/metric` 的 0002 列通过 `RENAME COLUMN` 映射到 M1 字段，并回填 `semantic_type`（由 `is_dimension/is_measure` 推导）与 model `dialect`（取 datasource）。`config`、`physical_schema`、`is_dimension/is_measure`、metric `description/metric_type/format/unit` 作为兼容列保留；新增 `cp_metric_dimension`。降级回到 0006 时恢复 0002 列名，行数据保持。
 
+### 8.4 发布快照、门禁、激活与回滚（M1 第三块）
+
+权限点：`release:read|publish|rollback`。`tenant_id` 一律取 Principal。
+
+| 方法 | 路径 | 权限 | 说明 |
+| --- | --- | --- | --- |
+| `GET/POST` | `/api/v1/admin/releases` | `release:read` / `publish` | 列表（`status/limit/offset`）/ 创建 draft；创建时生成快照与 hash |
+| `GET/PATCH/DELETE` | `/api/v1/admin/releases/{id}` | `release:read` / `publish` | 详情 / 改描述（仅 draft） / 删除（仅 draft） |
+| `POST` | `/api/v1/admin/releases/{id}/publish` | `release:publish` | 跑门禁后发布并激活 target（默认 tenant） |
+| `POST` | `/api/v1/admin/releases/{id}/rollback` | `release:rollback` | 按 target 回滚到更早的 published 版本 |
+| `GET` | `/api/v1/admin/releases/active?target_type=&target_key=` | `release:read` | 当前生效 activation |
+
+- **快照形状固定**：`{datasources[],tables[],columns[],metrics[],synonyms[],access_policy{row_filters[],column_masks[]}}`。创建请求可带可选 `model_ids[]` 限定纳入的语义模型（测试隔离用），不改变形状；不传则纳入租户全部模型。快照不包含 `secret_ref`/密码。
+- **hash**：`json.dumps(snapshot, sort_keys=True, separators=(",", ":"), ensure_ascii=False)` 后 SHA-256；同一快照的对象键顺序变化不影响 hash（测试覆盖）。
+- **版本**：draft 创建时在 `pg_advisory_xact_lock(hashtextextended(tenant,0))` 下取 `max(version)+1`，并有 `(tenant_id, version)` 唯一约束兜底；并发创建不冲突（测试覆盖）。`semantic_version` 取纳入模型的最大 version，`agent_version`/`prompt_version` 取当前 `active` 版本（无则 0）。
+- **发布门禁（一次返回全部错误）**：复用 `validate_model()`，不重复实现。`errors[]` 每项为 `{resource_type,identifier,rule,message}`，`rule` 为 `gate_1..gate_5`；失败统一 `422 SMQ-REL-003`。
+  1. `gate_1`：`metric.expression_sql` 引用的 table/column 必须存在且 `is_visible`（时间列/维度/主键引用也归入此类）。
+  2. `gate_2`：快照内 datasource 只读探针必须通过；未验证的 Doris 允许跳过并以 mock 结果继续，返回 `warnings[]` 标明 `verification_status`。
+  3. `gate_3`：`pii_level >= L1` 的列必须有 `mask_rule`。
+  4. `gate_4`：指标必须有 `owner_id` 与 `calibre_note`。
+  5. `gate_5`：activation target 合法（user 必须是本租户用户、group 必须是本租户角色、tenant key 必须是当前租户），并由部分唯一索引保证每 target 仅一个 current；并发插入冲突映射 `409 SMQ-REL-004`。
+- **激活**：发布时旧 current 置 `is_current=false` 并回填 `superseded_by`，再插入新行；`(tenant_id,target_type,target_key) WHERE is_current` 部分唯一索引兜底。
+- **回滚**：只写新的 activation 指向该 target 历史中更早的 published 版本，release 行/状态/版本均不变；没有更早历史时该 target 进入 `skipped[]`（`no_earlier_published_release`），整个调用仍 200。成功后旧 activation 置 false 并回填 `superseded_by`。
+- **不可变**：published 后 PATCH/DELETE 返回 `409 SMQ-REL-006`；publish 只接受 draft（否则 `SMQ-REL-002`）。
+
+### 8.5 配额策略（M1 第三块）
+
+权限点：`quota:read|write`。`cp_quota_policy` 使用方案原生列：`subject_type(tenant|user|role)`、`subject_key`、`period(day|month)`、`max_queries`、`max_rows`、`max_runtime_ms`、`max_llm_tokens`、`is_active`，唯一键 `(tenant_id,subject_type,subject_key,period)`；legacy 的 `name/scope_*/max_tokens/max_cost/enabled/config` 在 0008 中被移除（未部署）。
+
+| 方法 | 路径 | 权限 | 说明 |
+| --- | --- | --- | --- |
+| `GET/POST` | `/api/v1/admin/quota-policies` | `quota:read` / `write` | `subject_type` 过滤、分页 |
+| `GET/PATCH/DELETE` | `/api/v1/admin/quota-policies/{id}` | `quota:read` / `write` | 详情/更新/删除 |
+| `GET` | `/api/v1/admin/quota-policies/effective?user_id=&role_keys=&period=` | `quota:read` | 解析生效值及来源 |
+
+优先级：**user 覆盖 > role 覆盖 > tenant 默认**；多个 role 对同一字段取最严格（最小值）。`source` 逐字段返回 `user:<id>` / `role:<code>` / `tenant:<id>` / `none`。`user_id` 未显式传 `role_keys` 时自动读取该用户角色。subject 必须属于当前租户（tenant 可传 id 或 code，落库统一为 id 字符串）；重复 subject+period 返回 `409 SMQ-QTA-002`。本块不做计量。
+
+### 8.6 审计查询（M1 第三块）
+
+权限点：`audit:read`。`GET /api/v1/admin/audit/queries` 只读查询 `dp_audit_query_log`，支持 `user_id/status/started_at/ended_at/limit/offset`；按 `occurred_at DESC, id` 稳定分页。0008 为日志增加 `status`（默认 `success`）并建 `(tenant_id,occurred_at)` 索引。管理 API **不写审计**。
+
+### 8.7 Agent / 提示词版本（M1 第三块）
+
+权限点：`agent:read|write|publish`。
+
+| 方法 | 路径 | 权限 | 说明 |
+| --- | --- | --- | --- |
+| `GET/POST` | `/api/v1/admin/agents` | `agent:read` / `write` | 列表（`name/status`）/ 创建新版本（同名自动 `max+1`，draft） |
+| `GET/PATCH/DELETE` | `/api/v1/admin/agents/{id}` | `agent:read` / `write` | draft 可改/删；published 拒绝 |
+| `POST` | `/api/v1/admin/agents/{id}/publish` | `agent:publish` | draft→active，旧 active→archived |
+| `GET/POST` | `/api/v1/admin/prompt-templates` | `agent:read` / `write` | 列表（`code/status`）/ 创建新版本（同 code 自动 `max+1`） |
+| `GET/PATCH/DELETE` | `/api/v1/admin/prompt-templates/{id}` | `agent:read` / `write` | draft 可改/删 |
+| `POST` | `/api/v1/admin/prompt-templates/{id}/publish` | `agent:publish` | draft→active，旧 active→archived |
+
+版本分配在 `pg_advisory_xact_lock` + `max(version)+1` 下完成，`(tenant_id,name,version)` / `(tenant_id,code,version)` 唯一兜底。active/archived 版本不可修改/删除（`409 SMQ-AGT-003`）。`status` 统一为 `draft|active|archived`；release 的 `agent_version`/`prompt_version` 取当前 active 的最大 version。
+
+
 ## 9. 测试
 
 ```bash
 make test
 ```
 
-- `pytest` + `pytest-asyncio` + `httpx.AsyncClient` + `asgi-lifespan`，真实走 ASGI 与 PostgreSQL/Redis；共 **80 条**。
+- `pytest` + `pytest-asyncio` + `httpx.AsyncClient` + `asgi-lifespan`，真实走 ASGI 与 PostgreSQL/Redis；共 **91 条**。
 - 会话开始时 DROP/CREATE 独立测试库 `smq_test`，执行 `alembic upgrade head`，并 flush Redis DB 15 —— 可重复运行。`tests/test_migration_0004.py` 另建临时库，在 0003 上灌入旧权限/角色/用户数据后升级到 head，断言旧授权直接映射为新码、无重复 link、孤立码被删。
 - 验证环境：Podman（`postgres:16-alpine`、`redis:7`），与 compose 文件、`.env.example` 的端口/账号一致。
-- 覆盖（共 80 条）：
+- 覆盖（共 91 条）：
   - 登录成功（字段集合/1800 秒/用户与租户）、密码错误、未知租户、显式/默认 tenant_code；
   - 缺 token / 坏 token / 无权限 403、授权 200（并断言权限目录恰为 26 个新码、无 `cp:/dp:` 残留）；
   - `/me` 与扁平 `/me/permissions`（permissions/roles/perm_fingerprint）；请求头无法切换租户；
@@ -425,6 +493,9 @@ make test
   - 语义 CRUD/RBAC：401/403、模型/表/列/指标/同义词生命周期、唯一冲突 409、publish/approve 权限门禁；
   - 导入：YAML 与含 BOM 的 CSV dry_run 差异、真实应用、二次导入幂等、坏 YAML/缺列头/逗号列表整单拒绝且零写入；
   - validate：表达式引用缺失/不可见表、PII 缺 mask、指标缺 owner/calibre、dialect 不一致；graph：metric_dimension + 表达式引用聚合到表/列。
+  - 发布：五类 gate 同一次调用全部返回（`details.errors[].rule` 含 gate_1–gate_5、每项含 resource_type/identifier/message，且不泄露凭据）、全通过发布、未验证 Doris 仅 warning、快照形状与 canonical SHA-256 复算一致、published 后 PATCH/DELETE 409、并发 draft 版本不冲突；
+  - 激活：发布切换旧 activation（`is_current=false` + `superseded_by`）、active 查询、按 target 回滚到更早 published、无更早历史时 skipped、回滚不新增 release 版本、部分唯一索引冲突；配额：tenant/role/user 优先级与来源、跨 role 最严格合并、更新/删除回退、重复 409；审计：用户/状态/时间窗过滤、稳定分页、只读不新增行；Agent/提示词：同名连续版本、发布归档旧 active、published 不可改删、release 引用 active 版本；
+  - 0008 带旧数据迁移：release content/checksum/created_by 重命名并保留快照、quota 旧列映射到 subject/caps、agent 补 version、audit 补 status、activation 部分唯一索引；降级恢复 0007 列名后再次升级，`alembic check` 通过。
 - 依赖 compose 中的 PostgreSQL（5433）与 Redis（6380）；默认使用测试库 `smq_test` 与 Redis DB 15，可用 `SMQ_TEST_DATABASE_URL` / `SMQ_TEST_REDIS_URL` 覆盖（会话开始会 DROP/CREATE 测试库，切勿指向真实库）。
 
 ## 10. 依赖版本
@@ -451,7 +522,9 @@ make typecheck   # mypy(strict, app/tests/alembic env) + vue-tsc --noEmit
 - Redis 仅用于权限指纹缓存与 refresh 吊销表；分布式锁/限流（Redis 定位）在 M1/M2 接入，M0 不预置业务逻辑。
 - 前端仅空壳：登录页 + 概览页 + 404；静默刷新逻辑已在 store 中实现，统一请求拦截器随 M1 业务页面落地。
 - 语义导入当前接受 JSON 传输（`content` / `tables` / `columns` / `metrics` 字符串），未实现 multipart 文件上传；架构侧样例字段与内容格式保持不变。
-- 语义层 M1 只提供管理面 CRUD/校验/血缘图；发布快照与生效（`cp_release`）在第三块实现，`validate_model()` 已作为唯一门禁函数预留。
+- 语义层与发布已提供管理面 CRUD/校验/血缘图/快照/激活/回滚；发布门禁复用 `validate_model()`。数据面按 `release_id` 读取快照仍属 M2。
+- 配额本块只提供策略 CRUD 与生效值解析，不做实际计量/拦截（`dp_quota_usage` 已存在，接入在 M3）。
+- 审计本块只提供只读查询；管理面不写审计，查询审计写入随数据面 SQL 执行落地。
 - Doris 仅 mock 验证，目标版本 2.1；M3 部署前必须完成 §7.3 的五项真实实例 smoke，通过前 `verification_status` 保持 `unverified`。
 - 用户禁用 / 角色变更目前没有管理接口（M1），失效依赖调用 `invalidate_permissions()`；access token 30 分钟内仍可能命中缓存，显式失效后立即生效。
 - M0 未接入 LiteLLM / AgentScope / Temporal / RocketMQ；业务代码中禁止任何厂商 SDK。
@@ -459,6 +532,6 @@ make typecheck   # mypy(strict, app/tests/alembic env) + vue-tsc --noEmit
 ## 13. 里程碑
 
 - **M0**：骨架、双服务、七版迁移、JWT + RBAC + 权限指纹、refresh 轮换吊销、测试、compose、前端空壳。
-- **M1**：数据源注册 CRUD + PG/Doris 适配器 + 只读探活（第一块）；语义层 / 指标 CRUD + YAML/CSV 导入 + validate + graph（第二块，本次）；发布快照生成、角色/用户管理留待第三块。
-- **M2**：Agent + SSE + 发布生效、Temporal / RocketMQ 编排。
-- **M3**：SQL 安全与执行、配额与审计闭环。
+- **M1**：数据源注册 CRUD + PG/Doris 适配器 + 只读探活（第一块）；语义层 / 指标 CRUD + YAML/CSV 导入 + validate + graph（第二块）；发布快照/门禁/激活/回滚、配额策略与生效值、审计查询、Agent/提示词版本（第三块，本次）；角色/用户管理留待后续。
+- **M2**：Agent 运行时 + SSE + 数据面按 release 生效、Temporal / RocketMQ 编排。
+- **M3**：SQL 安全与执行、配额计量与审计闭环。
