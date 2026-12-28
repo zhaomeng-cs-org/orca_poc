@@ -79,6 +79,9 @@ class Settings(BaseSettings):
     # Whole-turn orchestration budget (all roles, including SQL retries).
     turn_llm_max_calls: int = 3
     turn_llm_timeout_seconds: float = 25.0
+    # Only the table rule asks the format role for a chart suggestion; the
+    # deterministic rule still validates every suggestion.
+    turn_chart_llm_suggestion: bool = True
     # LiteLLM proxy/route credentials. Model names are role aliases resolved by
     # deploy/litellm-config.yaml; app code never names a concrete model id.
     litellm_api_base: str | None = None
