@@ -16,6 +16,7 @@ dependencies = [
     "sqlalchemy[asyncio]==2.0.59",
     "structlog==25.5.0",
     "uvicorn[standard]==0.58.0",
+    "aiomysql==0.3.2",
 ]
 
 [dependency-groups]
@@ -79,6 +80,10 @@ exclude = ["^alembic/versions/", "^\\.venv/"]
 
 [[tool.mypy.overrides]]
 module = ["asyncpg", "asyncpg.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["aiomysql", "aiomysql.*", "pymysql", "pymysql.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]

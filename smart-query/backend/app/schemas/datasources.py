@@ -1,0 +1,114 @@
+"""Datasource registration contracts (no credential material in any model)."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+Dialect = Literal["pg", "doris"]
+DatasourceStatus = Literal["unknown", "ok", "failed"]
+
+CODE_PATTERN = r"^[a-z][a-z0-9_-]{1,63}$"
+
+
+class _ConnectionFields(BaseModel):
+    """Shared connection coordinates; credentials are referenced, never inline."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    dialect: Dialect = Field(description="pg 或 doris")
+    host: str = Field(min_length=1, max_length=255)
+    port: int = Field(ge=1, le=65535)
+    database_name: str = Field(min_length=1, max_length=128)
+    schema_name: str | None = Field(default=None, max_length=128)
+    username: str = Field(min_length=1, max_length=128)
+    secret_ref: str = Field(
+        min_length=1,
+        max_length=255,
+        description="secret 引用（env:VAR 或 k8s-file:/path），绝不接受明文密码",
+        examples=["env:SMQ_DATASOURCE_MAIN"],
+    )
+
+
+class DatasourceCreate(_ConnectionFields):
+    code: str = Field(pattern=CODE_PATTERN, description="租户内唯一的数据源代码")
+    name: str = Field(min_length=1, max_length=128)
+    description: str | None = Field(default=None, max_length=512)
+
+
+class DatasourceUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code: str | None = Field(default=None, pattern=CODE_PATTERN)
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    dialect: Dialect | None = None
+    host: str | None = Field(default=None, min_length=1, max_length=255)
+    port: int | None = Field(default=None, ge=1, le=65535)
+    database_name: str | None = Field(default=None, min_length=1, max_length=128)
+    schema_name: str | None = Field(default=None, max_length=128)
+    username: str | None = Field(default=None, min_length=1, max_length=128)
+    secret_ref: str | None = Field(default=None, min_length=1, max_length=255)
+    description: str | None = Field(default=None, max_length=512)
+
+
+class DatasourceTestRequest(_ConnectionFields):
+    """Ad-hoc connectivity probe for config that has not been saved yet."""
+
+
+class DatasourceRead(BaseModel):
+    """API representation; deliberately has no password/credential field."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    code: str
+    name: str
+    dialect: Dialect
+    host: str
+    port: int
+    database_name: str
+    schema_name: str | None
+    username: str
+    secret_ref: str | None
+    readonly_probe_json: dict[str, Any] | None
+    status: DatasourceStatus
+    last_tested_at: datetime | None
+    description: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class DatasourceList(BaseModel):
+    items: list[DatasourceRead]
+    total: int
+    limit: int
+    offset: int
+
+
+class ProbeDetails(BaseModel):
+    select_ok: bool
+    write_rejected: bool
+    tx_readonly: bool
+
+
+class ProbeResponse(BaseModel):
+    ok: bool
+    latency_ms: float
+    server_version: str
+    probe: ProbeDetails
+
+
+__all__ = [
+    "DatasourceCreate",
+    "DatasourceList",
+    "DatasourceRead",
+    "DatasourceStatus",
+    "DatasourceTestRequest",
+    "DatasourceUpdate",
+    "Dialect",
+    "ProbeDetails",
+    "ProbeResponse",
+]
