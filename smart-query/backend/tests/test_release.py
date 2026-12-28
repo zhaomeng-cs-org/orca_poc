@@ -473,6 +473,36 @@ async def _current_activation_count(
     return len(rows)
 
 
+def _inject_commit_integrity_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[bool]:
+    """Fail the next commit that carries an activation, like a unique race.
+
+    The flush path is covered by the DB-level tests; this reaches the commit
+    branch of ``_commit_activation`` without a real concurrent writer. Other
+    commits (helpers, audit) pass through untouched.
+    """
+    from app.models.semantic import ReleaseActivation
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    original_commit = AsyncSession.commit
+    fired = [False]
+
+    async def commit_raises_once(self: AsyncSession) -> None:
+        carries_activation = any(
+            isinstance(obj, ReleaseActivation) for obj in self.identity_map.values()
+        )
+        if carries_activation and not fired[0]:
+            fired[0] = True
+            raise IntegrityError(
+                "INSERT INTO cp_release_activation", {}, Exception("simulated unique race")
+            )
+        await original_commit(self)
+
+    monkeypatch.setattr(AsyncSession, "commit", commit_raises_once)
+    return fired
+
+
 async def test_concurrent_publish_same_target_never_returns_500(
     admin_client: AsyncClient,
     admin_app: FastAPI,
@@ -661,3 +691,85 @@ async def test_concurrent_rollback_same_target_never_returns_500(
         # Re-read at conflict time: the winner already rolled back.
         assert conflict_on["current_release_id"] == old_release["release_id"]
         assert await _current_activation_count(admin_app, tenant_id, "tenant", tenant_id) == 1
+
+
+async def test_publish_commit_integrity_error_maps_to_409(
+    admin_client: AsyncClient,
+    admin_app: FastAPI,
+    admin_token: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A commit-time IntegrityError on publish becomes 409, never a 500."""
+    headers = auth_header(admin_token)
+    me = await _me(admin_client, headers)
+    tenant_id = me["tenant"]["id"]
+    user_id = await create_user(
+        admin_app,
+        email=f"commit_{uuid.uuid4().hex[:8]}@example.com",
+        password="Passw0rd!",
+    )
+    target_key = str(user_id)
+    release = await _create_release(admin_client, headers, [])
+
+    fired = _inject_commit_integrity_error(monkeypatch)
+    response = await admin_client.post(
+        f"/api/v1/admin/releases/{release['id']}/publish",
+        json={"target_type": "user", "target_key": target_key},
+        headers=headers,
+    )
+
+    assert fired[0], "the injected commit failure never reached the activation commit"
+    assert response.status_code == 409, response.text
+    error = response.json()["error"]
+    assert error["code"] == "SMQ-REL-004"
+    assert error["details"]["suggested_action"].strip()
+    conflict_on = error["details"]["conflict_on"]
+    assert conflict_on["target_type"] == "user"
+    assert conflict_on["target_key"] == target_key
+    assert conflict_on["release_id"] == release["release_id"]
+    # The insert was rolled back, so the re-read finds no current activation.
+    assert conflict_on["current_release_id"] is None
+    # Nothing from the failed publish leaked: still draft, no activation.
+    stored = await admin_client.get(f"/api/v1/admin/releases/{release['id']}", headers=headers)
+    assert stored.status_code == 200, stored.text
+    assert stored.json()["status"] == "draft"
+    assert await _current_activation_count(admin_app, tenant_id, "user", target_key) == 0
+
+
+async def test_rollback_commit_integrity_error_maps_to_409(
+    admin_client: AsyncClient,
+    admin_app: FastAPI,
+    admin_token: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A commit-time IntegrityError on rollback becomes 409 and changes nothing."""
+    headers = auth_header(admin_token)
+    me = await _me(admin_client, headers)
+    tenant_id = me["tenant"]["id"]
+    old_release = await _create_release(admin_client, headers, [])
+    current_release = await _create_release(admin_client, headers, [])
+    for release in (old_release, current_release):
+        published = await admin_client.post(
+            f"/api/v1/admin/releases/{release['id']}/publish", json={}, headers=headers
+        )
+        assert published.status_code == 200, published.text
+
+    fired = _inject_commit_integrity_error(monkeypatch)
+    response = await admin_client.post(
+        f"/api/v1/admin/releases/{current_release['id']}/rollback",
+        json={"targets": [{"target_type": "tenant", "target_key": tenant_id}]},
+        headers=headers,
+    )
+
+    assert fired[0], "the injected commit failure never reached the activation commit"
+    assert response.status_code == 409, response.text
+    error = response.json()["error"]
+    assert error["code"] == "SMQ-REL-004"
+    assert error["details"]["suggested_action"].strip()
+    conflict_on = error["details"]["conflict_on"]
+    assert conflict_on["target_type"] == "tenant"
+    assert conflict_on["target_key"] == tenant_id
+    assert conflict_on["release_id"] == old_release["release_id"]
+    # The rollback was rolled back: the target still points at the newer release.
+    assert conflict_on["current_release_id"] == current_release["release_id"]
+    assert await _current_activation_count(admin_app, tenant_id, "tenant", tenant_id) == 1
