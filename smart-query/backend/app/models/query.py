@@ -10,9 +10,11 @@ from typing import Any
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     Date,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     String,
@@ -29,19 +31,22 @@ from app.models.base import Base, TenantMixin, TimestampMixin, UUIDPrimaryKeyMix
 
 class QuotaPolicy(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
     __tablename__ = "cp_quota_policy"
-    __table_args__ = (UniqueConstraint("tenant_id", "name"),)
-
-    name: Mapped[str] = mapped_column(String(128), nullable=False)
-    scope_type: Mapped[str] = mapped_column(String(32), nullable=False, server_default="tenant")
-    scope_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
-    period: Mapped[str] = mapped_column(String(32), nullable=False, server_default="month")
-    max_queries: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    max_tokens: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    max_cost: Mapped[Decimal | None] = mapped_column(Numeric(18, 6), nullable=True)
-    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
-    config: Mapped[dict[str, Any]] = mapped_column(
-        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "subject_type", "subject_key", "period"),
+        CheckConstraint(
+            "subject_type IN ('tenant', 'user', 'role')", name="ck_cp_quota_policy_subject_type"
+        ),
+        CheckConstraint("period IN ('day', 'month')", name="ck_cp_quota_policy_period"),
     )
+
+    subject_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    subject_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    period: Mapped[str] = mapped_column(String(16), nullable=False, server_default="month")
+    max_queries: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_rows: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_runtime_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_llm_tokens: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
 
 
 class QuerySession(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
@@ -131,6 +136,7 @@ class AuditQueryLog(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
     """Append-only audit trail (never updated in place by application code)."""
 
     __tablename__ = "dp_audit_query_log"
+    __table_args__ = (Index("ix_dp_audit_query_log_tenant_occurred", "tenant_id", "occurred_at"),)
 
     user_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, ForeignKey("cp_user.id", ondelete="SET NULL"), nullable=True, index=True
@@ -138,6 +144,7 @@ class AuditQueryLog(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
     session_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
     turn_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
     action: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="success")
     resource_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
     resource_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     ip_address: Mapped[str | None] = mapped_column(String(64), nullable=True)

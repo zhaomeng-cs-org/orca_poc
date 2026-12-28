@@ -11,6 +11,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -235,7 +236,12 @@ class Synonym(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
 
 class AgentConfig(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
     __tablename__ = "cp_agent_config"
-    __table_args__ = (UniqueConstraint("tenant_id", "name"),)
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "name", "version"),
+        CheckConstraint(
+            "status IN ('draft', 'active', 'archived')", name="ck_cp_agent_config_status"
+        ),
+    )
 
     name: Mapped[str] = mapped_column(String(128), nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -251,12 +257,18 @@ class AgentConfig(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
     config: Mapped[dict[str, Any]] = mapped_column(
         JSONB, nullable=False, server_default=text("'{}'::jsonb")
     )
-    status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="active")
+    version: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
+    status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="draft")
 
 
 class PromptTemplate(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
     __tablename__ = "cp_prompt_template"
-    __table_args__ = (UniqueConstraint("tenant_id", "code", "version"),)
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "code", "version"),
+        CheckConstraint(
+            "status IN ('draft', 'active', 'archived')", name="ck_cp_prompt_template_status"
+        ),
+    )
 
     code: Mapped[str] = mapped_column(String(128), nullable=False)
     name: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -300,26 +312,71 @@ class EvalCase(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
 
 
 class Release(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
-    """Immutable published snapshot.
+    """Immutable semantic/agent snapshot.
 
-    ``release_id`` is the public, stable identifier that the data plane resolves;
-    ``content`` is the full frozen semantic/metric/prompt snapshot. Rows are
-    append-only: a new publish produces a new ``release_id``. Only ``status``
-    and ``released_at`` may change after insert.
+    ``release_id`` is the public handle the data plane resolves. Rows become
+    immutable once a draft is published: no endpoint may change ``version``,
+    ``snapshot`` or ``snapshot_hash``. A republish creates a new row/version.
     """
 
     __tablename__ = "cp_release"
-    __table_args__ = (UniqueConstraint("release_id"),)
+    __table_args__ = (
+        UniqueConstraint("release_id"),
+        UniqueConstraint("tenant_id", "version"),
+        CheckConstraint(
+            "status IN ('draft', 'published', 'archived')", name="ck_cp_release_status"
+        ),
+    )
 
     release_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, default=uuid.uuid4)
-    version: Mapped[str] = mapped_column(String(64), nullable=False)
-    status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="draft")
-    description: Mapped[str | None] = mapped_column(Text, nullable=True)
-    content: Mapped[dict[str, Any]] = mapped_column(
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    semantic_version: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    agent_version: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    prompt_version: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    snapshot: Mapped[dict[str, Any]] = mapped_column(
         JSONB, nullable=False, server_default=text("'{}'::jsonb")
     )
-    checksum: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    created_by: Mapped[uuid.UUID | None] = mapped_column(
+    snapshot_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="draft")
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    published_by: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, ForeignKey("cp_user.id", ondelete="SET NULL"), nullable=True
     )
-    released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ReleaseActivation(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
+    """One row per activation; ``is_current`` is unique per target."""
+
+    __tablename__ = "cp_release_activation"
+    __table_args__ = (
+        Index(
+            "uq_cp_release_activation_current",
+            "tenant_id",
+            "target_type",
+            "target_key",
+            unique=True,
+            postgresql_where=text("is_current"),
+        ),
+        CheckConstraint(
+            "target_type IN ('tenant', 'group', 'user')",
+            name="ck_cp_release_activation_target_type",
+        ),
+    )
+
+    release_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("cp_release.release_id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    target_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    target_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    is_current: Mapped[bool] = mapped_column(nullable=False, server_default=text("true"))
+    activated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )
+    activated_by: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("cp_user.id", ondelete="SET NULL"), nullable=True
+    )
+    reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    superseded_by: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("cp_release_activation.id", ondelete="SET NULL"), nullable=True
+    )
