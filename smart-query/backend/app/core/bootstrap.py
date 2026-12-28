@@ -48,19 +48,25 @@ async def seed_defaults(settings: Settings, session: AsyncSession) -> SeedSummar
     }
     created_permissions = 0
     for definition in DEFAULT_PERMISSIONS:
-        if definition.code in existing_permissions:
-            continue
-        permission = Permission(
-            tenant_id=tenant.id,
-            code=definition.code,
-            name=definition.name,
-            description=definition.description,
-            resource_type=definition.resource_type,
-            action=definition.action,
-        )
-        session.add(permission)
-        existing_permissions[definition.code] = permission
-        created_permissions += 1
+        permission = existing_permissions.get(definition.code)
+        if permission is None:
+            permission = Permission(
+                tenant_id=tenant.id,
+                code=definition.code,
+                name=definition.name,
+                description=definition.description,
+                resource_type=definition.resource_type,
+                action=definition.action,
+            )
+            session.add(permission)
+            existing_permissions[definition.code] = permission
+            created_permissions += 1
+        else:
+            # Idempotent upsert: keep metadata aligned with the catalogue.
+            permission.name = definition.name
+            permission.description = definition.description
+            permission.resource_type = definition.resource_type
+            permission.action = definition.action
     await session.flush()
 
     role = await session.scalar(

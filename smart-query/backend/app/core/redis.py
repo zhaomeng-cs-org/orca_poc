@@ -1,14 +1,19 @@
-"""Redis client and the permission-fingerprint cache.
+"""Redis client, permission-fingerprint cache and refresh-token revocation.
 
-Cache layout::
+Cache / revocation layout::
 
-    smq:permfp:{user_id} -> JSON PrincipalSnapshot (TTL, default 300s)
+    smq:permfp:{user_id}          -> JSON PrincipalSnapshot (TTL, default 300s)
+    smq:refresh:revoked:{jti}     -> "1" (TTL = remaining refresh lifetime)
+    smq:refresh:cutoff:{user_id}  -> unix ts (TTL = full refresh lifetime)
 
 The snapshot carries the permission fingerprint plus the data needed to
 authorize a request without touching PostgreSQL on the hot path. A change to
 RBAC (roles, permissions, user status) calls ``invalidate`` so the next request
-reloads — the token's ``perm_fp`` claim then no longer matches and the caller is
-forced to re-authenticate.
+reloads — the token's ``perm_fp`` claim then no longer matches and the client
+refreshes.
+
+Refresh tokens are revocable two ways: per-token (rotation, keyed by ``jti``)
+and per-user (password change / disable, via an issuance cutoff timestamp).
 """
 
 from __future__ import annotations
@@ -33,6 +38,7 @@ class PrincipalSnapshot(BaseModel):
     status: str
     perm_fp: str
     permissions: list[str]
+    roles: list[str]
 
 
 def create_redis(settings: Settings) -> Redis:
@@ -53,6 +59,42 @@ async def ping_redis(client: Redis, *, timeout_seconds: float) -> bool:
     except (RedisError, TimeoutError, OSError):
         return False
     return True
+
+
+class RefreshTokenStore:
+    """Revocation registry for refresh tokens (fails closed when Redis is down)."""
+
+    def __init__(self, client: Redis, settings: Settings) -> None:
+        self._client = client
+        self._prefix = f"{settings.redis_key_prefix}:refresh"
+        self._token_ttl_seconds = settings.refresh_token_ttl_hours * 3600
+
+    def _revoked_key(self, jti: str) -> str:
+        return f"{self._prefix}:revoked:{jti}"
+
+    def _cutoff_key(self, user_id: uuid.UUID) -> str:
+        return f"{self._prefix}:cutoff:{user_id}"
+
+    async def revoke(self, jti: str, remaining_seconds: int) -> None:
+        ttl = max(1, remaining_seconds)
+        await self._client.set(self._revoked_key(jti), "1", ex=ttl)
+
+    async def is_revoked(self, jti: str) -> bool:
+        return bool(await self._client.exists(self._revoked_key(jti)))
+
+    async def revoke_all_for_user(self, user_id: uuid.UUID) -> int:
+        """Invalidate every refresh token issued for the user so far."""
+        import time
+
+        cutoff = int(time.time())
+        await self._client.set(self._cutoff_key(user_id), str(cutoff), ex=self._token_ttl_seconds)
+        return cutoff
+
+    async def issued_before_cutoff(self, user_id: uuid.UUID, issued_at_ts: int) -> bool:
+        raw = await self._client.get(self._cutoff_key(user_id))
+        if raw is None:
+            return False
+        return issued_at_ts <= int(raw)
 
 
 class PermissionCache:
@@ -100,6 +142,7 @@ __all__ = [
     "PermissionCache",
     "PrincipalSnapshot",
     "RedisError",
+    "RefreshTokenStore",
     "create_redis",
     "ping_redis",
 ]
