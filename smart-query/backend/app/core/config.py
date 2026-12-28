@@ -59,7 +59,8 @@ class Settings(BaseSettings):
     jwt_secret: SecretStr = SecretStr("dev-only-secret-change-me-0123456789abcdef")
     jwt_algorithm: Literal["HS256"] = "HS256"
     jwt_issuer: str = "smq-admin"
-    access_token_ttl_minutes: int = 60
+    access_token_ttl_minutes: int = 30
+    refresh_token_ttl_hours: int = 8
     password_min_length: int = 8
 
     # -- bootstrap seed --------------------------------------------------

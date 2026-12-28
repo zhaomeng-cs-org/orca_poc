@@ -1,18 +1,24 @@
 """Unified error envelope, error-code catalogue and FastAPI handlers.
 
-Every failure leaves the process as::
+Every non-2xx response — from both admin-svc and query-svc — uses the same
+envelope::
 
-    {"error": {"code": "SMQ-AUTH-001", "message": "...", "details": {...}},
-     "request_id": "..."}
+    {"error": {"code": "SMQ-AUTH-006",
+               "message": "Permissions changed...",
+               "trace_id": "…",
+               "details": {"reason": "perm_changed"}}}
 
-``code`` is a stable, documented identifier clients can branch on; HTTP status
-is only a coarse signal.
+``code`` is a stable identifier clients branch on; ``trace_id`` equals the
+``X-Request-ID`` response header. Validation failures put structured entries in
+``details.field_errors`` (``field`` / ``message`` / ``type``) instead of leaking
+Pydantic's raw error objects.
 """
 
 from __future__ import annotations
 
+import uuid
 from enum import StrEnum
-from typing import Any
+from typing import Any, ClassVar
 
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
@@ -33,13 +39,15 @@ class ErrorCode(StrEnum):
     NOT_FOUND = "SMQ-COMMON-404"
     METHOD_NOT_ALLOWED = "SMQ-COMMON-405"
     SERVICE_UNAVAILABLE = "SMQ-COMMON-503"
-    # auth
+    # auth (token lifecycle)
     INVALID_CREDENTIALS = "SMQ-AUTH-001"
     TOKEN_MISSING = "SMQ-AUTH-002"
     TOKEN_INVALID = "SMQ-AUTH-003"
     TOKEN_EXPIRED = "SMQ-AUTH-004"
     PRINCIPAL_DISABLED = "SMQ-AUTH-005"
     PERMISSIONS_CHANGED = "SMQ-AUTH-006"
+    REFRESH_TOKEN_REVOKED = "SMQ-AUTH-007"
+    INVALID_REFRESH_TOKEN = "SMQ-AUTH-008"
     # rbac
     PERMISSION_DENIED = "SMQ-RBAC-001"
     PERMISSION_CACHE_UNAVAILABLE = "SMQ-RBAC-002"
@@ -54,6 +62,7 @@ class AppError(Exception):
     code: ErrorCode = ErrorCode.INTERNAL_ERROR
     http_status: int = status.HTTP_500_INTERNAL_SERVER_ERROR
     default_message: str = "Internal server error"
+    default_details: ClassVar[dict[str, Any]] = {}
 
     def __init__(
         self,
@@ -64,7 +73,7 @@ class AppError(Exception):
         http_status: int | None = None,
     ) -> None:
         self.message = message or self.default_message
-        self.details = details or {}
+        self.details = dict(details) if details is not None else dict(type(self).default_details)
         if code is not None:
             self.code = code
         if http_status is not None:
@@ -85,7 +94,18 @@ class InvalidTokenError(UnauthorizedError):
 
 class PermissionsChangedError(UnauthorizedError):
     code = ErrorCode.PERMISSIONS_CHANGED
-    default_message = "Permissions changed, please sign in again"
+    default_message = "Permissions changed, refresh the access token"
+    default_details: ClassVar[dict[str, Any]] = {"reason": "perm_changed"}
+
+
+class RefreshRevokedError(UnauthorizedError):
+    code = ErrorCode.REFRESH_TOKEN_REVOKED
+    default_message = "Refresh token has been revoked"
+
+
+class InvalidRefreshTokenError(UnauthorizedError):
+    code = ErrorCode.INVALID_REFRESH_TOKEN
+    default_message = "Invalid refresh token"
 
 
 class ForbiddenError(AppError):
@@ -116,19 +136,39 @@ class PermissionCacheUnavailableError(ServiceUnavailableError):
     default_message = "Permission cache unavailable and strict mode is enabled"
 
 
+def current_trace_id() -> str:
+    return request_id_ctx.get() or uuid.uuid4().hex
+
+
 def error_payload(
     *,
     code: ErrorCode,
     message: str,
     details: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "error": {"code": str(code), "message": message, "details": details or {}}
+    return {
+        "error": {
+            "code": str(code),
+            "message": message,
+            "trace_id": current_trace_id(),
+            "details": details or {},
+        }
     }
-    rid = request_id_ctx.get()
-    if rid:
-        payload["request_id"] = rid
-    return payload
+
+
+def _field_errors(exc: RequestValidationError) -> list[dict[str, str]]:
+    """Flatten Pydantic errors into ``{field, message, type}`` entries."""
+    result: list[dict[str, str]] = []
+    for error in exc.errors():
+        location = error.get("loc", ())
+        result.append(
+            {
+                "field": ".".join(str(part) for part in location),
+                "message": str(error.get("msg", "")),
+                "type": str(error.get("type", "")),
+            }
+        )
+    return result
 
 
 def install_exception_handlers(app: FastAPI) -> None:
@@ -146,11 +186,11 @@ def install_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(RequestValidationError)
     async def _validation_error_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
         return JSONResponse(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             content=error_payload(
                 code=ErrorCode.VALIDATION_FAILED,
                 message="Request validation failed",
-                details={"errors": exc.errors()},
+                details={"field_errors": _field_errors(exc)},
             ),
         )
 

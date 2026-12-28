@@ -1,7 +1,13 @@
 """Permission catalogue and permission-fingerprint helpers.
 
-The catalogue is the single source of truth for permission points used by the
-``require_permission("...")`` dependency and by the startup seed.
+Contract (architecture-approved): permission codes are ``resource:action`` with
+no ``cp:`` / ``dp:`` prefix. Actions are fixed to
+``read | write | publish | rollback | test | approve | run | export | self/all``.
+
+The catalogue below is the single source of truth for:
+* the startup seed (``app.core.bootstrap``),
+* the Alembic data migration ``0004`` (frozen copy, must be kept aligned),
+* the protected endpoints' ``require_permission(...)`` dependencies.
 """
 
 from __future__ import annotations
@@ -20,10 +26,13 @@ class PermissionDef:
     description: str
 
 
-def _p(code: str, name: str, description: str) -> PermissionDef:
-    parts = code.split(":")
-    resource_type = parts[1] if len(parts) > 1 else code
-    action = parts[-1] if len(parts) > 1 else "*"
+def _perm(
+    code: str,
+    name: str,
+    resource_type: str,
+    action: str,
+    description: str,
+) -> PermissionDef:
     return PermissionDef(
         code=code,
         name=name,
@@ -33,35 +42,36 @@ def _p(code: str, name: str, description: str) -> PermissionDef:
     )
 
 
-# Control-plane (``cp:``) points are consumed by admin-svc; data-plane
-# (``dp:``) points by query-svc. Both share the same dependency implementation.
 DEFAULT_PERMISSIONS: tuple[PermissionDef, ...] = (
-    _p("cp:tenant:read", "查看租户", "读取租户信息"),
-    _p("cp:tenant:write", "管理租户", "创建/修改租户"),
-    _p("cp:user:read", "查看用户", "读取用户列表与详情"),
-    _p("cp:user:write", "管理用户", "创建/修改用户"),
-    _p("cp:role:read", "查看角色", "读取角色与授权关系"),
-    _p("cp:role:write", "管理角色", "创建/修改角色与授权关系"),
-    _p("cp:permission:read", "查看权限点", "读取权限点目录"),
-    _p("cp:datasource:read", "查看数据源", "读取数据源配置（脱敏）"),
-    _p("cp:datasource:write", "管理数据源", "创建/修改数据源"),
-    _p("cp:semantic:read", "查看语义层", "读取语义模型/表/字段"),
-    _p("cp:semantic:write", "管理语义层", "创建/修改语义模型"),
-    _p("cp:metric:read", "查看指标", "读取指标定义"),
-    _p("cp:metric:write", "管理指标", "创建/修改指标"),
-    _p("cp:agent:read", "查看 Agent 配置", "读取 Agent 与提示词配置"),
-    _p("cp:agent:write", "管理 Agent 配置", "创建/修改 Agent 与提示词配置"),
-    _p("cp:release:read", "查看发布", "读取发布快照"),
-    _p("cp:release:publish", "发布", "创建不可变发布快照"),
-    _p("cp:eval:read", "查看评测", "读取评测集与用例"),
-    _p("cp:eval:write", "管理评测", "创建/修改评测集与用例"),
-    _p("cp:quota:read", "查看配额", "读取配额策略与用量"),
-    _p("cp:quota:write", "管理配额", "创建/修改配额策略"),
-    _p("cp:audit:read", "查看审计", "读取审计日志"),
-    _p("dp:query:read", "查询会话读取", "读取会话与轮次"),
-    _p("dp:query:execute", "执行问数", "发起问数请求"),
-    _p("dp:feedback:write", "提交反馈", "对问数结果提交反馈"),
+    _perm("semantic:read", "查看语义层", "semantic", "read", "读取语义模型/表/字段"),
+    _perm("semantic:write", "管理语义层", "semantic", "write", "创建/修改语义模型"),
+    _perm("semantic:publish", "发布语义层", "semantic", "publish", "发布语义层变更"),
+    _perm("metric:read", "查看指标", "metric", "read", "读取指标定义"),
+    _perm("metric:write", "管理指标", "metric", "write", "创建/修改指标"),
+    _perm("metric:approve", "审核指标", "metric", "approve", "审核通过指标定义"),
+    _perm("datasource:read", "查看数据源", "datasource", "read", "读取数据源配置（脱敏）"),
+    _perm("datasource:write", "管理数据源", "datasource", "write", "创建/修改数据源"),
+    _perm("datasource:test", "测试数据源", "datasource", "test", "测试数据源连通性"),
+    _perm("agent:read", "查看 Agent 配置", "agent", "read", "读取 Agent 与提示词配置"),
+    _perm("agent:write", "管理 Agent 配置", "agent", "write", "创建/修改 Agent 与提示词配置"),
+    _perm("agent:publish", "发布 Agent 配置", "agent", "publish", "发布 Agent 配置"),
+    _perm("release:read", "查看发布", "release", "read", "读取发布快照"),
+    _perm("release:publish", "发布", "release", "publish", "创建不可变发布快照"),
+    _perm("release:rollback", "回滚发布", "release", "rollback", "回滚到历史发布快照"),
+    _perm("query:run", "执行问数", "query", "run", "发起问数请求"),
+    _perm("query:export", "导出问数结果", "query", "export", "导出问数结果为文件"),
+    _perm("session:read:self", "查看本人会话", "session", "read:self", "读取本人的会话与轮次"),
+    _perm("session:read:all", "查看全部会话", "session", "read:all", "读取租户内全部会话"),
+    _perm("audit:read", "查看审计", "audit", "read", "读取审计日志"),
+    _perm("quota:read", "查看配额", "quota", "read", "读取配额策略与用量"),
+    _perm("quota:write", "管理配额", "quota", "write", "创建/修改配额策略"),
+    _perm("user:read", "查看用户", "user", "read", "读取用户列表与详情"),
+    _perm("user:write", "管理用户", "user", "write", "创建/修改/停用用户"),
+    _perm("role:read", "查看角色", "role", "read", "读取角色与授权关系"),
+    _perm("role:write", "管理角色", "role", "write", "创建/修改角色与授权关系"),
 )
+
+PERMISSION_CODES: frozenset[str] = frozenset(item.code for item in DEFAULT_PERMISSIONS)
 
 
 def permission_fingerprint(codes: Iterable[str]) -> str:

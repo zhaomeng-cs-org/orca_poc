@@ -22,7 +22,7 @@ from app.core.config import Settings
 from app.core.db import create_engine, create_session_factory, ping_database
 from app.core.errors import install_exception_handlers
 from app.core.logging import bind_request_id, clear_request_context, configure_logging, get_logger
-from app.core.redis import PermissionCache, create_redis, ping_redis
+from app.core.redis import PermissionCache, RefreshTokenStore, create_redis, ping_redis
 
 logger = get_logger(__name__)
 
@@ -109,6 +109,7 @@ def create_service_app(
         app.state.session_factory = session_factory
         app.state.redis = redis
         app.state.permission_cache = PermissionCache(redis, settings)
+        app.state.refresh_store = RefreshTokenStore(redis, settings)
 
         if seed_on_startup and settings.bootstrap_on_startup:
             try:

@@ -24,7 +24,7 @@ from app.core.errors import (
 from app.core.logging import get_logger
 from app.core.permissions import permission_fingerprint
 from app.core.redis import PermissionCache, PrincipalSnapshot, RedisError
-from app.core.security import decode_access_token
+from app.core.security import decode_token
 from app.models.rbac import Permission, Role, RolePermission, User, UserRole
 
 logger = get_logger(__name__)
@@ -44,7 +44,13 @@ class Principal:
     status: str
     perm_fp: str
     permissions: frozenset[str]
+    roles: frozenset[str]
     jti: str
+
+    @property
+    def username(self) -> str:
+        """Login identifier; M0 uses email until a dedicated username lands."""
+        return self.email
 
     def has_permission(self, code: str) -> bool:
         return self.is_superuser or code in self.permissions
@@ -70,8 +76,18 @@ async def load_permission_codes(session: AsyncSession, user: User) -> list[str]:
     return sorted(set(rows.all()))
 
 
+async def load_role_codes(session: AsyncSession, user: User) -> list[str]:
+    rows = await session.scalars(
+        select(Role.code)
+        .join(UserRole, UserRole.role_id == Role.id)
+        .where(UserRole.user_id == user.id, Role.tenant_id == user.tenant_id)
+    )
+    return sorted(set(rows.all()))
+
+
 async def build_principal_snapshot(session: AsyncSession, user: User) -> PrincipalSnapshot:
     codes = await load_permission_codes(session, user)
+    roles = await load_role_codes(session, user)
     return PrincipalSnapshot(
         user_id=user.id,
         tenant_id=user.tenant_id,
@@ -81,6 +97,7 @@ async def build_principal_snapshot(session: AsyncSession, user: User) -> Princip
         status=user.status,
         perm_fp=permission_fingerprint(codes),
         permissions=codes,
+        roles=roles,
     )
 
 
@@ -154,7 +171,7 @@ async def get_current_principal(
         raise UnauthorizedError("Missing bearer token")
 
     settings = request.app.state.settings
-    claims = decode_access_token(credentials.credentials, settings)
+    claims = decode_token(credentials.credentials, settings, expected_type="access")
     snapshot = await _resolve_snapshot(request=request, session=session, user_id=claims.sub)
 
     if snapshot.tenant_id != claims.tenant_id:
@@ -173,6 +190,7 @@ async def get_current_principal(
         status=snapshot.status,
         perm_fp=snapshot.perm_fp,
         permissions=frozenset(snapshot.permissions),
+        roles=frozenset(snapshot.roles),
         jti=claims.jti,
     )
 
