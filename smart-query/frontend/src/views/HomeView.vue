@@ -1,4 +1,10 @@
 <script setup lang="ts">
+import { useAuthStore } from '@/stores/auth'
+import { usePermissionStore } from '@/stores/permission'
+
+const auth = useAuthStore()
+const permission = usePermissionStore()
+
 const scope = [
   'admin-svc：/api/v1/admin（控制面，JWT + RBAC）',
   'query-svc：/api/v1/query（数据面，独立进程）',
@@ -18,6 +24,13 @@ const nextMilestones = [
     <h1>Smart Query 骨架（M0）</h1>
     <p class="muted">权限与审计全链路的基础设施已就绪，业务页面从 M1 开始。</p>
 
+    <p v-if="auth.isAuthenticated" class="session">
+      当前用户：<strong>{{ auth.user?.username }}</strong> · 租户：{{ auth.tenant?.code }} ·
+      权限点：{{ permission.size }} 个 · <code>role:read</code>：{{
+        permission.has('role:read') ? '有' : '无'
+      }}
+    </p>
+
     <h2>本里程碑内容</h2>
     <ul>
       <li v-for="item in scope" :key="item">{{ item }}</li>
@@ -36,6 +49,12 @@ const nextMilestones = [
 }
 .muted {
   color: var(--muted);
+}
+.session {
+  padding: 0.6rem 0.8rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 0.9rem;
 }
 ul {
   padding-left: 1.25rem;
