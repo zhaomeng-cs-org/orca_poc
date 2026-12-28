@@ -18,9 +18,11 @@ Legacy 0002 payload columns are migrated where M1 has an equivalent and then
 dropped: model ``config.schema_name`` and an unambiguous table
 ``physical_schema`` move to ``cp_semantic_model.schema_name``;
 metric ``unit``/``format`` move to ``format_config``; column
-``is_dimension``/``is_measure`` feed ``semantic_type``. No legacy column is
-kept alongside its replacement. Downgrade recreates the dropped columns but
-cannot restore their values.
+``is_dimension``/``is_measure`` feed ``semantic_type``. Legacy metric
+``status`` values are mapped to the M1 enum before its CHECK is added
+(``active``→``approved``, ``archived``→``deprecated``, anything else→``draft``).
+No legacy column is kept alongside its replacement. Downgrade recreates the
+dropped columns but cannot restore their values.
 
 Revision ID: 0007
 Revises: 0006
@@ -261,6 +263,16 @@ def upgrade() -> None:
     op.drop_constraint(op.f("uq_cp_metric_tenant_id_code"), "cp_metric", type_="unique")
     op.create_unique_constraint(
         op.f("uq_cp_metric_model_id_code"), "cp_metric", ["model_id", "code"]
+    )
+    # Normalise legacy 0002 statuses before adding the narrower CHECK:
+    # active -> approved (the M1 approved state), archived -> deprecated,
+    # anything else -> draft. Doing this first avoids a CheckViolation.
+    op.execute(
+        "UPDATE cp_metric SET status = CASE "
+        "WHEN status = 'active' THEN 'approved' "
+        "WHEN status = 'archived' THEN 'deprecated' "
+        "WHEN status IN ('draft', 'approved', 'deprecated') THEN status "
+        "ELSE 'draft' END"
     )
     op.create_check_constraint(
         op.f("ck_cp_metric_status"), "cp_metric", "status IN ('draft', 'approved', 'deprecated')"

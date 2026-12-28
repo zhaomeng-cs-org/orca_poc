@@ -35,6 +35,8 @@ MODEL_CONFIG_ID = uuid.UUID("77777777-7777-7777-7777-777777777778")
 TABLE_ID = uuid.UUID("88888888-8888-8888-8888-888888888888")
 COLUMN_ID = uuid.UUID("99999999-9999-9999-9999-999999999999")
 METRIC_ID = uuid.UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+ACTIVE_METRIC_ID = uuid.UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaab")
+ARCHIVED_METRIC_ID = uuid.UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaac")
 SYNONYM_ID = uuid.UUID("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
 USER_ID = uuid.UUID("cccccccc-cccc-cccc-cccc-cccccccccccc")
 
@@ -174,6 +176,25 @@ async def _seed_legacy_semantic() -> None:
             SYNONYM_ID,
             TENANT_ID,
             METRIC_ID,
+        )
+        # Legacy 0002 metrics could carry statuses outside the M1 enum; 0007
+        # must normalise them before adding its CHECK constraint.
+        await conn.execute(
+            "INSERT INTO cp_metric "
+            "(id, tenant_id, semantic_model_id, code, name, expression, status) "
+            "VALUES ($1, $2, $3, 'legacy_active', 'Legacy Active', 'orders.amount', 'active')",
+            ACTIVE_METRIC_ID,
+            TENANT_ID,
+            MODEL_ID,
+        )
+        await conn.execute(
+            "INSERT INTO cp_metric "
+            "(id, tenant_id, semantic_model_id, code, name, expression, status) "
+            "VALUES ($1, $2, $3, 'legacy_archived', 'Legacy Archived', "
+            "'orders.amount', 'archived')",
+            ARCHIVED_METRIC_ID,
+            TENANT_ID,
+            MODEL_ID,
         )
     finally:
         await conn.close()
@@ -362,6 +383,16 @@ async def test_0007_preserves_and_reshapes_semantic_rows(
         assert metric["model_id"] == MODEL_ID
         assert metric["expression_sql"] == "orders.amount"
         assert json.loads(metric["format_config"]) == {"legacy_format": "currency", "unit": "CNY"}
+
+        statuses = {
+            row["id"]: row["status"]
+            for row in await conn.fetch(
+                "SELECT id, status FROM cp_metric WHERE id = ANY($1::uuid[])",
+                [ACTIVE_METRIC_ID, ARCHIVED_METRIC_ID],
+            )
+        }
+        assert statuses[ACTIVE_METRIC_ID] == "approved"
+        assert statuses[ARCHIVED_METRIC_ID] == "deprecated"
 
         for table_name, legacy_columns in LEGACY_COLUMNS.items():
             rows = await conn.fetch(

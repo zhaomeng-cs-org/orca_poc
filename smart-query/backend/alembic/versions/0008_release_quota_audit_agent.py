@@ -13,6 +13,19 @@
 Existing M0 rows are preserved where a value can be mapped; the schema has
 not been deployed, so destructive legacy columns are dropped.
 
+Quota subjects are identified by ``subject_type`` (``tenant``/``user``/
+``role``) plus ``subject_key`` (text). A separate nullable ``scope_id`` uuid
+keeps the tenant/user entity id without overloading one column with two
+identifier systems; role subjects keep ``scope_id`` NULL. Downgrading to the
+legacy uuid-only schema can therefore keep tenant/user rows but cannot
+represent role rows: role policies are deleted on downgrade (the docstring of
+``downgrade`` records that retention boundary).
+
+Downgrade rebuilds the legacy ``(tenant_id, name)`` agent uniqueness by
+deleting all but the newest version per ``(tenant_id, name)`` before the
+``version`` column is dropped, so repeated versions never collide with the
+restored constraint.
+
 Revision ID: 0008
 Revises: 0007
 Create Date: 2026-12-28
@@ -247,6 +260,21 @@ def upgrade() -> None:
     op.create_check_constraint(
         op.f("ck_cp_quota_policy_period"), "cp_quota_policy", "period IN ('day', 'month')"
     )
+    # Tenant/user subjects are real entities; keep their uuid in a dedicated
+    # nullable column instead of parsing it back out of ``subject_key``. Role
+    # subjects are string codes and deliberately leave this NULL.
+    op.add_column("cp_quota_policy", sa.Column("scope_id", sa.Uuid(), nullable=True))
+    op.execute(
+        "UPDATE cp_quota_policy SET scope_id = subject_key::uuid "
+        "WHERE subject_type IN ('tenant', 'user') AND subject_key ~ "
+        "'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'"
+    )
+    op.create_check_constraint(
+        op.f("ck_cp_quota_policy_scope_id"),
+        "cp_quota_policy",
+        "(subject_type = 'role' AND scope_id IS NULL) "
+        "OR (subject_type IN ('tenant', 'user') AND scope_id IS NOT NULL)",
+    )
 
     # -- audit --------------------------------------------------------------
     op.add_column(
@@ -299,6 +327,15 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    """Restore the 0007 shape.
+
+    Retention boundary: the legacy quota schema identifies a subject with a
+    single ``scope_id`` uuid, so role policies (string role codes) have no
+    representable value there. They are deleted during downgrade; tenant and
+    user policies keep their ``scope_id`` uuid. Agent/prompt history beyond the
+    newest version per ``(tenant_id, name)`` is likewise dropped because the
+    legacy schema has no ``version`` column and a plain unique constraint.
+    """
     op.drop_constraint(op.f("ck_cp_prompt_template_status"), "cp_prompt_template", type_="check")
     op.drop_constraint(op.f("ck_cp_agent_config_status"), "cp_agent_config", type_="check")
     op.alter_column(
@@ -308,19 +345,30 @@ def downgrade() -> None:
         server_default="active",
         existing_nullable=False,
     )
+    # Drop the version-aware uniqueness before mutating rows, collapse to the
+    # newest version per (tenant_id, name), then rebuild the legacy constraint.
     op.drop_constraint(
         op.f("uq_cp_agent_config_tenant_id_name_version"), "cp_agent_config", type_="unique"
     )
+    op.execute(
+        "DELETE FROM cp_agent_config AS older USING cp_agent_config AS newer "
+        "WHERE older.tenant_id = newer.tenant_id AND older.name = newer.name "
+        "AND older.version < newer.version"
+    )
+    op.drop_column("cp_agent_config", "version")
     op.create_unique_constraint(
         op.f("uq_cp_agent_config_tenant_id_name"), "cp_agent_config", ["tenant_id", "name"]
     )
-    op.drop_column("cp_agent_config", "version")
 
     op.drop_index("ix_dp_audit_query_log_tenant_occurred", table_name="dp_audit_query_log")
     op.drop_column("dp_audit_query_log", "status")
 
+    # -- quota --------------------------------------------------------------
+    # Constraint-first: drop every M1 constraint that could reject the data
+    # shape we are about to create, then mutate, then rebuild legacy objects.
     op.drop_constraint(op.f("ck_cp_quota_policy_period"), "cp_quota_policy", type_="check")
     op.drop_constraint(op.f("ck_cp_quota_policy_subject_type"), "cp_quota_policy", type_="check")
+    op.drop_constraint(op.f("ck_cp_quota_policy_scope_id"), "cp_quota_policy", type_="check")
     op.drop_constraint(
         op.f("uq_cp_quota_policy_tenant_id_subject_type_subject_key_period"),
         "cp_quota_policy",
@@ -349,6 +397,9 @@ def downgrade() -> None:
         "cp_quota_policy",
         sa.Column("max_cost", sa.Numeric(precision=18, scale=6), nullable=True),
     )
+    # The legacy scope column can only hold tenant/user uuids.
+    op.execute("DELETE FROM cp_quota_policy WHERE subject_type = 'role'")
+    op.drop_column("cp_quota_policy", "subject_key")
     op.drop_column("cp_quota_policy", "max_runtime_ms")
     op.drop_column("cp_quota_policy", "max_rows")
     op.alter_column(
@@ -380,22 +431,9 @@ def downgrade() -> None:
     )
     op.alter_column(
         "cp_quota_policy",
-        "subject_key",
-        new_column_name="scope_id",
-        existing_type=sa.String(length=128),
-        type_=sa.Uuid(),
-        postgresql_using=(
-            "CASE WHEN subject_key ~ "
-            "'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' "
-            "THEN subject_key::uuid ELSE NULL END"
-        ),
-        nullable=True,
-    )
-    op.alter_column(
-        "cp_quota_policy",
         "subject_type",
         new_column_name="scope_type",
-        existing_type=sa.String(length=16),
+        existing_type=sa.String(length=32),
     )
     op.create_unique_constraint(
         op.f("uq_cp_quota_policy_tenant_id_name"), "cp_quota_policy", ["tenant_id", "name"]

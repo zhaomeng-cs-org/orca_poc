@@ -52,6 +52,13 @@ async def _commit(session: AsyncSession) -> None:
         raise _conflict() from None
 
 
+def _scope_id_of(subject_type: str, subject_key: str) -> uuid.UUID | None:
+    """Only tenant/user subjects carry a uuid entity id; roles are codes."""
+    if subject_type in {"tenant", "user"}:
+        return uuid.UUID(subject_key)
+    return None
+
+
 async def _canonical_subject(
     session: AsyncSession, tenant_id: uuid.UUID, subject_type: str, subject_key: str
 ) -> str:
@@ -128,6 +135,7 @@ async def create_policy(
         tenant_id=tenant_id,
         subject_type=payload.subject_type,
         subject_key=subject_key,
+        scope_id=_scope_id_of(payload.subject_type, subject_key),
         period=payload.period,
         max_queries=payload.max_queries,
         max_rows=payload.max_rows,
@@ -149,6 +157,7 @@ async def update_policy(
         changes["subject_key"] = await _canonical_subject(
             session, policy.tenant_id, policy.subject_type, changes["subject_key"]
         )
+        changes["scope_id"] = _scope_id_of(policy.subject_type, changes["subject_key"])
     for field, value in changes.items():
         setattr(policy, field, value)
     await _commit(session)
