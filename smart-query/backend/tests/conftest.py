@@ -1,0 +1,252 @@
+"""Test fixtures: throwaway database + seeded RBAC users.
+
+A dedicated PostgreSQL database is dropped/recreated on every test session so
+runs are repeatable. Redis uses DB index 15 and is flushed at session start.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import subprocess
+import sys
+import uuid
+from collections.abc import AsyncIterator
+from pathlib import Path
+
+import asyncpg
+import pytest
+import redis.asyncio as redis_async
+from asgi_lifespan import LifespanManager
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
+from sqlalchemy.engine import make_url
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+
+# Overridable so CI can point at another PostgreSQL/Redis. The test database is
+# dropped and recreated on every run — never point this at a real database.
+TEST_DB_URL = os.environ.get(
+    "SMQ_TEST_DATABASE_URL", "postgresql+asyncpg://smq:smq@localhost:5433/smq_test"
+)
+_test_url = make_url(TEST_DB_URL)
+TEST_DB_NAME = _test_url.database or "smq_test"
+ADMIN_DSN = (
+    _test_url.set(database="postgres")
+    .render_as_string(hide_password=False)
+    .replace("postgresql+asyncpg://", "postgresql://", 1)
+)
+REDIS_URL = os.environ.get("SMQ_TEST_REDIS_URL", "redis://localhost:6380/15")
+
+ADMIN_EMAIL = "admin@example.com"
+ADMIN_PASSWORD = "AdminPass123!"
+
+os.environ.update(
+    SMQ_ENVIRONMENT="test",
+    SMQ_DATABASE_URL=TEST_DB_URL,
+    SMQ_REDIS_URL=REDIS_URL,
+    SMQ_JWT_SECRET="test-jwt-secret-0123456789abcdef0123456789",
+    SMQ_LOG_JSON="false",
+    SMQ_LOG_LEVEL="WARNING",
+    SMQ_BOOTSTRAP_TENANT_CODE="default",
+    SMQ_BOOTSTRAP_ADMIN_EMAIL=ADMIN_EMAIL,
+    SMQ_BOOTSTRAP_ADMIN_PASSWORD=ADMIN_PASSWORD,
+    SMQ_BOOTSTRAP_ON_STARTUP="true",
+)
+
+from app.core.config import get_settings  # noqa: E402
+from app.core.security import hash_password  # noqa: E402
+from app.models.rbac import Permission, Role, RolePermission, Tenant, User, UserRole  # noqa: E402
+
+get_settings.cache_clear()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _prepared_database() -> None:
+    async def _reset_database() -> None:
+        conn = await asyncpg.connect(ADMIN_DSN)
+        try:
+            await conn.execute(f'DROP DATABASE IF EXISTS "{TEST_DB_NAME}" WITH (FORCE)')
+            await conn.execute(f'CREATE DATABASE "{TEST_DB_NAME}"')
+        finally:
+            await conn.close()
+
+    asyncio.run(_reset_database())
+
+    env = {**os.environ, "SMQ_DATABASE_URL": TEST_DB_URL}
+    subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        cwd=BACKEND_DIR,
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+
+    async def _flush_redis() -> None:
+        client = redis_async.Redis.from_url(REDIS_URL, decode_responses=True)
+        try:
+            await client.flushdb()
+        finally:
+            await client.aclose()
+
+    asyncio.run(_flush_redis())
+
+
+@pytest.fixture(scope="session")
+async def admin_app() -> AsyncIterator[FastAPI]:
+    from app.admin.main import app
+
+    async with LifespanManager(app):
+        yield app
+
+
+@pytest.fixture(scope="session")
+async def query_app() -> AsyncIterator[FastAPI]:
+    from app.query.main import app
+
+    async with LifespanManager(app):
+        yield app
+
+
+@pytest.fixture
+async def admin_client(admin_app: FastAPI) -> AsyncIterator[AsyncClient]:
+    async with AsyncClient(
+        transport=ASGITransport(app=admin_app), base_url="http://admin.test"
+    ) as client:
+        yield client
+
+
+@pytest.fixture
+async def query_client(query_app: FastAPI) -> AsyncIterator[AsyncClient]:
+    async with AsyncClient(
+        transport=ASGITransport(app=query_app), base_url="http://query.test"
+    ) as client:
+        yield client
+
+
+async def create_user(
+    app: FastAPI,
+    *,
+    email: str,
+    password: str,
+    permission_codes: list[str] | None = None,
+    with_role: bool = False,
+) -> uuid.UUID:
+    """Create (or fetch) a tenant user; optionally grant a demo role."""
+    factory = app.state.session_factory
+    async with factory() as session:
+        tenant = await session.scalar(select(Tenant).where(Tenant.code == "default"))
+        assert tenant is not None
+
+        user = await session.scalar(
+            select(User).where(User.tenant_id == tenant.id, User.email == email)
+        )
+        if user is None:
+            user = User(
+                tenant_id=tenant.id,
+                email=email,
+                display_name=email.split("@")[0],
+                password_hash=hash_password(password),
+            )
+            session.add(user)
+            await session.flush()
+
+        if permission_codes:
+            role_code = f"role_{email.split('@')[0]}"
+            role = await session.scalar(
+                select(Role).where(Role.tenant_id == tenant.id, Role.code == role_code)
+            )
+            if role is None:
+                role = Role(tenant_id=tenant.id, code=role_code, name=role_code)
+                session.add(role)
+                await session.flush()
+            for code in permission_codes:
+                permission = await session.scalar(
+                    select(Permission).where(
+                        Permission.tenant_id == tenant.id, Permission.code == code
+                    )
+                )
+                assert permission is not None
+                exists = await session.scalar(
+                    select(RolePermission).where(
+                        RolePermission.role_id == role.id,
+                        RolePermission.permission_id == permission.id,
+                    )
+                )
+                if exists is None:
+                    session.add(
+                        RolePermission(
+                            tenant_id=tenant.id,
+                            role_id=role.id,
+                            permission_id=permission.id,
+                        )
+                    )
+            user_role = await session.scalar(
+                select(UserRole).where(UserRole.user_id == user.id, UserRole.role_id == role.id)
+            )
+            if user_role is None:
+                session.add(UserRole(tenant_id=tenant.id, user_id=user.id, role_id=role.id))
+
+        if with_role:
+            role = await session.scalar(
+                select(Role).where(Role.tenant_id == tenant.id, Role.code == "super_admin")
+            )
+            assert role is not None
+            user_role = await session.scalar(
+                select(UserRole).where(UserRole.user_id == user.id, UserRole.role_id == role.id)
+            )
+            if user_role is None:
+                session.add(UserRole(tenant_id=tenant.id, user_id=user.id, role_id=role.id))
+
+        await session.commit()
+        return user.id
+
+
+async def login(client: AsyncClient, email: str, password: str) -> str:
+    response = await client.post(
+        "/api/v1/admin/auth/login", json={"email": email, "password": password}
+    )
+    assert response.status_code == 200, response.text
+    token = response.json()["access_token"]
+    assert isinstance(token, str)
+    return token
+
+
+def auth_header(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+LIMITED_EMAIL = "limited@example.com"
+LIMITED_PASSWORD = "LimitedPass123!"
+VIEWER_EMAIL = "viewer@example.com"
+VIEWER_PASSWORD = "ViewerPass123!"
+
+
+@pytest.fixture
+async def admin_token(admin_client: AsyncClient) -> str:
+    return await login(admin_client, ADMIN_EMAIL, ADMIN_PASSWORD)
+
+
+@pytest.fixture
+async def limited_token(admin_client: AsyncClient, admin_app: FastAPI) -> str:
+    await create_user(admin_app, email=LIMITED_EMAIL, password=LIMITED_PASSWORD)
+    return await login(admin_client, LIMITED_EMAIL, LIMITED_PASSWORD)
+
+
+@pytest.fixture
+async def viewer_user_id(admin_app: FastAPI) -> uuid.UUID:
+    return await create_user(
+        admin_app,
+        email=VIEWER_EMAIL,
+        password=VIEWER_PASSWORD,
+        permission_codes=["cp:permission:read"],
+    )
+
+
+@pytest.fixture
+async def viewer_token(admin_client: AsyncClient, viewer_user_id: uuid.UUID) -> str:
+    return await login(admin_client, VIEWER_EMAIL, VIEWER_PASSWORD)
