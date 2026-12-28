@@ -206,12 +206,26 @@ async def create_user(
         return user.id
 
 
-async def login(client: AsyncClient, email: str, password: str) -> str:
-    response = await client.post(
-        "/api/v1/admin/auth/login", json={"email": email, "password": password}
-    )
+async def login_tokens(
+    client: AsyncClient,
+    email: str,
+    password: str,
+    *,
+    tenant_code: str | None = None,
+    headers: dict[str, str] | None = None,
+) -> dict[str, object]:
+    payload: dict[str, object] = {"email": email, "password": password}
+    if tenant_code is not None:
+        payload["tenant_code"] = tenant_code
+    response = await client.post("/api/v1/admin/auth/login", json=payload, headers=headers or {})
     assert response.status_code == 200, response.text
-    token = response.json()["access_token"]
+    body = response.json()
+    assert isinstance(body, dict)
+    return body
+
+
+async def login(client: AsyncClient, email: str, password: str) -> str:
+    token = (await login_tokens(client, email, password))["access_token"]
     assert isinstance(token, str)
     return token
 
@@ -243,7 +257,7 @@ async def viewer_user_id(admin_app: FastAPI) -> uuid.UUID:
         admin_app,
         email=VIEWER_EMAIL,
         password=VIEWER_PASSWORD,
-        permission_codes=["cp:permission:read"],
+        permission_codes=["role:read"],
     )
 
 
