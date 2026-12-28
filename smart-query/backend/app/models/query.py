@@ -1,0 +1,166 @@
+"""Revision 3 — quotas, data-plane sessions/turns/SQL, feedback and audit."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Any
+
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    Date,
+    DateTime,
+    ForeignKey,
+    Integer,
+    Numeric,
+    String,
+    Text,
+    UniqueConstraint,
+    Uuid,
+    text,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.models.base import Base, TenantMixin, TimestampMixin, UUIDPrimaryKeyMixin
+
+
+class QuotaPolicy(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
+    __tablename__ = "cp_quota_policy"
+    __table_args__ = (UniqueConstraint("tenant_id", "name"),)
+
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    scope_type: Mapped[str] = mapped_column(String(32), nullable=False, server_default="tenant")
+    scope_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    period: Mapped[str] = mapped_column(String(32), nullable=False, server_default="month")
+    max_queries: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_tokens: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    max_cost: Mapped[Decimal | None] = mapped_column(Numeric(18, 6), nullable=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
+    config: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+
+
+class QuerySession(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
+    __tablename__ = "dp_query_session"
+
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("cp_user.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    # Snapshot binding: the data plane only ever reads the release by id.
+    release_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid,
+        ForeignKey("cp_release.release_id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    title: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="active")
+    client_info: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    turn_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class QueryTurn(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
+    __tablename__ = "dp_query_turn"
+    __table_args__ = (UniqueConstraint("session_id", "turn_index"),)
+
+    session_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("dp_query_session.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    turn_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    question: Mapped[str] = mapped_column(Text, nullable=False)
+    answer: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="pending")
+    model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    prompt_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    completion_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    trace: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+
+
+class QuerySql(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
+    __tablename__ = "dp_query_sql"
+
+    turn_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("dp_query_turn.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    datasource_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("cp_datasource.id", ondelete="SET NULL"), nullable=True
+    )
+    sql_text: Mapped[str] = mapped_column(Text, nullable=False)
+    sql_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    dialect: Mapped[str] = mapped_column(String(32), nullable=False, server_default="postgresql")
+    status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="generated")
+    row_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    explain: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+
+
+class QueryFeedback(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
+    __tablename__ = "dp_query_feedback"
+
+    turn_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("dp_query_turn.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("cp_user.id", ondelete="SET NULL"), nullable=True
+    )
+    rating: Mapped[int] = mapped_column(Integer, nullable=False)
+    comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    tags: Mapped[list[Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+
+
+class AuditQueryLog(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
+    """Append-only audit trail (never updated in place by application code)."""
+
+    __tablename__ = "dp_audit_query_log"
+
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("cp_user.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    session_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    turn_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    action: Mapped[str] = mapped_column(String(64), nullable=False)
+    resource_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    resource_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    ip_address: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    user_agent: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    detail: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    occurred_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )
+
+
+class QuotaUsage(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
+    __tablename__ = "dp_quota_usage"
+    __table_args__ = (UniqueConstraint("tenant_id", "policy_id", "period_start"),)
+
+    policy_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("cp_quota_policy.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    period_start: Mapped[date] = mapped_column(Date, nullable=False)
+    period_end: Mapped[date] = mapped_column(Date, nullable=False)
+    queries_used: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    tokens_used: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("0"))
+    cost_used: Mapped[Decimal] = mapped_column(
+        Numeric(18, 6), nullable=False, server_default=text("0")
+    )

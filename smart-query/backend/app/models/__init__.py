@@ -1,0 +1,58 @@
+"""Import every model module so ``Base.metadata`` is always complete."""
+
+from app.models.base import Base
+from app.models.query import (
+    AuditQueryLog,
+    QueryFeedback,
+    QuerySession,
+    QuerySql,
+    QueryTurn,
+    QuotaPolicy,
+    QuotaUsage,
+)
+from app.models.rbac import Permission, Role, RolePermission, Tenant, User, UserRole
+from app.models.semantic import (
+    AgentConfig,
+    Datasource,
+    EvalCase,
+    EvalSet,
+    Metric,
+    MetricLineage,
+    PromptTemplate,
+    Release,
+    ReleaseTarget,
+    SemanticColumn,
+    SemanticModel,
+    SemanticTable,
+    Synonym,
+)
+
+__all__ = [
+    "AgentConfig",
+    "AuditQueryLog",
+    "Base",
+    "Datasource",
+    "EvalCase",
+    "EvalSet",
+    "Metric",
+    "MetricLineage",
+    "Permission",
+    "PromptTemplate",
+    "QueryFeedback",
+    "QuerySession",
+    "QuerySql",
+    "QueryTurn",
+    "QuotaPolicy",
+    "QuotaUsage",
+    "Release",
+    "ReleaseTarget",
+    "Role",
+    "RolePermission",
+    "SemanticColumn",
+    "SemanticModel",
+    "SemanticTable",
+    "Synonym",
+    "Tenant",
+    "User",
+    "UserRole",
+]
