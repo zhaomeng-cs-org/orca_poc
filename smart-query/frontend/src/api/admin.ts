@@ -40,6 +40,19 @@ export type ReleaseRollbackRequest = Schemas['ReleaseRollbackRequest']
 export type ReleaseRollbackResult = Schemas['ReleaseRollbackResult']
 export type ActivationRead = Schemas['ActivationRead']
 
+export type QueryHistoryItem = Schemas['QueryHistoryItem']
+export type QueryHistoryList = Schemas['QueryHistoryList']
+export type QueryHistoryDetail = Schemas['QueryHistoryDetail']
+export type AuditQueryRead = Schemas['AuditQueryRead']
+export type AuditQueryList = Schemas['AuditQueryList']
+export type QuotaPolicyRead = Schemas['QuotaPolicyRead']
+export type QuotaPolicyList = Schemas['QuotaPolicyList']
+export type EffectiveQuotaRead = Schemas['EffectiveQuotaRead']
+export type AgentConfigRead = Schemas['AgentConfigRead']
+export type AgentConfigList = Schemas['AgentConfigList']
+export type PromptTemplateRead = Schemas['PromptTemplateRead']
+export type PromptTemplateList = Schemas['PromptTemplateList']
+
 /** Backend `ImportRequest` has no OpenAPI body (the route parses it by hand). */
 export interface ImportJsonBody {
   format: 'yaml' | 'csv'
@@ -278,4 +291,101 @@ export function getActiveRelease(
     `/releases/active${query({ target_type: targetType, target_key: targetKey })}`,
     { token },
   )
+}
+
+// ---------------------------------------------------------------------------
+// query history (read-only audit data)
+// ---------------------------------------------------------------------------
+export function listQueryHistory(
+  token: string,
+  params: {
+    limit?: number
+    cursor?: string
+    user_id?: string
+    datasource_id?: string
+    status?: string
+    started_at?: string
+    ended_at?: string
+    keyword?: string
+  } = {},
+): Promise<QueryHistoryList> {
+  return apiRequest<QueryHistoryList>('admin', `/query-history${query(params)}`, { token })
+}
+
+export function getQueryHistory(token: string, turnId: string): Promise<QueryHistoryDetail> {
+  return apiRequest<QueryHistoryDetail>('admin', `/query-history/${turnId}`, { token })
+}
+
+// ---------------------------------------------------------------------------
+// audit query log (existing read-only endpoint)
+// ---------------------------------------------------------------------------
+export function listAuditQueries(
+  token: string,
+  params: {
+    limit?: number
+    offset?: number
+    user_id?: string
+    status?: string
+    started_at?: string
+    ended_at?: string
+  } = {},
+): Promise<AuditQueryList> {
+  return apiRequest<AuditQueryList>('admin', `/audit/queries${query(params)}`, { token })
+}
+
+// ---------------------------------------------------------------------------
+// quota policies + effective values
+// ---------------------------------------------------------------------------
+export function listQuotaPolicies(
+  token: string,
+  params: { limit?: number; offset?: number; subject_type?: string } = {},
+): Promise<QuotaPolicyList> {
+  return apiRequest<QuotaPolicyList>('admin', `/quota-policies${query(params)}`, { token })
+}
+
+export function effectiveQuota(
+  token: string,
+  params: { user_id?: string; role_keys?: string[]; period?: string } = {},
+): Promise<EffectiveQuotaRead> {
+  const search = new URLSearchParams()
+  if (params.user_id) search.set('user_id', params.user_id)
+  for (const key of params.role_keys ?? []) search.append('role_keys', key)
+  if (params.period) search.set('period', params.period)
+  const serialized = search.toString()
+  return apiRequest<EffectiveQuotaRead>(
+    'admin',
+    `/quota-policies/effective${serialized ? `?${serialized}` : ''}`,
+    { token },
+  )
+}
+
+// ---------------------------------------------------------------------------
+// agent / prompt versions
+// ---------------------------------------------------------------------------
+export function listAgents(
+  token: string,
+  params: { limit?: number; offset?: number; name?: string; status?: string } = {},
+): Promise<AgentConfigList> {
+  return apiRequest<AgentConfigList>('admin', `/agents${query(params)}`, { token })
+}
+
+export function publishAgent(token: string, agentId: string): Promise<AgentConfigRead> {
+  return apiRequest<AgentConfigRead>('admin', `/agents/${agentId}/publish`, {
+    method: 'POST',
+    token,
+  })
+}
+
+export function listPrompts(
+  token: string,
+  params: { limit?: number; offset?: number; code?: string; status?: string } = {},
+): Promise<PromptTemplateList> {
+  return apiRequest<PromptTemplateList>('admin', `/prompt-templates${query(params)}`, { token })
+}
+
+export function publishPrompt(token: string, promptId: string): Promise<PromptTemplateRead> {
+  return apiRequest<PromptTemplateRead>('admin', `/prompt-templates/${promptId}/publish`, {
+    method: 'POST',
+    token,
+  })
 }

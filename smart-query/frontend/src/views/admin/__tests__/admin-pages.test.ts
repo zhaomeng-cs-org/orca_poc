@@ -8,7 +8,11 @@ import { describe, expect, it, vi } from 'vitest'
 import type { Component } from 'vue'
 
 import { ApiError } from '@/api/client'
+import AgentVersionsView from '@/views/admin/AgentVersionsView.vue'
+import AuditView from '@/views/admin/AuditView.vue'
 import DatasourcesView from '@/views/admin/DatasourcesView.vue'
+import QueryHistoryView from '@/views/admin/QueryHistoryView.vue'
+import QuotaView from '@/views/admin/QuotaView.vue'
 import ReleasesView from '@/views/admin/ReleasesView.vue'
 import SemanticModelsView from '@/views/admin/SemanticModelsView.vue'
 import { useAuthStore } from '@/stores/auth'
@@ -33,6 +37,15 @@ vi.mock('@/api/admin', () => ({
   createRelease: vi.fn(),
   publishRelease: vi.fn(),
   rollbackRelease: vi.fn(),
+  listQueryHistory: vi.fn(async () => ({ items: [], next_cursor: null, limit: 20 })),
+  getQueryHistory: vi.fn(),
+  listAuditQueries: vi.fn(async () => ({ items: [], total: 0, limit: 50, offset: 0 })),
+  listQuotaPolicies: vi.fn(async () => ({ items: [], total: 0, limit: 200, offset: 0 })),
+  effectiveQuota: vi.fn(),
+  listAgents: vi.fn(async () => ({ items: [], total: 0, limit: 200, offset: 0 })),
+  listPrompts: vi.fn(async () => ({ items: [], total: 0, limit: 200, offset: 0 })),
+  publishAgent: vi.fn(),
+  publishPrompt: vi.fn(),
 }))
 
 function mountWith(permissions: string[], component: Component) {
@@ -90,5 +103,51 @@ describe('ReleasesView', () => {
     const wrapper = mountWith(['release:read', 'release:publish'], ReleasesView)
     await flushPromises()
     expect(wrapper.text()).toContain('创建发布草稿')
+  })
+})
+
+describe('QueryHistoryView', () => {
+  it('hides the cross-user filter for a self-only reader', async () => {
+    const wrapper = mountWith(['session:read:self'], QueryHistoryView)
+    await flushPromises()
+    expect(wrapper.text()).toContain('没有符合条件的历史轮次')
+    expect(wrapper.text()).not.toContain('用户 ID')
+    // Read-only: no delete/edit action buttons anywhere on the page.
+    const buttons = wrapper.findAll('button').map((button) => button.text())
+    expect(buttons.some((text) => text.includes('删除') || text.includes('编辑'))).toBe(false)
+  })
+
+  it('shows the user filter once audit:read is present', async () => {
+    const wrapper = mountWith(['audit:read'], QueryHistoryView)
+    await flushPromises()
+    expect(wrapper.text()).toContain('用户 ID')
+  })
+})
+
+describe('AuditView', () => {
+  it('renders the read-only empty state', async () => {
+    const wrapper = mountWith(['audit:read'], AuditView)
+    await flushPromises()
+    expect(wrapper.text()).toContain('没有符合条件的审计记录')
+    const buttons = wrapper.findAll('button').map((button) => button.text())
+    expect(buttons.some((text) => text.includes('删除') || text.includes('编辑'))).toBe(false)
+  })
+})
+
+describe('QuotaView', () => {
+  it('renders the empty policy list and effective-value form', async () => {
+    const wrapper = mountWith(['quota:read'], QuotaView)
+    await flushPromises()
+    expect(wrapper.text()).toContain('生效值查询')
+    expect(wrapper.text()).toContain('还没有配额策略')
+  })
+})
+
+describe('AgentVersionsView', () => {
+  it('shows no publish action for a read-only user', async () => {
+    const wrapper = mountWith(['agent:read'], AgentVersionsView)
+    await flushPromises()
+    expect(wrapper.text()).toContain('还没有 Agent 配置')
+    expect(wrapper.text()).not.toContain('发布并激活')
   })
 })

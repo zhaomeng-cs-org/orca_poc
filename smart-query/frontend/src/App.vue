@@ -10,7 +10,7 @@ const auth = useAuthStore()
 const permission = usePermissionStore()
 
 const adminNav = computed(() =>
-  ADMIN_NAV.filter((item) => auth.isAuthenticated && permission.has(item.permission)),
+  ADMIN_NAV.filter((item) => auth.isAuthenticated && permission.hasAny(...item.permissions)),
 )
 </script>
 

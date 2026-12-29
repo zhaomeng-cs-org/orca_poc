@@ -802,6 +802,23 @@ cd frontend && npm run dev    # 打开 http://127.0.0.1:5173/login，用 bootstr
 - **已知契约缺口（未改后端）**：`ImportRequest` 是路由内手工解析，未出现在 `docs/openapi/admin.json`，因此前端 `ImportJsonBody` 是对该私有请求体的最小镜像；`conflict_on` 使用 `release_id` 而非文档口径的 `attempted`。生成类型缺失的 `SemanticModelRead.display_name` 等字段以实际生成契约为准（模型显示 `name`，表显示 `grain`）。
 
 
+### 8.16 管理面（二）：历史问答、审计、配额与 Agent 版本（M3 第六块）
+
+| 方法 | 路径 | 权限 | 说明 |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/admin/query-history` | `session:read:self` 或 `audit:read` | 历史问答列表；键集分页，`limit ≤ 100`（默认 20） |
+| `GET` | `/api/v1/admin/query-history/{turn_id}` | 同上 | 轮次详情（SQL 对照、策略、权限快照、错误码/trace） |
+
+- **两个独立检查**：`session:read:self` 只允许本人会话，`audit:read` 允许本租户全部。没有 `audit:read` 时服务端把 `user_id` 硬性限定为调用者，传 `user_id` 参数不会扩大范围；他人 turn 详情返回 **404**（不泄露存在性）。前端隐藏过滤条件只是 UX，不是安全边界。
+- **键集分页**：`WHERE (created_at, id) < (:cursor_created_at, :cursor_id) ORDER BY created_at DESC, id DESC LIMIT n+1`；`next_cursor` 是 `(created_at, id)` 的 base64 不透明串，同一 `created_at` 下仍不跳行、不重复。非法游标返回 `422 SMQ-COMMON-422`。
+- **租户强制来自 Principal**：不接受 `tenant` 入参。
+- **只读红线**：两个接口（以及管理面前端）没有删除/修改入口；历史清理只能走整租户合规后台作业，不属于交互界面。
+- **权限快照语义**：详情返回 `role_snapshot` + `perm_fp`，并显式带 `role_snapshot_scope = "at_turn"`；页面固定标注“当时的权限（turn-time RBAC，不是当前权限）”。
+- **SQL 展示前置条件（写死）**：`dp_query_sql` 的 SQL 必须是参数化/受控改写的语句。行过滤由安全层绑定参数（PG `$n` / Doris `?`），但模型仍可能输出 `WHERE city = 'beijing'` 这类内联字符串。详情接口因此在出口处做**纵深过滤**：逐个字符串字面量替换为 `?`，无法 token 化的语句整条不返回（fail closed），并返回 `sql_redacted=true`。任何未来把“用户值拼进 SQL 文本”的改动都会在历史页暴露——这里就是数据泄露点，必须保持参数化。
+- **命中指标/表**：新轮次把 `metrics`/`tables` 写入 `dp_query_sql.details`；历史遗留行没有时，表名从 draft SQL 的 IR 解析回退，指标为空。
+- **页面**：`/admin/query-history`（列表 + 详情抽屉 + 导出；`status != ok` 的轮次禁用导出并说明原因，导出只传 `turn_id`）、`/admin/audit`（复用既有审计 API，只读）、`/admin/quota`（策略列表 + 生效值来源）、`/admin/agents`（Agent/提示词版本，`agent:publish` 才显示激活按钮，错误复用 `ApiErrorAlert`）。导出按钮另外需要 `query:export`。
+- **无新迁移**：本块复用 `dp_query_turn` / `dp_query_sql`，数据库保持单 head。
+
 ## 9. 测试
 
 ```bash

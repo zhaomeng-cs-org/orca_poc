@@ -28,13 +28,29 @@ export const RELEASE_READ: PermissionCode = 'release:read'
 export const RELEASE_PUBLISH: PermissionCode = 'release:publish'
 export const RELEASE_ROLLBACK: PermissionCode = 'release:rollback'
 
-/** Nav/route grouped read gates, so menus hide before a click can 403. */
+// audit / history / quotas
+export const AUDIT_READ: PermissionCode = 'audit:read'
+export const QUOTA_READ: PermissionCode = 'quota:read'
+
+// agents / prompt versions
+export const AGENT_READ: PermissionCode = 'agent:read'
+export const AGENT_PUBLISH: PermissionCode = 'agent:publish'
+
+/**
+ * Nav/route grouped read gates, so menus hide before a click can 403.
+ * An entry is visible when the user holds *any* of its permission codes —
+ * query history is readable with either `session:read:self` or `audit:read`.
+ */
 export const ADMIN_NAV: ReadonlyArray<{
   to: string
   label: string
-  permission: PermissionCode
+  permissions: readonly PermissionCode[]
 }> = [
-  { to: '/admin/datasources', label: '数据源', permission: DATASOURCE_READ },
-  { to: '/admin/semantic', label: '语义层', permission: SEMANTIC_READ },
-  { to: '/admin/releases', label: '发布与门禁', permission: RELEASE_READ },
+  { to: '/admin/datasources', label: '数据源', permissions: [DATASOURCE_READ] },
+  { to: '/admin/semantic', label: '语义层', permissions: [SEMANTIC_READ] },
+  { to: '/admin/releases', label: '发布与门禁', permissions: [RELEASE_READ] },
+  { to: '/admin/query-history', label: '历史问答', permissions: [SESSION_READ_SELF, AUDIT_READ] },
+  { to: '/admin/audit', label: '审计日志', permissions: [AUDIT_READ] },
+  { to: '/admin/quota', label: '配额', permissions: [QUOTA_READ] },
+  { to: '/admin/agents', label: 'Agent 版本', permissions: [AGENT_READ] },
 ]

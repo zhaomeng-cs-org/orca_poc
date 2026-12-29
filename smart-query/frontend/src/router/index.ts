@@ -1,13 +1,24 @@
 import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router'
 
 import type { PermissionCode } from '@/api/generated/permissions'
-import { DATASOURCE_READ, QUERY_RUN, RELEASE_READ, SEMANTIC_READ } from '@/constants/permissions'
+import {
+  AGENT_READ,
+  AUDIT_READ,
+  DATASOURCE_READ,
+  QUERY_RUN,
+  QUOTA_READ,
+  RELEASE_READ,
+  SEMANTIC_READ,
+  SESSION_READ_SELF,
+} from '@/constants/permissions'
 import { useAuthStore } from '@/stores/auth'
 import { usePermissionStore } from '@/stores/permission'
 
 declare module 'vue-router' {
   interface RouteMeta {
     requiresPermission?: PermissionCode
+    /** Visible/enterable when the user holds any one of these codes. */
+    requiresAnyPermission?: PermissionCode[]
   }
 }
 
@@ -53,6 +64,30 @@ const routes: RouteRecordRaw[] = [
     meta: { requiresPermission: RELEASE_READ },
   },
   {
+    path: '/admin/query-history',
+    name: 'admin-query-history',
+    component: () => import('@/views/admin/QueryHistoryView.vue'),
+    meta: { requiresAnyPermission: [SESSION_READ_SELF, AUDIT_READ] },
+  },
+  {
+    path: '/admin/audit',
+    name: 'admin-audit',
+    component: () => import('@/views/admin/AuditView.vue'),
+    meta: { requiresPermission: AUDIT_READ },
+  },
+  {
+    path: '/admin/quota',
+    name: 'admin-quota',
+    component: () => import('@/views/admin/QuotaView.vue'),
+    meta: { requiresPermission: QUOTA_READ },
+  },
+  {
+    path: '/admin/agents',
+    name: 'admin-agents',
+    component: () => import('@/views/admin/AgentVersionsView.vue'),
+    meta: { requiresPermission: AGENT_READ },
+  },
+  {
     path: '/forbidden',
     name: 'forbidden',
     component: () => import('@/views/ForbiddenView.vue'),
@@ -71,7 +106,8 @@ const router = createRouter({
 
 router.beforeEach(async (to) => {
   const required = to.meta.requiresPermission
-  if (!required) return true
+  const requiredAny = to.meta.requiresAnyPermission
+  if (!required && !requiredAny) return true
   const auth = useAuthStore()
   const permission = usePermissionStore()
   if (!auth.isAuthenticated) {
@@ -86,8 +122,11 @@ router.beforeEach(async (to) => {
       // A failing load leaves the set empty; the guard below rejects cleanly.
     }
   }
-  if (!permission.has(required)) {
+  if (required && !permission.has(required)) {
     return { name: 'forbidden', query: { need: required } }
+  }
+  if (requiredAny && !permission.hasAny(...requiredAny)) {
+    return { name: 'forbidden', query: { need: requiredAny.join(' | ') } }
   }
   return true
 })
