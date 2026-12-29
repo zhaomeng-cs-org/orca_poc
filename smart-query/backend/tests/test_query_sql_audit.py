@@ -316,6 +316,32 @@ async def _deleted_datasource(app: Any, tenant_id: uuid.UUID) -> uuid.UUID:
     return datasource_id
 
 
+async def _live_datasource(app: Any, tenant_id: uuid.UUID) -> uuid.UUID:
+    async with app.state.session_factory() as session:
+        datasource = Datasource(
+            tenant_id=tenant_id,
+            code=f"live-{uuid.uuid4().hex[:10]}",
+            name="deleted after prepare",
+            dialect="pg",
+            host="localhost",
+            port=5433,
+            database_name="smq",
+            username="smq",
+            secret_ref="env:SMQ_TEST_AUDIT_SECRET",
+        )
+        session.add(datasource)
+        await session.commit()
+        return datasource.id
+
+
+async def _delete_datasource(app: Any, datasource_id: uuid.UUID) -> None:
+    async with app.state.session_factory() as session:
+        datasource = await session.get(Datasource, datasource_id)
+        assert datasource is not None
+        await session.delete(datasource)
+        await session.commit()
+
+
 @pytest.mark.parametrize(
     ("audit_status", "turn_status", "error_code"),
     [
@@ -404,3 +430,52 @@ async def test_done_turn_without_generator_record_still_gets_audit_row(admin_app
     async with admin_app.state.session_factory() as session:
         turn = await session.get(QueryTurn, turn_id)
     assert turn is not None and turn.status == "done"
+
+
+@pytest.mark.parametrize("status", ["ok", "failed"])
+async def test_executed_paths_keep_stale_datasource_annotation(admin_app: Any, status: str) -> None:
+    """``finish`` must merge details, not replace what ``prepare`` recorded.
+
+    The datasource exists when ``prepare`` writes the in-flight row (its stale
+    release is already annotated), then is deleted before ``finish``. The final
+    row must keep the release annotation and add the datasource one.
+    """
+    tenant_id, _session_id, turn_id, _release_id = await _seed_turn(admin_app)
+    datasource_id = await _live_datasource(admin_app, tenant_id)
+    stale_release_id = uuid.uuid4()
+
+    recorder = SqlTurnRecorder(
+        admin_app.state.session_factory,
+        turn_id=turn_id,
+        tenant_id=tenant_id,
+        release_id=stale_release_id,
+        perm_fp="fp-snapshot-1",
+        roles=("analyst",),
+        persist_now=True,
+    )
+    await recorder.prepare(
+        draft_sql="SELECT count(*) AS v FROM orders",
+        rewritten_sql="SELECT count(*) FROM orders",
+        dialect="postgresql",
+        datasource_id=datasource_id,
+        attempt=1,
+    )
+    await _delete_datasource(admin_app, datasource_id)
+    await recorder.finish(
+        status=status,
+        duration_ms=5,
+        row_count=1,
+        error_code="SMQ-DP-005" if status == "failed" else None,
+        details={"reason": f"executed_{status}"},
+    )
+
+    row = await _row(admin_app, turn_id)
+    assert row.status == status
+    assert row.datasource_id is None
+    assert row.release_id is None
+    assert row.details["reason"] == f"executed_{status}"
+    assert row.details["attempt"] == 1
+    assert row.details["stale_refs"] == {
+        "datasource_id": str(datasource_id),
+        "release_id": str(stale_release_id),
+    }

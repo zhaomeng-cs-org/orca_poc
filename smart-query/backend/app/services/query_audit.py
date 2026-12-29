@@ -238,7 +238,9 @@ class SqlTurnRecorder:
             row_count=row_count,
             error_code=error_code,
             error_message=error_message,
-            details=details or {},
+            # Keep what prepare learned (e.g. details.stale_refs) while letting
+            # the terminal outcome override the same keys.
+            details={**(base.details if base else {}), **(details or {})},
         )
         self._pending = record
         if self.persist_now:
