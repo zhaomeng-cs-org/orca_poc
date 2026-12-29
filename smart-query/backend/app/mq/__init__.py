@@ -7,7 +7,10 @@ the smallest reusable wrapper the later M3 blocks can build on:
   (``event_id`` / ``tenant_id`` / ``occurred_at`` / ``version``).
 * :class:`~app.mq.producer.RocketMqProducer` — synchronous producer.
 * :class:`~app.mq.consumer.PushEventConsumer` — push consumer with optional
-  Redis-backed idempotency.
+  Redis-backed idempotency (spike record).
+* :class:`~app.mq.consumer.PullEventConsumer` — pull consumer for low-volume
+  streams, supervised by
+  :class:`~app.mq.watchdog.ConsumerWatchdog`.
 * :class:`~app.mq.dedup.RedisDedupStore` — ``SET NX EX`` dedup keyed by
   ``event_id``.
 
@@ -18,16 +21,21 @@ so the API service keeps starting without the extra installed.
 """
 
 from app.mq.config import MqClientConfig
-from app.mq.consumer import IdempotentHandler, PushEventConsumer
+from app.mq.consumer import IdempotentHandler, PullEventConsumer, PushEventConsumer
 from app.mq.dedup import RedisDedupStore
 from app.mq.envelope import EventEnvelope
 from app.mq.producer import RocketMqProducer
+from app.mq.watchdog import ConsumerWatchdog, MetricsCounters, WatchdogConfig
 
 __all__ = [
+    "ConsumerWatchdog",
     "EventEnvelope",
     "IdempotentHandler",
+    "MetricsCounters",
     "MqClientConfig",
+    "PullEventConsumer",
     "PushEventConsumer",
     "RedisDedupStore",
     "RocketMqProducer",
+    "WatchdogConfig",
 ]

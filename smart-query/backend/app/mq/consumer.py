@@ -1,7 +1,15 @@
-"""Push consumer wrapper with Redis-backed idempotency."""
+"""RocketMQ consumers: push listener and supervised pull receiver.
+
+Push mode (``PushEventConsumer``) is kept for the spike record. The M3 choice
+is pull mode (``PullEventConsumer``) driven by
+:class:`app.mq.watchdog.ConsumerWatchdog`: after a proxy restart the same
+client instance stops receiving settings (40015/50001), while rebuilding a
+``SimpleConsumer`` in-process recovers immediately.
+"""
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 import structlog
@@ -137,3 +145,128 @@ class PushEventConsumer:
             self._consumer.shutdown()
         self._started = False
         logger.info("mq.consumer.stopped", group=self._group, topic=self._topic)
+
+
+class PullEventConsumer:
+    """A pull (``SimpleConsumer``) receiver for low-volume event streams.
+
+    ``receive_batch`` pulls up to ``max_messages``, runs the idempotent handler
+    on each envelope, and acks only successful/duplicate messages. A failed
+    message is left unacked so it becomes visible again after
+    ``invisible_seconds`` (the broker then counts a delivery attempt).
+
+    The SDK uploads client settings asynchronously after ``startup``; calling
+    ``receive`` too early makes the proxy return ``50001``/``40015``. Startup
+    therefore waits ``settings_wait_seconds`` (observed safe at 5 s) before the
+    first poll. RocketMQ also rejects invisible durations below 10 s (``40011``).
+    """
+
+    MIN_INVISIBLE_SECONDS = 10
+
+    def __init__(
+        self,
+        config: MqClientConfig,
+        group: str,
+        topic: str,
+        handler: Any,
+        *,
+        dedup: RedisDedupStore | None = None,
+        max_messages: int = 32,
+        invisible_seconds: int = 30,
+        settings_wait_seconds: float = 5.0,
+        consumer: Any | None = None,
+    ) -> None:
+        if invisible_seconds < self.MIN_INVISIBLE_SECONDS:
+            raise ValueError(f"invisible_seconds must be >= {self.MIN_INVISIBLE_SECONDS}")
+        self._config = config
+        self._group = group
+        self._topic = topic
+        self._bridge = IdempotentHandler(handler, dedup)
+        self._max_messages = max_messages
+        self._invisible_seconds = invisible_seconds
+        self._settings_wait_seconds = settings_wait_seconds
+        self._consumer = consumer
+        self._started = False
+
+    @property
+    def group(self) -> str:
+        return self._group
+
+    @property
+    def topic(self) -> str:
+        return self._topic
+
+    def start(self) -> None:
+        if self._started:
+            return
+        if self._consumer is None:
+            try:
+                from rocketmq.v5.client import ClientConfiguration, Credentials
+                from rocketmq.v5.consumer.simple import SimpleConsumer
+                from rocketmq.v5.model import FilterExpression
+            except ImportError as exc:  # pragma: no cover - optional extra
+                raise RuntimeError(
+                    "rocketmq-python-client is not installed; run `uv sync --extra mq`"
+                ) from exc
+            client_config = ClientConfiguration(
+                self._config.endpoints,
+                Credentials(),
+                namespace=self._config.namespace,
+                request_timeout=self._config.request_timeout_seconds,
+            )
+            self._consumer = SimpleConsumer(
+                client_config,
+                self._group,
+                {self._topic: FilterExpression()},
+            )
+        self._consumer.startup()
+        self._started = True
+        if self._settings_wait_seconds > 0:
+            time.sleep(self._settings_wait_seconds)
+        logger.info(
+            "mq.pull_consumer.started",
+            group=self._group,
+            topic=self._topic,
+            endpoints=self._config.endpoints,
+        )
+
+    def receive_batch(self) -> int:
+        """Pull and process one batch; returns the number of received messages.
+
+        The returned count is the liveness signal: a non-zero value means the
+        broker delivered data, even if a handler failed and the message was not
+        acked. Exceptions (timeouts aside) propagate to the watchdog.
+        """
+        if not self._started:
+            self.start()
+        consumer = self._consumer
+        if consumer is None:  # pragma: no cover - start() always builds one
+            raise RuntimeError("pull consumer is not running")
+        messages = consumer.receive(self._max_messages, self._invisible_seconds)
+        if not messages:
+            return 0
+        for message in messages:
+            if not self._bridge.handle(message):
+                logger.warning(
+                    "mq.pull_consumer.not_acked",
+                    group=self._group,
+                    message_id=getattr(message, "message_id", None),
+                )
+                continue
+            try:
+                consumer.ack(message)
+            except Exception:
+                logger.exception(
+                    "mq.pull_consumer.ack_failed",
+                    group=self._group,
+                    message_id=getattr(message, "message_id", None),
+                )
+        return len(messages)
+
+    def close(self) -> None:
+        if self._consumer is not None and self._started:
+            try:
+                self._consumer.shutdown()
+            finally:
+                self._started = False
+        logger.info("mq.pull_consumer.stopped", group=self._group, topic=self._topic)

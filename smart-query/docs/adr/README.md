@@ -8,6 +8,6 @@
 | [ADR-0002](ADR-0002-deterministic-tool-invocation.md) | 工具由编排层确定性调用并硬限次数 | Accepted |
 | [ADR-0003](ADR-0003-forbidden-sql-returns-006.md) | 越权 SQL 使用 SMQ-DP-006 | Accepted |
 | [ADR-0004](ADR-0004-import-concurrency-gate.md) | 语义导入按 model 互斥并限制全局并发 | Accepted |
-| [ADR-0005](ADR-0005-rocketmq-client.md) | RocketMQ 客户端选型：5.x gRPC（条件接受） | Accepted |
+| [ADR-0005](ADR-0005-rocketmq-client.md) | RocketMQ 客户端选型：5.x gRPC + pull 消费 + 看门狗（条件接受） | Accepted |
 
 相关证据：`docs/m2-report.md`（确定性通过率）、`docs/perf-m2.md`（压测基线）、`docs/mq-spike.md`（RocketMQ 四件事与重启实验）。

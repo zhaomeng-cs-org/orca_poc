@@ -746,7 +746,9 @@ make mq-down
 
 - 主题由 compose 的一次性 `mqinit` 在 proxy 启动前创建；proxy 对未建主题会缓存 40402。
 - 幂等：`SET smq:mq:dedup:{event_id} 1 NX EX 86400`，处理失败时释放 claim。封装在 `backend/app/mq/`。
-- **运维约束**：producer 可跨 proxy/broker 重启自愈（实测 4.9 s / 18.9 s），push consumer 可跨 broker 重启续消费；但 **proxy 重启后运行中的 push consumer 不会自愈**（`50001`/`40015`），必须滚动重启消费者。重投间隔约 20 s，`retryMaxTimes` 控制次数（默认 16）。
+- **消费用 pull（`SimpleConsumer`）+ 看门狗**：proxy 重启后 push/pull 实例都不能自愈，但 pull 重建便宜且可从 offset 续消费（实测约 2 s 恢复），broker 重启对 pull 透明。`ConsumerWatchdog` 连续 3 次 receive 失败或“空闲 ≥300 s 且 backlog ≥1”时重建 consumer，连续 3 次重建失败退出容器；`liveness_ok`/`healthz_fragment()` 暴露 stalled/fatal。backlog 探针由接入方注入（SDK 无 backlog API），M3 必须补齐。
+- **生产者分层**：`cp.release.published`、`cp.semantic.changed` 走同事务 outbox + relay，数据面另每 30 s 轮询 `release_version` 兜底；`query.completed`、`query.slow` 进程内重试 3 次后丢弃并计数 `mq_send_dropped_total{event_type}`；审计日志（006/导出/发布）**同步写库，绝不走 MQ**。
+- **重试与 DLQ**：消费组显式 `retryMaxTimes=3`（最多 4 次投递，约 20 s/跳），超限进 `%DLQ%<group>` 并告警；DLQ 保留约 7 天（`fileReservedTime=168`），到期前日巡检输出条数/event_type 汇总；重放仅限人工 `smq-dlq replay --group <g> --topic <t> --dry-run`（默认演练、二次确认，绝不自动）。
 
 ## 11. 依赖版本
 

@@ -24,7 +24,7 @@ from collections.abc import Callable, Iterator
 
 import pytest
 from app.mq.config import MqClientConfig
-from app.mq.consumer import PushEventConsumer
+from app.mq.consumer import PullEventConsumer, PushEventConsumer
 from app.mq.dedup import RedisDedupStore
 from app.mq.envelope import EventEnvelope
 from app.mq.producer import RocketMqProducer
@@ -36,6 +36,7 @@ pytestmark = pytest.mark.mq
 ENDPOINTS = os.environ.get("SMQ_MQ_ENDPOINTS", "127.0.0.1:8081")
 RUN_ID = uuid.uuid4().hex[:8]
 TOPIC_CONSUME = f"smq-spike-ci-consume-{RUN_ID}"
+TOPIC_PULL = f"smq-spike-ci-pull-{RUN_ID}"
 TOPIC_RETRY = f"smq-spike-ci-retry-{RUN_ID}"
 TOPIC_DLQ = f"smq-spike-ci-dlq-{RUN_ID}"
 TOPIC_IDEMPOTENT = f"smq-spike-ci-idem-{RUN_ID}"
@@ -162,7 +163,7 @@ def _wait_until(predicate: Callable[[], bool], timeout: float, interval: float =
 def _mq_stack() -> Iterator[None]:
     if not _tcp_open():
         pytest.skip(f"RocketMQ proxy not reachable at {ENDPOINTS}")
-    for topic in (TOPIC_CONSUME, TOPIC_RETRY, TOPIC_DLQ, TOPIC_IDEMPOTENT):
+    for topic in (TOPIC_CONSUME, TOPIC_PULL, TOPIC_RETRY, TOPIC_DLQ, TOPIC_IDEMPOTENT):
         _create_topic(topic)
     _configure_retry_group(GROUP_RETRY)
     _configure_retry_group(GROUP_DLQ)
@@ -244,6 +245,38 @@ def test_consume_receives_envelope_and_metadata() -> None:
     assert match.version == "1"
     assert match.payload == {"hello": "world"}
     assert match.occurred_at == envelope.occurred_at
+
+
+def test_pull_consumer_receives_and_acks_envelope() -> None:
+    envelope = EventEnvelope.create(
+        tenant_id="tenant-pull",
+        event_type="spike.pull",
+        payload={"mode": "pull"},
+    )
+    received: list[EventEnvelope] = []
+    consumer = PullEventConsumer(
+        _config(),
+        f"smq-spike-ci-pull-{RUN_ID}",
+        TOPIC_PULL,
+        received.append,
+        max_messages=16,
+        invisible_seconds=30,
+        settings_wait_seconds=6,
+    )
+
+    def poll() -> bool:
+        consumer.receive_batch()
+        return any(e.event_id == envelope.event_id for e in received)
+
+    try:
+        consumer.start()  # uploads client settings and waits before first receive
+        _send(TOPIC_PULL, envelope)
+        assert _wait_until(poll, timeout=40, interval=1), "pull consumer never received"
+    finally:
+        consumer.close()
+
+    match = next(e for e in received if e.event_id == envelope.event_id)
+    assert match.payload == {"mode": "pull"}
 
 
 def test_retry_redelivers_with_growing_delivery_attempt() -> None:

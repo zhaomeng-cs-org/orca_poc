@@ -139,6 +139,39 @@ TOTAL 3
 
 **结论：producer 连接层可自愈，push consumer 在 broker 重启下可自愈，但 proxy 重启会破坏运行中的 consumer 会话。** 这直接决定了运维约束：proxy 重启必须伴随消费者滚动重启，不能当无状态组件处理。
 
+### 5.1 pull（`SimpleConsumer`）对照实验
+
+第二轮用 `SimpleConsumer.receive(16, 10)`（每轮最多 16 条、不可见 10 s，10 s 是服务端最小值）重跑同一组重启实验，主题 `smq-pull-restart3`，日志关键行：
+
+```
+KEY SENT before @6.4s
+INFO RECV before-3f76a8 @6.6s after_errors=0
+KEY BASELINE (True, 0)
+KEY PHASE proxy_restart
+KEY PROXY_UP 0.0s
+KEY PROXY_SEND True 4.1s
+KEY PROXY_SELFHEAL (False, 45)
+KEY PROXY_REBUILD_START
+INFO RECV afterproxy-7e64b8 @121.1s after_errors=0
+KEY PROXY_REBUILT (True, 0)
+KEY PHASE broker_restart
+KEY BROKER_SEND True 18.1s
+INFO RECV afterbroker-f84006 @152.8s after_errors=0
+KEY BROKER_SELFHEAL (True, 0)
+```
+
+| 场景 | 结果 |
+| --- | --- |
+| 基线 | 消息 6.6 s 收到，0 错误 |
+| proxy 重启 | **同一实例不自愈**：90 s 内 45 次轮询全部失败；关闭后新建同组 `SimpleConsumer`，积压消息在 121.1 s 收到（含 5 s 设置上传等待，实际恢复约 2 s），0 错误 |
+| broker 重启 | **同一实例自愈**：producer 恢复（18.1 s）后立即收到消息，0 错误，无需重建 |
+
+结论：pull 与 push 都无法在 proxy 重启后实例级自愈，但 pull 的重建是确定、廉价、可从原 offset 续消费的；broker 重启对 pull 透明。**因此 M3 选 pull**（低消费量、需要显式的存活/backlog 信号），并用看门狗承担重建。push 保留为对照。
+
+### 5.2 看门狗
+
+`app/mq/watchdog.py` 的 `ConsumerWatchdog` 托管 pull consumer：每 5 s 轮询，记录 `last_consume_at`；连续 3 次 `receive` 异常（proxy 重启快路径）或空闲 ≥300 s 且 backlog ≥1（静默停滞慢路径）时 ERROR + 计数并重建 consumer；连续 3 次重建失败退出容器（`SystemExit(1)`）；`liveness_ok` 在 stalled/fatal 时为 false，`healthz_fragment()` 给出 `status=ok|stalled|fatal`。backlog 探针由接入方注入（Python SDK 无 backlog API），M3 必须补齐，否则只能发现报错型停滞。
+
 ## 6. 延迟与吞吐（1k 条）
 
 单机、单 broker、单 proxy，顺序同步发送 1000 条（约 200 B JSON，含 4 个元数据属性）：
@@ -166,6 +199,8 @@ TOTAL 3
 8. **重试间隔不可压缩**：即使客户端/组策略写 1 s，实际约 20 s/次；快速验证 DLQ 需把 `retryMaxTimes` 调到 1–3。
 9. **broker 重启后的 40014**：路由恢复初期可能报 `TopicMessageType validate failed`，重试数秒后消失。
 10. **consumer 会话不等价于连接**：TCP/HTTP2 连接恢复不代表消费设置恢复（40015），见 §5。
+11. **pull 的不可见时间最小 10 s**：`receive(max, 5)` 会被 proxy 拒绝：`40011 the invisibleTime is too small. min is 10000`。该错误会被误读成“消费停滞”，做实验时先确认参数。
+12. **`SimpleConsumer` 启动后不能立刻 `receive`**：客户端设置异步上传，过早轮询报 `50001 NullPointerException (ReceiveMessageActivity:63)` / `40015 cannot find client settings`。实测等待 5–6 s 后稳定；`PullEventConsumer` 默认 `settings_wait_seconds=5`。
 
 ## 8. 本机直跑等价命令（podman compose 不可用时的回退）
 
@@ -211,6 +246,9 @@ podman run -d --name smq-mqproxy --network smq-mqnet -p 8081:8081 \
 | envelope（四字段契约） | `backend/app/mq/envelope.py` |
 | 生产者 | `backend/app/mq/producer.py` |
 | 推送消费者 + 幂等桥接 | `backend/app/mq/consumer.py` |
+| pull 消费者（M3 选择） | `backend/app/mq/consumer.py::PullEventConsumer` |
+| 消费者看门狗 | `backend/app/mq/watchdog.py` |
 | Redis 去重 | `backend/app/mq/dedup.py` |
 | 单元测试（envelope / dedup） | `backend/tests/test_mq_envelope.py`、`test_mq_dedup.py` |
+| 单元测试（pull / watchdog） | `backend/tests/test_mq_watchdog.py` |
 | 集成测试（send/consume/retry/DLQ/幂等） | `backend/tests/test_mq_spike.py` |
