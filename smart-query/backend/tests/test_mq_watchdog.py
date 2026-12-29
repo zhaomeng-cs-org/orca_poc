@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import importlib
+import threading
 from typing import Any
 
 import pytest
@@ -558,7 +560,7 @@ def test_runtime_preloads_sdk_before_starting_threads(monkeypatch: pytest.Monkey
         def join(self, timeout: float | None = None) -> None:
             return None
 
-    monkeypatch.setattr(runtime_module.threading, "Thread", FakeThread)
+    monkeypatch.setattr(threading, "Thread", FakeThread)
 
     class IdleWatchdog:
         def run_forever(self, stop_event: Any) -> bool:
@@ -597,7 +599,7 @@ def test_preload_imports_every_listed_module_in_order(monkeypatch: pytest.Monkey
         imported.append(name)
         return object()
 
-    monkeypatch.setattr(preload_module.importlib, "import_module", fake_import)
+    monkeypatch.setattr(importlib, "import_module", fake_import)
     preload_module.preload_background_thread_imports()
 
     assert imported == list(preload_module.BACKGROUND_THREAD_MODULES)
@@ -609,5 +611,5 @@ def test_preload_tolerates_missing_optional_modules(monkeypatch: pytest.MonkeyPa
     def missing(name: str) -> object:
         raise ModuleNotFoundError(name)
 
-    monkeypatch.setattr(preload_module.importlib, "import_module", missing)
+    monkeypatch.setattr(importlib, "import_module", missing)
     preload_module.preload_background_thread_imports()
