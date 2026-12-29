@@ -22,7 +22,6 @@ from sqlalchemy.exc import TimeoutError as SqlAlchemyTimeoutError
 from app.core.config import Settings
 from app.core.errors import AppError, ErrorCode, SqlExecutionError
 from app.core.logging import get_logger
-from app.models.query import AuditQueryLog
 from app.query.agentscope_runtime import AgentScopeRoleRunner
 from app.query.charting import (
     ChartSuggester,
@@ -55,6 +54,7 @@ from app.schemas.query import (
     TableHit,
     TurnEvent,
 )
+from app.services.audit import record_audit
 from app.sqlguard.execute import SqlExecution, execute_guarded_sql
 from app.sqlguard.guard import Dialect, guard_sql
 
@@ -467,18 +467,17 @@ class AgentTurnGenerator:
         }
         try:
             async with self.session_factory() as session:
-                session.add(
-                    AuditQueryLog(
-                        tenant_id=ctx.tenant_id,
-                        user_id=ctx.user_id,
-                        session_id=ctx.session_id,
-                        turn_id=ctx.turn_id,
-                        action="query.sql_forbidden",
-                        status="denied",
-                        resource_type="sql",
-                        resource_id=str(ctx.turn_id),
-                        detail=detail,
-                    )
+                record_audit(
+                    session,
+                    tenant_id=ctx.tenant_id,
+                    user_id=ctx.user_id,
+                    session_id=ctx.session_id,
+                    turn_id=ctx.turn_id,
+                    action="query.sql_forbidden",
+                    status="denied",
+                    resource_type="sql",
+                    resource_id=str(ctx.turn_id),
+                    detail=detail,
                 )
                 await session.commit()
         except Exception:

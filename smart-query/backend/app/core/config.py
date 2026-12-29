@@ -106,6 +106,24 @@ class Settings(BaseSettings):
     # generator that writes past its terminal fails loudly; 0 disables it.
     sse_terminal_audit_seconds: float = 0.05
 
+    # -- event bus (M3) ---------------------------------------------------
+    # MQ stays off unless a deployment explicitly enables a consumer: the
+    # M3 block ships the transport, outbox and watchdog, not business handlers.
+    mq_endpoints: str = "127.0.0.1:8081"
+    mq_namespace: str = ""
+    mq_request_timeout_seconds: int = 3
+    mq_event_topic: str = "smq-events"
+    mq_consumer_group: str = "smq-event-consumer"
+    mq_consumer_topic: str = ""
+    # Backlog = broker offset - consumer offset, read via the broker admin CLI
+    # (the gRPC SDK has no offset API). Empty disables the idle-stall path.
+    mq_backlog_command: str = ""
+    mq_backlog_namesrv: str = "mqnamesrv:9876"
+    mq_watchdog_idle_seconds: float = 300.0
+    mq_watchdog_poll_seconds: float = 5.0
+    mq_watchdog_error_threshold: int = 3
+    mq_watchdog_max_rebuild_failures: int = 3
+
     # -- bootstrap seed --------------------------------------------------
     bootstrap_tenant_code: str = "default"
     bootstrap_tenant_name: str = "Default Tenant"

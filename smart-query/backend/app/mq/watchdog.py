@@ -43,9 +43,13 @@ class MetricsCounters:
         self._values: dict[str, int] = {}
         self._lock = threading.Lock()
 
-    def inc(self, name: str, amount: int = 1) -> None:
+    def inc(self, name: str, amount: int = 1, **labels: str) -> None:
+        key = name
+        if labels:
+            rendered = ",".join(f'{key}="{value}"' for key, value in sorted(labels.items()))
+            key = f"{name}{{{rendered}}}"
         with self._lock:
-            self._values[name] = self._values.get(name, 0) + amount
+            self._values[key] = self._values.get(key, 0) + amount
 
     def get(self, name: str) -> int:
         with self._lock:
@@ -98,6 +102,7 @@ class ConsumerWatchdog:
         self._rebuilds = 0
         self._rebuild_failures = 0
         self._backlog = 0
+        self._backlog_error: str | None = None
         self._stalled = False
         self._fatal = False
         self._lock = threading.Lock()
@@ -186,10 +191,13 @@ class ConsumerWatchdog:
         if self._backlog_probe is None:
             return 0
         try:
-            return max(0, int(self._backlog_probe()))
+            backlog = max(0, int(self._backlog_probe()))
         except Exception as exc:
-            logger.warning("mq.watchdog.backlog_probe_failed", error=str(exc)[:200])
+            self._backlog_error = str(exc)[:300]
+            logger.warning("mq.watchdog.backlog_probe_failed", error=self._backlog_error)
             return 0
+        self._backlog_error = None
+        return backlog
 
     def _evaluate(self) -> None:
         backlog = self._read_backlog()
@@ -278,6 +286,8 @@ class ConsumerWatchdog:
                 "last_consume_at": self._last_consume_wall,
                 "idle_seconds": round(idle_seconds, 1),
                 "backlog": self._backlog,
+                "backlog_probe_enabled": self._backlog_probe is not None,
+                "backlog_error": self._backlog_error,
                 "messages_consumed": self._received,
                 "consecutive_receive_errors": self._consecutive_receive_errors,
                 "rebuilds": self._rebuilds,

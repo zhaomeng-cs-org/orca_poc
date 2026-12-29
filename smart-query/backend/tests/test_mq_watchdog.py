@@ -5,9 +5,11 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from app.core.config import Settings
 from app.mq.config import MqClientConfig
 from app.mq.consumer import PullEventConsumer
 from app.mq.envelope import EventEnvelope
+from app.mq.runtime import build_consumer_watchdog
 from app.mq.watchdog import ConsumerWatchdog, MetricsCounters, WatchdogConfig
 
 
@@ -228,6 +230,55 @@ def test_healthz_fragment_reports_stalled() -> None:
     assert fragment["status"] == "stalled"
     assert fragment["live"] is False
     assert watchdog.snapshot()["rebuild_failures"] == 1
+
+
+def test_runtime_builder_is_disabled_without_a_topic() -> None:
+    assert build_consumer_watchdog(Settings(mq_consumer_topic="")) is None
+
+
+def test_runtime_builder_enables_backlog_only_when_command_is_set() -> None:
+    without_probe = build_consumer_watchdog(Settings(mq_consumer_topic="smq-events"))
+    assert without_probe is not None
+    assert without_probe.snapshot()["backlog_probe_enabled"] is False
+
+    with_probe = build_consumer_watchdog(
+        Settings(
+            mq_consumer_topic="smq-events",
+            mq_backlog_command="mqadmin consumerProgress -n {namesrv} -g {group} -t {topic}",
+        )
+    )
+    assert with_probe is not None
+    assert with_probe.snapshot()["backlog_probe_enabled"] is True
+
+
+def test_backlog_probe_failure_is_visible_and_does_not_rebuild() -> None:
+    clock = FakeClock()
+    created: list[FakeConsumer] = []
+
+    def factory() -> FakeConsumer:
+        consumer = FakeConsumer(f"c{len(created)}")
+        created.append(consumer)
+        return consumer
+
+    def broken_probe() -> int:
+        raise RuntimeError("mqadmin missing")
+
+    watchdog = ConsumerWatchdog(
+        factory,
+        config=_config(),
+        clock=clock,
+        wall_clock=clock,
+        backlog_probe=broken_probe,
+    )
+    watchdog.start()
+    clock.advance(600)
+    watchdog.run_once()
+
+    snapshot = watchdog.snapshot()
+    assert len(created) == 1
+    assert snapshot["backlog_probe_enabled"] is True
+    assert snapshot["backlog_error"] == "mqadmin missing"
+    assert watchdog.liveness_ok is True  # probe failure alone is not a stall
 
 
 class FakeSdkMessage:

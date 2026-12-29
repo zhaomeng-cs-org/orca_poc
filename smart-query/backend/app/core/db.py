@@ -61,6 +61,12 @@ def create_session_factory(engine: AsyncEngine) -> SessionFactory:
 def pool_usage(engine: AsyncEngine, settings: Settings, service_name: str) -> dict[str, Any]:
     """Snapshot of the SQLAlchemy pool for ``/healthz``.
 
+    The engine is the source of truth: ``pool.size()`` and the pool's own
+    ``_max_overflow`` are what actually bound concurrency. ``settings`` is only
+    the *expected* configuration; when the two diverge (e.g. a stale engine or
+    a bad deployment override) the response carries ``mismatch: true`` instead
+    of raising, so the probe stays usable for diagnosis.
+
     ``waiting`` is read from asyncio.Queue's internal getter deque: SQLAlchemy
     2.0 does not expose waiters publicly, but operations teams need to see the
     queue building before it turns into ``SMQ-SYS-001`` timeouts.
@@ -71,6 +77,9 @@ def pool_usage(engine: AsyncEngine, settings: Settings, service_name: str) -> di
     queue_pool = cast(Any, pool)
     configured_size, configured_overflow = db_pool_settings(settings, service_name)
     size = int(queue_pool.size())
+    # ``_max_overflow`` is stable on QueuePool in SQLAlchemy 2.0; fall back to
+    # the configured value only if a custom pool does not expose it.
+    max_overflow = int(getattr(pool, "_max_overflow", configured_overflow))
     checked_out = int(queue_pool.checkedout())
     overflow = max(0, int(queue_pool.overflow()))
     waiting = 0
@@ -78,10 +87,10 @@ def pool_usage(engine: AsyncEngine, settings: Settings, service_name: str) -> di
     getters = getattr(queue, "_getters", None)
     if getters is not None:
         waiting = len(getters)
-    capacity = size + configured_overflow
+    capacity = size + max_overflow
     return {
         "size": size,
-        "max_overflow": configured_overflow,
+        "max_overflow": max_overflow,
         "capacity": capacity,
         "checked_out": checked_out,
         "overflow": overflow,
@@ -89,6 +98,9 @@ def pool_usage(engine: AsyncEngine, settings: Settings, service_name: str) -> di
         "utilization": round(checked_out / capacity, 3) if capacity else 0.0,
         "pool_timeout_seconds": settings.db_pool_timeout_seconds,
         "configured_size": configured_size,
+        "configured_max_overflow": configured_overflow,
+        "expected_capacity": configured_size + configured_overflow,
+        "mismatch": size != configured_size or max_overflow != configured_overflow,
     }
 
 

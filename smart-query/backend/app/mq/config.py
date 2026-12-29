@@ -30,7 +30,12 @@ class MqClientConfig:
         return cls(
             endpoints=os.environ.get("SMQ_MQ_ENDPOINTS", _DEFAULT_ENDPOINTS),
             namespace=os.environ.get("SMQ_MQ_NAMESPACE", ""),
-            request_timeout_seconds=int(os.environ.get("SMQ_MQ_REQUEST_TIMEOUT", "3")),
+            request_timeout_seconds=int(
+                os.environ.get(
+                    "SMQ_MQ_REQUEST_TIMEOUT_SECONDS",
+                    os.environ.get("SMQ_MQ_REQUEST_TIMEOUT", "3"),
+                )
+            ),
             producer_group=os.environ.get("SMQ_MQ_PRODUCER_GROUP", "smq-event-producer"),
             dedup_ttl_seconds=int(
                 os.environ.get("SMQ_MQ_DEDUP_TTL_SECONDS", str(_DEFAULT_DEDUP_TTL_SECONDS))

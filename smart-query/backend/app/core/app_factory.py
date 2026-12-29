@@ -23,6 +23,8 @@ from app.core.db import create_engine, create_session_factory, ping_database, po
 from app.core.errors import install_exception_handlers
 from app.core.logging import bind_request_id, clear_request_context, configure_logging, get_logger
 from app.core.redis import PermissionCache, RefreshTokenStore, create_redis, ping_redis
+from app.mq.metrics import MQ_METRICS
+from app.mq.runtime import ConsumerRuntime, start_consumer_watchdog
 
 logger = get_logger(__name__)
 
@@ -80,12 +82,20 @@ def build_health_router(service_name: str) -> APIRouter:
                 datasource_verification["available"] = False
         # Degraded (not fatal): the process is alive, the DB is the critical
         # dependency. Redis loss is tolerated per SMQ_RBAC_FINGERPRINT_MODE.
+        runtime: ConsumerRuntime | None = getattr(request.app.state, "mq_runtime", None)
+        mq_consumer = (
+            runtime.watchdog.healthz_fragment()
+            if runtime is not None
+            else {"status": "disabled", "live": True}
+        )
         return {
             "status": "ok" if db_ok else "degraded",
             "service": service_name,
             "version": request.app.version,
             "capabilities": _turn_capabilities(settings),
             "database_pool": pool_usage(request.app.state.engine, settings, service_name),
+            "mq_consumer": mq_consumer,
+            "mq_metrics": MQ_METRICS.snapshot(),
             "checks": {
                 "database": "ok" if db_ok else "unavailable",
                 "redis": "ok" if redis_ok else "unavailable",
@@ -154,6 +164,10 @@ def create_service_app(
         app.state.redis = redis
         app.state.permission_cache = PermissionCache(redis, settings)
         app.state.refresh_store = RefreshTokenStore(redis, settings)
+        # Only the data plane consumes events in M3; enable with
+        # SMQ_MQ_CONSUMER_TOPIC. The watchdog exposes liveness via /healthz.
+        mq_runtime = start_consumer_watchdog(settings) if service_name == "query-svc" else None
+        app.state.mq_runtime = mq_runtime
 
         if seed_on_startup and settings.bootstrap_on_startup:
             try:
@@ -166,6 +180,8 @@ def create_service_app(
         try:
             yield
         finally:
+            if mq_runtime is not None:
+                mq_runtime.stop()
             await redis.aclose()
             await engine.dispose()
             logger.info("service_stopped", service=service_name)

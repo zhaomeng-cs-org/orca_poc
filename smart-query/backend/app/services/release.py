@@ -40,6 +40,7 @@ from app.models.semantic import (
     SemanticTable,
     Synonym,
 )
+from app.outbox.service import enqueue_release_published
 from app.schemas.release import (
     ReleaseCreate,
     ReleasePublishRequest,
@@ -48,6 +49,7 @@ from app.schemas.release import (
 )
 from app.services import datasources as datasource_service
 from app.services import semantic as semantic_service
+from app.services.audit import record_audit
 
 logger = get_logger(__name__)
 
@@ -748,7 +750,7 @@ async def _commit_activation(
     return activation
 
 
-async def activate(
+async def _stage_activation(
     session: AsyncSession,
     tenant_id: uuid.UUID,
     release: Release,
@@ -758,6 +760,11 @@ async def activate(
     actor_id: uuid.UUID | None,
     reason: str | None,
 ) -> ReleaseActivation:
+    """Stage an activation and its Tier A outbox row (no commit yet).
+
+    The outbox insert shares the activation's transaction: if the commit fails,
+    neither the activation nor its event survives.
+    """
     old = await session.scalar(
         select(ReleaseActivation).where(
             ReleaseActivation.tenant_id == tenant_id,
@@ -782,6 +789,51 @@ async def activate(
     await _flush_activation(session, activation)
     if old is not None:
         old.superseded_by = activation.id
+    await enqueue_release_published(
+        session,
+        tenant_id=tenant_id,
+        release=release,
+        activation=activation,
+    )
+    # Audit is part of the same commit (never sent through MQ): activation,
+    # outbox row and audit row either all persist or none do.
+    record_audit(
+        session,
+        tenant_id=tenant_id,
+        action="release.activated",
+        user_id=actor_id,
+        resource_type="release",
+        resource_id=str(release.release_id),
+        detail={
+            "version": release.version,
+            "target_type": target_type,
+            "target_key": target_key,
+            "reason": reason,
+            "activation_id": str(activation.id),
+        },
+    )
+    return activation
+
+
+async def activate(
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    release: Release,
+    target_type: str,
+    target_key: str,
+    *,
+    actor_id: uuid.UUID | None,
+    reason: str | None,
+) -> ReleaseActivation:
+    activation = await _stage_activation(
+        session,
+        tenant_id,
+        release,
+        target_type,
+        target_key,
+        actor_id=actor_id,
+        reason=reason,
+    )
     return await _commit_activation(session, activation)
 
 

@@ -95,9 +95,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     )
 
 
-def pytest_collection_modifyitems(
-    config: pytest.Config, items: list[pytest.Item]
-) -> None:
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     if config.getoption("--run-mq") or os.environ.get("SMQ_MQ_TESTS") == "1":
         return
     skip = pytest.mark.skip(reason="need --run-mq (or SMQ_MQ_TESTS=1) and the MQ stack")

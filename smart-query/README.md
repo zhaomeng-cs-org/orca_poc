@@ -36,7 +36,7 @@ smart-query/
 │   ├── alembic.ini
 │   ├── alembic/
 │   │   ├── env.py           # 异步 Alembic，SMQ_DATABASE_URL 注入
-│   │   └── versions/        # 0001–0009（RBAC、语义层、会话审计、权限码归一化、username、数据源、语义层整改、发布/配额/审计/Agent 版本、Agent 单 active 版本）+ 202612291100/202612291200（轮次澄清与查询索引、按角色 usage）
+│   │   └── versions/        # 0001–0009（RBAC、语义层、会话审计、权限码归一化、username、数据源、语义层整改、发布/配额/审计/Agent 版本、Agent 单 active 版本）+ 202612291100/202612291200（轮次澄清与查询索引、按角色 usage）+ 202612291300（Tier A cp_outbox）
 │   ├── app/
 │   │   ├── core/            # config / db / redis / security / rbac / errors / contracts / logging / bootstrap / app_factory
 │   │   ├── models/          # base(mixins) / rbac / semantic / query
@@ -729,26 +729,35 @@ make test
   - `202612291100` 迁移：`0009` 上无 `clarification`/索引，升级后存在；降级删除后再次升级，`alembic check` 通过。
   - AgentScope 编排（53 条，含 3 条默认跳过的 live smoke）：30 条中文 golden question 以假模型替换 SQL 文本，真实走快照/工具/提示词/IR 校验/`execute_guarded_sql`，按 AST 断言表、聚合、时间过滤与维度，并断言事件序；6 条未登记指标/字段走 `clarify` 且零模型调用；自纠 1→2 次成功、3 次非法 SQL `SMQ-DP-003` 且零执行、执行错误重试后成功/耗尽 `SMQ-DP-005`、调用预算 `SMQ-DP-004`、慢模型超时 `SMQ-DP-004`；提示词缺失零调用、模板来自快照而非内联；工具过滤隐藏表/列/指标、模型请求隐藏列在执行层 `SMQ-DP-006`；`usage` 按角色写入 `dp_query_turn`；源码扫描无厂商 SDK 导入/具体模型 id。`@pytest.mark.llm` 3 条真实网关 smoke 默认跳过（`SMQ_RUN_LLM_TESTS=1` + `SMQ_LITELLM_API_BASE/API_KEY`）。
   - `202612291200` 迁移：空库/`202612291100` 上 `usage` 列升级、降级删除、再次升级，`alembic check` 通过。
+  - `202612291300` 迁移：空库升级建 `cp_outbox`（JSONB/状态/唯一 event_id/索引）、降级删除、再次升级，`alembic check` 通过。
+  - M3 outbox/审计：发布在同一事务写 activation + `cp_outbox` + `dp_audit_query_log`；语义 CRUD 写 `cp.semantic.changed`；relay 仅在 sender 成功后标 `sent`、失败保持 pending/attempts 增长、达上限标 failed、已 sent 不重发；Tier B 3 次重试后丢弃并计数；审计与 outbox 随业务事务回滚；backlog 解析 mqadmin offset 差值；`/healthz` 设置与 engine 池不一致时 `mismatch=true` 且仍 200。
   - 结果格式化与图表（13 条）：250 行结果截断为 200 行且 `row_count=250`/`truncated=true`、执行器截断标记、Decimal 保留标度字符串（`"123.4500"`/`"100"`）、naive 时间补 UTC、带偏移时间保留偏移、NULL 保持 `null`；单维度+单度量 `bar`、时间维度 `line`、双维度 `table`、占比且 ≤8 类 `pie`、>8 类不用 `pie`；LLM 建议在 `table` 规则下被采纳、非法建议回退 `table` 且 `reason` 含拒绝原因、非 `table` 规则忽略建议。
   - 容量与闸门（3 条）：池设为 1 并占满后请求 `503 SMQ-SYS-001`（`retryable`）；同一 model 两个并发导入一个成功、一个 `409 SMQ-SEM-002`（带 `model_id`）；占满唯一全局槽后另一 model 导入 `429 SMQ-SYS-002`。`/healthz.database_pool` 断言大小/借出/等待/利用率字段与 `capacity = size + max_overflow`。
 - 依赖 compose 中的 PostgreSQL（5433）与 Redis（6380）；默认使用测试库 `smq_test` 与 Redis DB 15，可用 `SMQ_TEST_DATABASE_URL` / `SMQ_TEST_REDIS_URL` 覆盖（会话开始会 DROP/CREATE 测试库，切勿指向真实库）。
 
-## 10. 事件总线 spike（RocketMQ 5.x，M3 前置）
+## 10. 事件总线（RocketMQ 5.x，M3 第一块）
 
-结论：采用 **RocketMQ 5.3.2 + 官方 gRPC Python 客户端**（`rocketmq-python-client` 5.1.2，按 commit 安装，不在 PyPI），详情与实测数字见 [`docs/mq-spike.md`](docs/mq-spike.md)，决策见 [ADR-0005](docs/adr/ADR-0005-rocketmq-client.md)。本轮**未接入业务主链路**。
+采用 **RocketMQ 5.3.2 + 官方 gRPC Python 客户端**（`rocketmq-python-client` 5.1.2，按 commit 安装，不在 PyPI），实测与选型见 [`docs/mq-spike.md`](docs/mq-spike.md) 与 [ADR-0005](docs/adr/ADR-0005-rocketmq-client.md)。M3 已接入 **Tier A outbox + relay、Tier B 直发、pull 消费者看门狗**；业务事件处理器（`query.completed` 等）在后续块接。
 
 ```bash
 make mq-up        # PostgreSQL + Redis + namesrv/broker/proxy（gRPC localhost:8081）
 cd backend && uv sync --extra mq
+python -m app.outbox.relay            # Tier A relay（独立进程；--once 只跑一批）
 make mq-test      # pytest tests/test_mq_spike.py --run-mq（默认无 MQ 时 skip）
 make mq-down
 ```
 
 - 主题由 compose 的一次性 `mqinit` 在 proxy 启动前创建；proxy 对未建主题会缓存 40402。
-- 幂等：`SET smq:mq:dedup:{event_id} 1 NX EX 86400`，处理失败时释放 claim。封装在 `backend/app/mq/`。
-- **消费用 pull（`SimpleConsumer`）+ 看门狗**：proxy 重启后 push/pull 实例都不能自愈，但 pull 重建便宜且可从 offset 续消费（实测约 2 s 恢复），broker 重启对 pull 透明。`ConsumerWatchdog` 连续 3 次 receive 失败或“空闲 ≥300 s 且 backlog ≥1”时重建 consumer，连续 3 次重建失败退出容器；`liveness_ok`/`healthz_fragment()` 暴露 stalled/fatal。backlog 探针由接入方注入（SDK 无 backlog API），M3 必须补齐。
-- **生产者分层**：`cp.release.published`、`cp.semantic.changed` 走同事务 outbox + relay，数据面另每 30 s 轮询 `release_version` 兜底；`query.completed`、`query.slow` 进程内重试 3 次后丢弃并计数 `mq_send_dropped_total{event_type}`；审计日志（006/导出/发布）**同步写库，绝不走 MQ**。
+- **Tier A 同事务 outbox**：`cp.release.published` / `cp.semantic.changed` 在状态变更的同一事务写入 `cp_outbox`（`event_id` 唯一），提交成功即不会丢事件；`app.outbox.relay` 轮询 pending → 发送 → 仅 broker ack 后标 `sent`，失败 `attempts+1` + 指数退避，达上限标 `failed` 并计数告警（不静默删除）。relay 用 `FOR UPDATE SKIP LOCKED`，可多副本；已 `sent` 的行不会重发。数据面另有 30 s `release_version` 轮询作为兜底（后续块接）。
+- **Tier B 直发**：`query.completed` / `query.slow` 走 `DirectEventPublisher`，进程内 3 次指数退避后丢弃，WARN + `mq_send_dropped_total{event_type}`。
+- **消费用 pull（`SimpleConsumer`）+ 看门狗**：proxy 重启后 push/pull 实例都不能自愈，但 pull 重建便宜且可从 offset 续消费（实测约 2 s 恢复），broker 重启对 pull 透明。`ConsumerWatchdog` 连续 3 次 receive 失败或“空闲 ≥300 s 且 backlog ≥1”时重建 consumer，连续 3 次重建失败退出容器；`/healthz.mq_consumer` 暴露 `status=ok|stalled|fatal`（disabled 表示未配置消费者），`/healthz.mq_metrics` 暴露 `mq_send_dropped_total`/`mq_outbox_*`/重建计数。设置 `SMQ_MQ_CONSUMER_TOPIC` 启用，`SMQ_MQ_BACKLOG_COMMAND` 提供 backlog 探针（mqadmin 的 offset 差值；SDK 无 backlog API）。
 - **重试与 DLQ**：消费组显式 `retryMaxTimes=3`（最多 4 次投递，约 20 s/跳），超限进 `%DLQ%<group>` 并告警；DLQ 保留约 7 天（`fileReservedTime=168`），到期前日巡检输出条数/event_type 汇总；重放仅限人工 `smq-dlq replay --group <g> --topic <t> --dry-run`（默认演练、二次确认，绝不自动）。
+
+### 10.1 审计与事件红线（M3）
+
+- **审计绝不走 MQ**：`dp_audit_query_log`（006 越权、导出、发布/激活等）必须在业务事务内**同步**写库，使用 `app.services.audit.record_audit()` 只 `session.add`，由调用方与业务变更一起提交。禁止把审计包装成 MQ 事件或后台任务：MQ 是 at-least-once，可能丢/延迟/重放，审计要求“业务成功则记录必然存在”。
+- 发布/激活在同一事务内写 activation、`cp_outbox` 与审计行；任一步失败则三者一起回滚（`tests/test_outbox.py` 覆盖）。
+- 006 拒绝路径没有业务事务可依附，仍用独立会话同步写库并 `commit`；写失败只记日志，不改变查询终态（这是唯一的“审计失败不影响业务”例外）。
 
 ## 11. 依赖版本
 
@@ -802,4 +811,4 @@ make typecheck   # mypy(strict, app/tests/alembic env) + vue-tsc --noEmit
 - **M0**：骨架、双服务、七版迁移、JWT + RBAC + 权限指纹、refresh 轮换吊销、测试、compose、前端空壳。
 - **M1**：数据源注册 CRUD + PG/Doris 适配器 + 只读探活（第一块）；语义层 / 指标 CRUD + YAML/CSV 导入 + validate + graph（第二块）；发布快照/门禁/激活/回滚、配额策略与生效值、审计查询、Agent/提示词版本（第三块，本次）；角色/用户管理留待后续。
 - **M2**：SQL 安全层（统一 IR、PG/Doris 解析回写、校验与行过滤/脱敏）、数据面会话/SSE 骨架（事件序、终态、心跳、断连取消、配额预检）、AgentScope + LiteLLM 问数编排（固定五工具、自纠、预算、按角色 usage），以及结果格式化（200 行预览、Decimal/时间/NULL 精度）、规则优先图表与可选 LLM 建议、Demo 脚本和 Locust 压测基线（`docs/perf-m2.md`）；Temporal / RocketMQ 编排与正式配额计量在后续块。
-- **M3**：SQL 执行、配额计量与审计闭环；RocketMQ 客户端 spike（选型与最小封装，见 §10）已完成，`query.completed` 等事件接入在后续块。
+- **M3**：SQL 执行、配额计量与审计闭环；第一块已落地 `/healthz` 池指标以 engine 为准（不一致标 `mismatch`）、`cp_outbox` 同事务 Tier A 事件与独立 relay、Tier B 直发、pull 消费者看门狗与 `/healthz.mq_consumer`、审计同事务红线；`query.completed` 等业务事件接入与配额计量在后续块。
