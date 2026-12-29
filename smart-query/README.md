@@ -27,10 +27,21 @@ smart-query/
 ├── README.md
 ├── docs/perf-m2.md          # M2 压测一页报告（环境、参数、P95/P99、瓶颈）
 ├── docs/m2-report.md        # 确定性 intent / format 通过率与阈值判断
+├── docs/m3-acceptance.md    # M3 五项验收（勾选式，含证据与已知缺口）
+├── docs/pre-launch-checklist.md  # 运维上线前检查单（环境/人工操作/未验证风险）
+├── docs/m3-delivery-report.md    # 第七块交付回报（镜像/端口/差异表/未做项）
+├── docs/ci-first-run.md     # 本地 make ci 结果与 CI 首次运行记录
 ├── docs/adr/                # 架构决策记录（ADR-0001 起）
 ├── docs/openapi/            # 入库的契约产物：admin.json / query.json / sse.json
 ├── scripts/demo_query.py    # 登录 → 建会话 → 一轮 SSE 的端到端 Demo
-├── deploy/docker-compose.yml# PostgreSQL 16 + Redis 7（带 healthcheck）
+├── deploy/
+│   ├── docker-compose.yml   # 轻量开发栈：PostgreSQL 16 + Redis 7（带 healthcheck）
+│   ├── docker-compose.mq.yml      # + RocketMQ 5.x namesrv/broker/proxy
+│   ├── docker-compose.export.yml  # + Temporal + MinIO
+│   ├── docker-compose.full.yml    # 全栈：以上全部 + 四个后端角色 + Nginx + LiteLLM
+│   ├── docker/              # backend.Dockerfile / frontend.Dockerfile / healthcheck.py
+│   ├── nginx/               # nginx.conf + conf.d/{smq.conf,proxy_common.inc}
+│   └── k8s/                 # Deployment/Service/ConfigMap/Secret 示例/Ingress/kustomization
 ├── backend/
 │   ├── pyproject.toml       # uv 管理；依赖精确固定；ruff / mypy(strict) / pytest 配置
 │   ├── perf/                # Locust 场景（ImportScenario / QueryScenario）与结果 CSV
@@ -79,6 +90,10 @@ cd frontend && npm run dev           # http://127.0.0.1:5173（/api/v1/* 已代�
 ```
 
 > 宿主端口使用 **5433 / 6380**（而非 5432 / 6379），compose、`.env.example` 与测试代码保持一致，便于与机器上其它 PostgreSQL/Redis 共存。
+
+> 需要**完整拓扑**（Temporal + RocketMQ + MinIO + Nginx 前端 + LiteLLM）时，用
+> `make stack-up` 起 `deploy/docker-compose.full.yml`，然后访问 `http://localhost:8080`。
+> 镜像、端口、环境变量与 K8s 清单的对应关系见 §17 部署。
 
 启动 `admin-svc` 时执行幂等 seed：默认租户、**26 个权限点**（`resource:action`）、`super_admin` 角色、超级管理员用户（邮箱/密码来自 `SMQ_BOOTSTRAP_ADMIN_*`）。seed 对已存在的权限行做 upsert（同步名称/描述/资源/动作），因此重复启动安全。`query-svc` 不 seed、不写 RBAC。
 
@@ -832,7 +847,7 @@ make test-serial   # uv run pytest —— 仅排查用
 - **CI 与本地的主跑法都是 `pytest -n 4`（`make test`）**。串行（`make test-serial`）
   只用于定位单个失败，**串行绿不能作为测试隔离性的证据**：顺序依赖、共享状态、
   未隔离的 fixture 只有在并行/打乱顺序时才会暴露。
-- `pytest` + `pytest-asyncio` + `httpx.AsyncClient` + `asgi-lifespan`，真实走 ASGI 与 PostgreSQL/Redis；当前全量 `-n 4` 为 **453 passed, 9 skipped**（含导出 17 条、导出逐页审计/再守卫 7 条、管理面 query-history 6 条、SQL 留痕 13 条、写入点结构守卫 5 条、`/healthz.outbox` 4 条、OpenAPI 漂移 4 条、SSE 契约 13 条、迁移回放 6 条）。9 个 skip 为 6 条真实 MQ spike（未加 `--run-mq`）+ 3 条 LiteLLM live smoke；dpsql 分支报告的 4 skip 是其环境未安装 mq extra 时整个 `test_mq_spike` 模块只记 1 个 skip（+3 条 LLM），本环境装了 mq extra，故按 6 个用例分别 skip。
+- `pytest` + `pytest-asyncio` + `httpx.AsyncClient` + `asgi-lifespan`，真实走 ASGI 与 PostgreSQL/Redis；当前全量 `-n 4` 为 **453 passed, 9 skipped**（含导出 17 条、导出逐页审计/再守卫 7 条、管理面 query-history 6 条、SQL 留痕 13 条、写入点结构守卫 5 条、`/healthz.outbox` 4 条、OpenAPI 漂移 4 条、SSE 契约 13 条、迁移回放 6 条）。9 个 skip 为 6 条真实 MQ spike（未加 `--run-mq`）+ 3 条 LiteLLM live smoke；**未安装可选 `mq` extra 时**（`make ci` 的 `uv sync --locked` 就是这种情况）整个 `test_mq_spike` 模块只记 1 个 skip，表现为 **453 passed, 4 skipped**，`passed` 数不变。
 - `pytest -n 4`（pytest-xdist）：每个 worker 使用独立测试库 `smq_test_gwN` 与 Redis 逻辑 DB（xdist 下固定为 1..N），互不 DROP/flush 干扰。
 - 会话开始时 DROP/CREATE 独立测试库 `smq_test`，执行 `alembic upgrade head`，并 flush Redis DB 15 —— 可重复运行。`tests/test_migration_0004.py` 另建临时库，在 0003 上灌入旧权限/角色/用户数据后升级到 head，断言旧授权直接映射为新码、无重复 link、孤立码被删。
 - **并行 worktree 必须换独立测试库**：默认测试库 `smq_test`（以及 xdist 的 `smq_test_gwN`）是**整机共享**的；两个 worktree 同时跑 pytest 时，会话开始的 `DROP DATABASE ... WITH (FORCE)` 会互相打断（表现为迁移版本错乱、表突然消失）。并行工作区请各自指定独立库名，例如
@@ -910,7 +925,7 @@ make mq-down
 
 - 后端直接依赖已在 `pyproject.toml` 中**精确固定**（`==`）到本轮验证通过的版本（fastapi 0.169.1、sqlalchemy 2.0.59、alembic 1.20.1、pydantic 2.14.4、redis 6.4.0、pyjwt 2.15.1、aiomysql 0.3.2、PyYAML 6.0.5、python-multipart 0.0.20、pglast 8.9、sqlglot 30.41.0、agentscope 2.0.13、litellm 1.115.1、temporalio 1.38.0、boto3 1.45.9 等）；压测依赖 `locust==2.43.1` 仅在 `dev` 组，不进入运行时镜像。
 - `backend/uv.lock` **不入库**：仓库所在网络的 git 代理限制单次上传约 100KB，`uv.lock`（约 364KB）推送被拒（`OversizedFiles`）。本地/CI 需要时用 `uv lock` 自行生成。
-- **CI 方案（M1 落地流水线时启用）**：CI 中先执行 `uv lock` 生成锁文件，缓存 key 使用 `pyproject.toml` 的哈希；安装阶段使用 `uv sync --locked`，随后运行 `uv lock --check` 校验锁文件与 `pyproject.toml` 一致。锁文件只在 CI/本地生成，不提交到仓库，避免与 `pyproject.toml` 双写漂移。
+- **CI 已落地**：`make ci` 是唯一实现，`.github/workflows/ci.yml` 的四个 job（ruff+mypy / 前端 lint+typecheck+test+build / `pytest -n 4` / 契约漂移）各自只调用对应的 `make ci-*` 子目标，不再重写命令。CI 先执行 `uv lock` 生成锁文件，再 `uv sync --locked` 安装，最后 `uv lock --check` 校验；锁文件仍不入库（同上一条代理限制）。**CI 尚未首次运行**，本地 `make ci` 已通过，记录见 [`docs/ci-first-run.md`](docs/ci-first-run.md)。
 - 前端 `frontend/package-lock.json` 已入库，`npm ci` 可复现安装。
 
 ## 12. lint / 类型检查
@@ -961,17 +976,29 @@ cd frontend && npm test   # Vitest：图表边界态、权限码、SSE 生成物
 - **M0**：骨架、双服务、七版迁移、JWT + RBAC + 权限指纹、refresh 轮换吊销、测试、compose、前端空壳。
 - **M1**：数据源注册 CRUD + PG/Doris 适配器 + 只读探活（第一块）；语义层 / 指标 CRUD + YAML/CSV 导入 + validate + graph（第二块）；发布快照/门禁/激活/回滚、配额策略与生效值、审计查询、Agent/提示词版本（第三块，本次）；角色/用户管理留待后续。
 - **M2**：SQL 安全层（统一 IR、PG/Doris 解析回写、校验与行过滤/脱敏）、数据面会话/SSE 骨架（事件序、终态、心跳、断连取消、配额预检）、AgentScope + LiteLLM 问数编排（固定五工具、自纠、预算、按角色 usage），以及结果格式化（200 行预览、Decimal/时间/NULL 精度）、规则优先图表与可选 LLM 建议、Demo 脚本和 Locust 压测基线（`docs/perf-m2.md`）；Temporal / RocketMQ 编排与正式配额计量在后续块。
-- **M3**：SQL 执行、配额计量与审计闭环；第一块已落地 `/healthz` 池指标以 engine 为准（不一致标 `mismatch`）、`cp_outbox` 同事务 Tier A 事件与独立 relay、Tier B 直发、pull 消费者看门狗与 `/healthz.mq_consumer`、审计同事务红线；第二块已落地唯一执行入口收口（SELECT 白名单/强制 LIMIT/只读事务/语句超时）、`/healthz.outbox` 积压指标与 `degraded`、Temporal `ExportQueryWorkflow`（两处权限复核、分页幂等、CSV+BOM、S3 预签名）、`dp_export_task` 与 20 s 同步硬上限；`query.completed` 等业务事件接入与配额计量在后续块。
+- **M3**：SQL 执行、配额计量与审计闭环，全部七块已交付：
+  - **第一块（事件总线）**：`/healthz` 池指标以 engine 为准（不一致标 `mismatch`）、`cp_outbox` 同事务 Tier A 事件与独立 relay、Tier B 直发、pull 消费者看门狗与 `/healthz.mq_consumer`、canary 心跳、审计同事务红线。
+  - **第二块（SQL 执行与导出骨架）**：唯一执行入口 `execute_guarded_sql`（SELECT 白名单/强制 LIMIT/只读事务/语句超时）、`/healthz.outbox` 积压指标与 `degraded`、Temporal `ExportQueryWorkflow`（两处权限复核、分页幂等、CSV+BOM、S3 预签名）、`dp_export_task` 与 20 s 同步硬上限。
+  - **第三块（业务事件与配额）**：`query.completed/failed/slow` 业务事件、按角色 usage 汇总与配额计量预检落地。
+  - **第四块（前端问答页与契约）**：问答页、SSE 状态机、契约产物（OpenAPI + SSE）与生成类型。
+  - **第五块（管理面一）**：数据源、语义层、发布与门禁页面。
+  - **第六块（管理面二）**：只读历史问答、审计、配额与 Agent 版本页面。
+  - **第七块（交付骨架）**：一镜像四角色的多阶段镜像、Nginx（SSE/5 MiB/路由）、全栈 compose 与 K8s 清单（liveness/readiness、资源、`envFrom`、占位 Secret）、最小 CI（`make ci` + 四 job）、验收清单 [`docs/m3-acceptance.md`](docs/m3-acceptance.md) 与上线前检查单 [`docs/pre-launch-checklist.md`](docs/pre-launch-checklist.md)。仍有两个 release blocker（真实 MinIO 镜像拉取受限、Doris 实例未提供），状态以验收清单为准。
 
 ## 15. M3 验收与发布阻塞项
 
-M3 收尾有两项 release blocker：**真实 RocketMQ 主链路**与 **MinIO 对象存储**。状态以现场记录为准，
-不接受“应该可以”：
+M3 验收共五项（`dp_query_sql` 四态与导出 `turn_id`、真实 RocketMQ、真实 MinIO 预签名、
+Doris 五项 smoke、Temporal/MinIO/Nginx 真实拓扑），逐项验证方式、证据文件与“已知缺口”见
+[`docs/m3-acceptance.md`](docs/m3-acceptance.md)。其中两项仍是 release blocker：
+**MinIO 对象存储**与 **Doris 真实实例**。状态以现场记录为准，不接受“应该可以”：
 
-| Blocker | 当前状态 | 证据 / 下一步 |
+| 验收项 | 当前状态 | 证据 / 下一步 |
 | --- | --- | --- |
+| **`dp_query_sql` 四态 + 导出 `turn_id`** | **已验证（2026-12-29）** | 真实 PG16/Redis、隔离库、只测不改；`35 passed`（三个证据文件），全量 `453 passed / 9 skipped`。见 [`docs/m3-acceptance.md`](docs/m3-acceptance.md) 第 1 项。 |
 | **真实 RocketMQ 主链路** | **已验证（2026-12-29，可放行）** | 生产 activation→`cp_outbox` 同事务、relay→真实 broker、消费→Redis 去重与 `release_sync`、同 `event_id` 幂等、broker 停机 30–60s 时 30s 轮询兜底（实测 17.4s）、canary 恢复（51.8s）、`outbox.pending_stuck_over_2m` 2 分钟后 0→3、Tier B 断链不阻塞 SSE。逐条命令、输出与耗时见 [`docs/verification-m3-brokers.md`](docs/verification-m3-brokers.md)；`/healthz` 完整快照见 [`docs/verification-m3-brokers/healthz-query-svc.json`](docs/verification-m3-brokers/healthz-query-svc.json)。现场发现并修复了 Python 3.12 下后台线程竞争首次 import 的 `_DeadlockError`（统一启动预热 `app/core/preload.py` + [ADR-0007](docs/adr/ADR-0007-background-thread-import-preload.md) + 回归测试）。未单独验证项（agent activate、Doris）在文档 §10 列明。 |
-| **MinIO 对象存储** | **仍未验证（阻塞）** | 本环境无法匿名拉取 `minio/minio` / `minio/mc`（Docker Hub 与 Quay 均 `access denied`），导出链路实测用的是 moto S3 兼容服务。放行前必须：可拉取 MinIO 镜像 → `make export-up` → 用真实 MinIO 重跑导出并检查控制台与 presigned 下载，详见 §8.13。 |
+| **MinIO 真实实例导出 + 预签名 15 分钟** | **仍未验证（阻塞）** | 本环境无法拉取 `minio/minio` / `minio/mc`（Docker Hub 与 Quay 均 `access denied`）；自动化用 `FakeStorage`，交付中曾用 moto 手工跑通，但无仓库内证据。放行前必须：可拉取镜像 → 起 MinIO → 导出并手动打开预签名链接、验证 15 分钟后 403，详见 [`docs/m3-acceptance.md`](docs/m3-acceptance.md) 第 3 项与 §8.13。 |
+| **Doris 五项真实 smoke** | **仍未验证（阻塞）** | 无 Doris 实例，现有仅 aiomysql mock。需 owner 提供 Doris 2.1 只读账号后逐项执行，见 [`docs/m3-acceptance.md`](docs/m3-acceptance.md) 第 4 项。 |
+| **Temporal/MinIO/Nginx 真实拓扑导出** | **未验证** | 仅 ASGI + FakeStorage；真实拓扑依赖 MinIO 镜像，见 [`docs/m3-acceptance.md`](docs/m3-acceptance.md) 第 5 项。 |
 
 可复用的连续主链路验证脚本：[`scripts/verify-mq-mainlink.sh`](scripts/verify-mq-mainlink.sh)（不要求 CI 运行）。
 
@@ -993,3 +1020,142 @@ M3 收尾有两项 release blocker：**真实 RocketMQ 主链路**与 **MinIO �
 - `dp_export_sql` 是 append-only：每执行一页（成功或失败）追加一行，重试再追加，禁止 UPDATE/DELETE 审计行；`executed_sql` 必须是实际传给 adapter 的语句（含分页包装器与 `LIMIT/OFFSET`），不是轮次记录里的 SQL。
 - 写 `dp_export_sql` 前先校验 `export_id` / `turn_id` 是否存在，不存在写 NULL 并记入 `details.stale_refs`；不要把清理/级联删除变成外键报错。M3 不运行该表的清理任务（保留策略未定）。
 - **审计只存 SQL 文本与占位参数，不存绑定值**（有意为之，不要改设计）：这样能证明“查了什么结构”而不复制租户/用户标识或业务数据；要查具体值请走业务库自己的审计。`COUNT(*)` 也按真实查询记一行（`page_no=0`、`audit_kind=count`）。
+
+## 17. 部署
+
+本节是 M3 交付骨架的说明。**compose 是本地开发权威，K8s 是部署权威**；两套使用同一组
+镜像名、端口和环境变量名，差异只允许出现在注释性/编排性内容（见 §17.6）。验收状态见
+[`docs/m3-acceptance.md`](docs/m3-acceptance.md)，上线操作见
+[`docs/pre-launch-checklist.md`](docs/pre-launch-checklist.md)。
+
+### 17.1 一个后端镜像，四种角色
+
+`deploy/docker/backend.Dockerfile` 多阶段构建（builder `uv sync --frozen --no-dev` →
+runtime 仅拷贝 `.venv` 与代码），**非 root（uid 10001）**，只带运行期依赖。
+角色不在镜像里区分，由启动命令决定：
+
+| 角色 | 命令 | 进程 |
+| --- | --- | --- |
+| admin-svc | `uvicorn app.admin.main:app --host 0.0.0.0 --port 8001` | 控制面 HTTP |
+| query-svc | `uvicorn app.query.main:app --host 0.0.0.0 --port 8002` | 数据面 HTTP + SSE + consumer |
+| export-worker | `python -m app.export.worker` | Temporal worker |
+| outbox-relay | `python -m app.outbox.relay` | `cp_outbox` → RocketMQ |
+
+前端 `deploy/docker/frontend.Dockerfile`：Node 22 构建（`npm ci && npm run build`，含
+`vue-tsc` 与契约生成）→ `nginx:1.27-alpine` 静态托管，**不再跑 Vite dev server**。
+镜像内已带 `deploy/nginx/{nginx.conf,conf.d/*}`。
+
+镜像名与标签统一：`smq/backend:${VERSION}`、`smq/frontend:${VERSION}`。
+compose 与 K8s 使用同一个 `VERSION`；仓库示例为 `1.0.0`。
+
+构建（上下文是 `smart-query/` 根目录）：
+
+```bash
+cd backend && uv lock            # uv.lock 不入库，构建前必须存在
+cd ..
+VERSION=1.0.0 docker build -f deploy/docker/backend.Dockerfile  -t smq/backend:1.0.0  .
+VERSION=1.0.0 docker build -f deploy/docker/frontend.Dockerfile -t smq/frontend:1.0.0 .
+```
+
+> 后端镜像的 `HEALTHCHECK` 调用 `/app/healthcheck.py`（打 `/healthz`）；worker/relay 没有
+> HTTP 端口，compose 用 `pgrep` 覆盖，K8s 用 exec 探针。
+
+### 17.2 端口
+
+| 组件 | 容器内 | compose 宿主 | K8s |
+| --- | --- | --- | --- |
+| admin-svc | 8001 | 8001 | Service 8001（ClusterIP） |
+| query-svc | 8002 | 8002 | Service 8002（ClusterIP） |
+| frontend/Nginx | 8080 | 8080 | Service 8080 + Ingress |
+| PostgreSQL 16 | 5432 | 5433 | 由平台提供（`smq-postgres.smq.svc:5432`） |
+| Redis 7 | 6379 | 6380 | `smq-redis.smq.svc:6379` |
+| Temporal | 7233 / UI 8088 | 7233 / 8088 | `smq-temporal.smq.svc:7233` |
+| RocketMQ proxy (gRPC) | 8081 | 8081 | `smq-rocketmq-proxy.smq.svc:8081` |
+| RocketMQ namesrv | 9876 | 9876 | `smq-rocketmq-namesrv.smq.svc:9876` |
+| MinIO | 9000 / 9001 | 9000 / 9001 | `smq-minio.smq.svc:9000` |
+| LiteLLM | 4000 | 4000 | `smq-litellm.smq.svc:4000` |
+
+### 17.3 环境变量清单
+
+全部后端变量 `SMQ_` 前缀，完整样例在 [`.env.example`](.env.example)；K8s 的非敏感部分在
+`deploy/k8s/configmap.yaml`，敏感部分在 `deploy/k8s/secret.example.yaml`（仅占位符）。
+按组：
+
+| 组 | 变量 |
+| --- | --- |
+| 运行时 | `SMQ_ENVIRONMENT` `SMQ_DEBUG` `SMQ_LOG_LEVEL` `SMQ_LOG_JSON` |
+| 数据库/池 | `SMQ_DATABASE_URL`(Secret) `SMQ_ADMIN_DB_POOL_SIZE` `SMQ_ADMIN_DB_MAX_OVERFLOW` `SMQ_QUERY_DB_POOL_SIZE` `SMQ_QUERY_DB_MAX_OVERFLOW` `SMQ_DB_POOL_TIMEOUT_SECONDS` `SMQ_DB_HEALTH_TIMEOUT_SECONDS` |
+| Redis/RBAC | `SMQ_REDIS_URL`(Secret) `SMQ_RBAC_FINGERPRINT_MODE` `SMQ_REDIS_PERM_TTL_SECONDS` `SMQ_REDIS_KEY_PREFIX` |
+| 鉴权 | `SMQ_JWT_SECRET`(Secret) `SMQ_ACCESS_TOKEN_TTL_MINUTES` `SMQ_REFRESH_TOKEN_TTL_HOURS` |
+| 引导 | `SMQ_BOOTSTRAP_ON_STARTUP` `SMQ_BOOTSTRAP_TENANT_CODE` `SMQ_BOOTSTRAP_ADMIN_EMAIL` `SMQ_BOOTSTRAP_ADMIN_PASSWORD`(Secret) |
+| 导入闸门 | `SMQ_IMPORT_MAX_CONCURRENCY` `SMQ_IMPORT_LOCK_TTL_SECONDS` |
+| 数据源 | `SMQ_DATASOURCE_*`（pool/超时/行数上限） |
+| 问数/SSE | `SMQ_TURN_GENERATOR` `SMQ_TURN_LLM_MAX_CALLS` `SMQ_TURN_LLM_TIMEOUT_SECONDS` `SMQ_TURN_CHART_LLM_SUGGESTION` `SMQ_TURN_MAX_TOOL_CALLS` `SMQ_SSE_HEARTBEAT_SECONDS` `SMQ_SSE_TURN_TIMEOUT_SECONDS` `SMQ_LITELLM_API_BASE` `SMQ_LITELLM_API_KEY`(Secret) |
+| 事件总线 | `SMQ_MQ_ENDPOINTS` `SMQ_MQ_NAMESPACE` `SMQ_MQ_EVENT_TOPIC` `SMQ_MQ_CONSUMER_GROUP` `SMQ_MQ_CONSUMER_TOPIC` `SMQ_MQ_BUSINESS_EVENTS_ENABLED` `SMQ_MQ_BACKLOG_NAMESRV` `SMQ_MQ_CANARY_*` |
+| Temporal/导出 | `SMQ_TEMPORAL_HOST` `SMQ_TEMPORAL_NAMESPACE` `SMQ_TEMPORAL_TASK_QUEUE` `SMQ_EXPORT_PAGE_SIZE_DEFAULT` `SMQ_EXPORT_PAGE_SIZE_MAX` `SMQ_EXPORT_MAX_ROWS` |
+| 对象存储 | `SMQ_STORAGE_ENDPOINT_URL` `SMQ_STORAGE_BUCKET` `SMQ_STORAGE_REGION` `SMQ_STORAGE_SECRET_REF` `SMQ_STORAGE_PRESIGN_TTL_SECONDS`；凭据用 `SMQ_STORAGE_SECRET`(Secret，JSON) |
+
+### 17.4 Compose
+
+- 轻量开发栈：`make compose-up`（PostgreSQL + Redis）、`make mq-up`（+ RocketMQ）、
+  `make export-up`（+ Temporal + MinIO）。
+- 全栈：`make stack-up` → `deploy/docker-compose.full.yml`，包含 PostgreSQL、Redis、
+  Temporal（auto-setup + UI + namespace init + 独立 database）、RocketMQ
+  （namesrv/broker/proxy，proxy 暴露 gRPC 8081）、MinIO、admin-svc、query-svc、
+  export-worker、outbox-relay、frontend/Nginx、LiteLLM 网关。访问 `http://localhost:8080`。
+
+### 17.5 K8s
+
+`deploy/k8s/` 提供 Deployment/Service/ConfigMap/Secret 示例、Ingress（指向 Nginx）、迁移 Job
+与 kustomization。要点：
+
+- **liveness** 只看进程：admin/query 用 `tcpSocket`，worker/relay 用 `pgrep`，Nginx 用 `/healthz`。
+- **readiness** 看依赖：`healthcheck.py readiness` 解析 `/healthz` 的
+  `checks.database` / `checks.redis`，任一不可用即移出 Service。
+- 每个容器都有 `resources.requests/limits`；配置通过 `envFrom` 注入 ConfigMap + Secret。
+- **Secret 只用占位符**（`change-me`），`secret.example.yaml` 不在 kustomization 中；
+  真实凭据不进 git。
+
+### 17.6 compose ↔ K8s 差异表（权威说明）
+
+**权威**：本地开发以 compose（`docker-compose.full.yml` 与轻量叠加文件）为准；
+部署以 `deploy/k8s/` 为准。以下差异都是编排层差异，**镜像名、进程端口、`SMQ_*` 变量名完全一致**。
+
+| 项 | Compose（本地权威） | K8s（部署权威） | 性质 |
+| --- | --- | --- | --- |
+| 镜像 | `smq/backend:${VERSION}` / `smq/frontend:${VERSION}`，可 `build:` | 同名同标签，由 `kustomization.yaml` 的 `images:` 统一改 tag | 一致 |
+| 进程端口 | 8001 / 8002 / 8080 | 相同（Service `targetPort`） | 一致 |
+| 环境变量名 | `SMQ_*` | `SMQ_*`（ConfigMap + Secret） | 一致 |
+| Nginx upstream | `admin-svc:8001` / `query-svc:8002` | 同名 Service | 一致 |
+| 中间件地址 | `postgres` / `redis` / `temporal` / `mqproxy` / `minio` / `litellm` | `smq-*.smq.svc` | 主机名不同，端口一致 |
+| 中间件生命周期 | compose 负责启停 | 平台/独立清单提供，本目录只引用 | 编排差异 |
+| 配置来源 | `environment:` + `x-backend-env` 锚点 + dev 默认值 | ConfigMap + Secret | 编排差异 |
+| 凭据 | dev 默认值（`change-me` 级），仅本地 | Secret 占位符，真实值在密钥管理 | 编排差异 |
+| 健康检查 | `healthcheck:`（readiness 脚本 / pgrep） | `livenessProbe` + `readinessProbe` | 语义一致，字段不同 |
+| 资源限制 | 未设置（本地不限制） | requests/limits 全量 | 编排差异 |
+| 副本数 | 各 1 | admin/query/frontend 2，worker/relay 1 | 编排差异 |
+| 外部入口 | 宿主端口 8080 | Ingress + TLS → frontend Service | 编排差异 |
+| 迁移 | 手动 `make migrate` | `migrate-job.yaml`（单独 apply） | 编排差异 |
+| LiteLLM | compose 启网关并挂 `litellm-config.yaml` | 只配 `SMQ_LITELLM_API_BASE`，网关由平台提供 | 编排差异 |
+
+> 差异只允许是上表“编排差异”列的内容；任何镜像名、端口或 `SMQ_*` 变量名的不同都算缺陷。
+
+### 17.7 Nginx 关键配置（不能动的行）
+
+`deploy/nginx/conf.d/smq.conf` 逐行注释；最容易被误删的三处：
+
+- `proxy_buffering off;` / `proxy_cache off;`：SSE 不能被缓冲或缓存，否则事件成批到达或重放。
+- `proxy_read_timeout 60s;`：后端同步执行硬上限 20 s，**本值必须大于 20 s**；调小会让 Nginx
+  先于后端掐断连接，客户端收不到终态事件。
+- `proxy_next_upstream off;`：SSE 请求绝不重试，否则会起第二个轮次、重复审计与模型调用。
+- `client_max_body_size 5m;`：与后端 5 MiB 导入上限对齐，先在最外层挡掉超大请求。
+
+### 17.8 CI
+
+`make ci` 是唯一实现；`.github/workflows/ci.yml` 四个 job 分别调用
+`make ci-lint`（ruff + mypy）、`make ci-frontend`（lint + vue-tsc + test + build）、
+`make ci-test`（`pytest -n 4`，services 起 PG16 + Redis7）、`make ci-contract`
+（OpenAPI + SSE 契约漂移）。不做镜像构建、不做部署。**本地 `make ci` 已通过
+（453 passed / 4 skipped，未装 `mq` extra；装 extra 时 9 skipped，passed 数不变），
+GitHub Actions 待首次运行**；记录见
+[`docs/ci-first-run.md`](docs/ci-first-run.md)。
