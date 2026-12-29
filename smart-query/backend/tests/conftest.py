@@ -13,6 +13,7 @@ import sys
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 import asyncpg
 import pytest
@@ -27,17 +28,38 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 
 # Overridable so CI can point at another PostgreSQL/Redis. The test database is
 # dropped and recreated on every run — never point this at a real database.
-TEST_DB_URL = os.environ.get(
+#
+# Under ``pytest -n`` every xdist worker runs the session-scoped reset below. If
+# they shared one database they would drop and recreate it out from under each
+# other, so each worker gets its own database name and Redis logical DB. Without
+# xdist the base names are used unchanged.
+_XDIST_WORKER = os.environ.get("PYTEST_XDIST_WORKER")
+_BASE_TEST_DB_URL = os.environ.get(
     "SMQ_TEST_DATABASE_URL", "postgresql+asyncpg://smq:smq@localhost:5433/smq_test"
 )
-_test_url = make_url(TEST_DB_URL)
-TEST_DB_NAME = _test_url.database or "smq_test"
+_test_url = make_url(_BASE_TEST_DB_URL)
+_base_db_name = _test_url.database or "smq_test"
+TEST_DB_NAME = f"{_base_db_name}_{_XDIST_WORKER}" if _XDIST_WORKER else _base_db_name
+TEST_DB_URL = _test_url.set(database=TEST_DB_NAME).render_as_string(hide_password=False)
 ADMIN_DSN = (
     _test_url.set(database="postgres")
     .render_as_string(hide_password=False)
     .replace("postgresql+asyncpg://", "postgresql://", 1)
 )
-REDIS_URL = os.environ.get("SMQ_TEST_REDIS_URL", "redis://localhost:6380/15")
+
+
+def _per_worker_redis_url(url: str) -> str:
+    """Give each xdist worker its own Redis logical DB so flushdb cannot race."""
+    if not _XDIST_WORKER:
+        return url
+    worker_index = int(_XDIST_WORKER.removeprefix("gw"))
+    parts = urlsplit(url)
+    return urlunsplit(
+        (parts.scheme, parts.netloc, f"/{1 + worker_index}", parts.query, parts.fragment)
+    )
+
+
+REDIS_URL = _per_worker_redis_url(os.environ.get("SMQ_TEST_REDIS_URL", "redis://localhost:6380/15"))
 
 ADMIN_EMAIL = "admin@example.com"
 ADMIN_PASSWORD = "AdminPass123!"

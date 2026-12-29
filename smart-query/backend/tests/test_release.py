@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import uuid
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
@@ -17,6 +18,8 @@ from sqlalchemy.exc import IntegrityError
 from tests.conftest import auth_header, create_datasource, create_user
 
 SECRET_ENV = "SMQ_TEST_SEMANTIC_SECRET"
+# A barrier that never fills must fail the round, not hang the suite forever.
+BARRIER_TIMEOUT_SECONDS = 10.0
 SNAPSHOT_KEYS = {
     "datasources",
     "tables",
@@ -473,34 +476,65 @@ async def _current_activation_count(
     return len(rows)
 
 
-def _inject_commit_integrity_error(
-    monkeypatch: pytest.MonkeyPatch,
-) -> list[bool]:
-    """Fail the next commit that carries an activation, like a unique race.
+async def _activation_count(
+    admin_app: FastAPI, tenant_id: str, target_type: str, target_key: str
+) -> int:
+    """Count every activation row for a target, current or not.
 
-    The flush path is covered by the DB-level tests; this reaches the commit
-    branch of ``_commit_activation`` without a real concurrent writer. Other
-    commits (helpers, audit) pass through untouched.
+    A failed publish must leave *no* activation behind, not merely no *current*
+    one; asserting only on ``is_current`` would miss a leaked stale row.
+    """
+    from app.models.semantic import ReleaseActivation
+
+    factory = admin_app.state.session_factory
+    async with factory() as session:
+        rows = list(
+            (
+                await session.scalars(
+                    select(ReleaseActivation).where(
+                        ReleaseActivation.tenant_id == uuid.UUID(tenant_id),
+                        ReleaseActivation.target_type == target_type,
+                        ReleaseActivation.target_key == target_key,
+                    )
+                )
+            ).all()
+        )
+    return len(rows)
+
+
+@pytest.fixture
+def commit_error_injector() -> Iterator[dict[str, bool]]:
+    """Patch ``AsyncSession.commit`` for one test, restoring it explicitly.
+
+    The patch lives in a fixture rather than the test body so the real method is
+    reinstated on teardown even when an assertion fails mid-flight. A
+    class-level patch left installed would silently swallow the activation
+    commit in later tests, which under xdist shows up as intermittent false
+    greens. ``armed`` lets a test finish its setup commits first; only the first
+    activation-carrying commit after arming fails.
     """
     from app.models.semantic import ReleaseActivation
     from sqlalchemy.ext.asyncio import AsyncSession
 
     original_commit = AsyncSession.commit
-    fired = [False]
+    state = {"armed": False, "fired": False}
 
     async def commit_raises_once(self: AsyncSession) -> None:
         carries_activation = any(
             isinstance(obj, ReleaseActivation) for obj in self.identity_map.values()
         )
-        if carries_activation and not fired[0]:
-            fired[0] = True
+        if state["armed"] and not state["fired"] and carries_activation:
+            state["fired"] = True
             raise IntegrityError(
                 "INSERT INTO cp_release_activation", {}, Exception("simulated unique race")
             )
         await original_commit(self)
 
-    monkeypatch.setattr(AsyncSession, "commit", commit_raises_once)
-    return fired
+    AsyncSession.commit = commit_raises_once  # type: ignore[method-assign]
+    try:
+        yield state
+    finally:
+        AsyncSession.commit = original_commit  # type: ignore[method-assign]
 
 
 async def test_concurrent_publish_same_target_never_returns_500(
@@ -573,7 +607,7 @@ async def test_concurrent_first_publish_reports_real_current(
         result = await original_run_gates(*args, **kwargs)
         barrier = gate[0]
         if barrier is not None:
-            await barrier.wait()
+            await asyncio.wait_for(barrier.wait(), timeout=BARRIER_TIMEOUT_SECONDS)
         return result
 
     monkeypatch.setattr(release_service, "_run_gates", run_gates_then_align)
@@ -647,7 +681,7 @@ async def test_concurrent_rollback_same_target_never_returns_500(
         resolved = await original_resolve_target(*args, **kwargs)
         barrier = gate[0]
         if barrier is not None:
-            await barrier.wait()
+            await asyncio.wait_for(barrier.wait(), timeout=BARRIER_TIMEOUT_SECONDS)
         return resolved
 
     monkeypatch.setattr(release_service, "_resolve_target", resolve_then_align)
@@ -697,7 +731,7 @@ async def test_publish_commit_integrity_error_maps_to_409(
     admin_client: AsyncClient,
     admin_app: FastAPI,
     admin_token: str,
-    monkeypatch: pytest.MonkeyPatch,
+    commit_error_injector: dict[str, bool],
 ) -> None:
     """A commit-time IntegrityError on publish becomes 409, never a 500."""
     headers = auth_header(admin_token)
@@ -711,14 +745,16 @@ async def test_publish_commit_integrity_error_maps_to_409(
     target_key = str(user_id)
     release = await _create_release(admin_client, headers, [])
 
-    fired = _inject_commit_integrity_error(monkeypatch)
+    commit_error_injector["armed"] = True
     response = await admin_client.post(
         f"/api/v1/admin/releases/{release['id']}/publish",
         json={"target_type": "user", "target_key": target_key},
         headers=headers,
     )
 
-    assert fired[0], "the injected commit failure never reached the activation commit"
+    assert commit_error_injector["fired"], (
+        "the injected commit failure never reached the activation commit"
+    )
     assert response.status_code == 409, response.text
     error = response.json()["error"]
     assert error["code"] == "SMQ-REL-004"
@@ -729,18 +765,18 @@ async def test_publish_commit_integrity_error_maps_to_409(
     assert conflict_on["release_id"] == release["release_id"]
     # The insert was rolled back, so the re-read finds no current activation.
     assert conflict_on["current_release_id"] is None
-    # Nothing from the failed publish leaked: still draft, no activation.
+    # Nothing from the failed publish leaked: still draft, no activation at all.
     stored = await admin_client.get(f"/api/v1/admin/releases/{release['id']}", headers=headers)
     assert stored.status_code == 200, stored.text
     assert stored.json()["status"] == "draft"
-    assert await _current_activation_count(admin_app, tenant_id, "user", target_key) == 0
+    assert await _activation_count(admin_app, tenant_id, "user", target_key) == 0
 
 
 async def test_rollback_commit_integrity_error_maps_to_409(
     admin_client: AsyncClient,
     admin_app: FastAPI,
     admin_token: str,
-    monkeypatch: pytest.MonkeyPatch,
+    commit_error_injector: dict[str, bool],
 ) -> None:
     """A commit-time IntegrityError on rollback becomes 409 and changes nothing."""
     headers = auth_header(admin_token)
@@ -754,14 +790,17 @@ async def test_rollback_commit_integrity_error_maps_to_409(
         )
         assert published.status_code == 200, published.text
 
-    fired = _inject_commit_integrity_error(monkeypatch)
+    # Arm only after the setup publishes so their activation commits pass.
+    commit_error_injector["armed"] = True
     response = await admin_client.post(
         f"/api/v1/admin/releases/{current_release['id']}/rollback",
         json={"targets": [{"target_type": "tenant", "target_key": tenant_id}]},
         headers=headers,
     )
 
-    assert fired[0], "the injected commit failure never reached the activation commit"
+    assert commit_error_injector["fired"], (
+        "the injected commit failure never reached the activation commit"
+    )
     assert response.status_code == 409, response.text
     error = response.json()["error"]
     assert error["code"] == "SMQ-REL-004"
