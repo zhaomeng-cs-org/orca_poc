@@ -23,7 +23,7 @@ M3 起需要一条异步事件总线承载 `query.completed` 等事件，要求 
 - 复用封装：`backend/app/mq/`（envelope / producer / consumer / dedup），不接入业务主链路。
 - 消费幂等：`SET smq:mq:dedup:{event_id} 1 NX EX 86400`，处理失败时释放 claim，保证重投仍会执行。
 - **消费模式：pull（`SimpleConsumer`），不用 push。** 消费量低（事件是加速器，不是数据面唯一通道），pull 把轮询节奏、可见性超时、ack 时机和“是否卡住”全部握在应用手里；proxy 重启后 pull 实例同样不自愈，但重建一个 `SimpleConsumer` 是确定且廉价的（实测约 2 s 内恢复消费），push 则需要重启进程且没有可观测的“闲置”信号。见下文“消费模式实测与看门狗”。
-- **消费者由看门狗托管**（`app/mq/watchdog.py`）：连续 `receive` 失败或“空闲超阈值 + backlog>0”即重建；连续 3 次重建失败则退出容器交给编排器；存活探针在 stalled/fatal 时为 false。
+- **消费者由看门狗托管**（`app/mq/watchdog.py`）：连续 `receive` 失败（`stall_receive_error`）或 canary 超时/“空闲 + backlog>0”（`stall_silent`）即重建，两类分开打标签与计数；连续 3 次重建失败则退出容器交给编排器；存活探针在 stalled/fatal 时为 false。
 - **生产者按失败代价分三层**（Tier A 本地 outbox 同事务落库；Tier B 进程内重试 3 次后计数丢弃；审计日志绝不走 MQ，见“生产者失败分级”）。
 - **重试与死信明确设置**：业务消费组一律 `retryMaxTimes=3`（最多 4 次投递，约 20 s/跳），超限进 `%DLQ%<group>`；DLQ 保留 7 天、到期删除前汇总告警，重放只能人工执行 `smq-dlq replay`（默认 `--dry-run`），不做自动重放。
 
@@ -82,18 +82,34 @@ M3 起需要一条异步事件总线承载 `query.completed` 等事件，要求 
 `ConsumerWatchdog` 持有一个 pull consumer，每 `poll_interval_seconds`（默认 5 s）调用一次 `receive_batch`，维护：
 
 - `last_consume_at`：最后一次收到非空批次的时间（warm-up 时初始化为启动时间）。
-- `idle_seconds`、`backlog`、`consecutive_receive_errors`、`rebuilds`、`rebuild_failures`。
+- `idle_seconds`、`backlog`、`consecutive_receive_errors`、`rebuilds`、`rebuild_failures`、`stall_reason`。
 
-重建触发条件（任一）：
+停滞分为两类，标签、指标与日志分开：
 
-1. **快路径**：连续 `receive_error_threshold`（默认 3）次 `receive` 异常。覆盖 proxy 重启这类立即报错的故障。
-2. **慢路径**：`idle_seconds >= idle_threshold_seconds`（默认 300 s）**且** backlog 探针返回 `>= backlog_threshold`（默认 1）。覆盖“连接还在、调用不报错、但消费不再推进”的静默停滞。
+1. **`stall_receive_error`（报错型）**：连续 `receive_error_threshold`（默认 3）次 `receive` 异常。覆盖 proxy 重启这类立即报错的故障；日志 `mq.watchdog.stall_receive_error`，hint=check network/proxy；计数 `mq_consumer_stalled_total{reason="receive_error"}` / `mq_consumer_rebuild_total{reason="receive_error"}`。
+2. **`stall_silent`（静默型）**：连接正常但不再有消息。判定来源：
+   - **canary**：超过 `canary_timeout_seconds`（默认 180 s）未收到 canary（且最近 timeout 内有成功发送）；
+   - 或空闲 ≥ `idle_threshold_seconds`（默认 300 s）且 backlog 探针 ≥1。
 
-重建动作：ERROR 日志 `mq.watchdog.stalled` + 计数 `mq_consumer_rebuild_total`，关闭旧实例，用工厂新建一个 `SimpleConsumer`；成功则清零错误计数并刷新 `last_consume_at`。**连续 3 次重建失败**：`mq_consumer_rebuild_failures_total`、`mq_consumer_fatal_total`，ERROR `mq.watchdog.fatal`，调用 `on_fatal`（默认 `SystemExit(1)`）让容器退出、由编排器重启。
+   日志 `mq.watchdog.stall_silent`，hint=check subscription/routing；计数 `...{reason="silent"}`。
 
-存活探针：`liveness_ok` 在 `stalled` 或 `fatal` 时为 false；`healthz_fragment()` 输出 `status=ok|stalled|fatal`、`live` 及完整快照，供 `/healthz` 与指标导出使用。
+**canary 心跳**（`app/mq/canary.py`）是静默停滞的主探针：每 `canary_interval_seconds`（默认 60 s）往消费者订阅的每个 topic 发一条 `event_type=canary` 的固定消息。消费者在 **dedupe 与业务 handler 之前**识别、ack 并丢弃它，只更新 `CanaryTracker`；canary 因此不占 Redis 去重键（白名单）、不进业务处理、不写审计。它只需要 SDK 的普通 send/consume，不依赖 broker admin 能力。发送端自身失联或持续发送失败、最近 timeout 内没有成功发送时不据此判停滞，避免把“canary 发不出去”误判为消费中断。
 
-**backlog 探针是注入的**，因为 Python gRPC 客户端没有暴露“组 backlog”查询。M3 接入时必须提供，例如用 `mqadmin consumerProgress`/broker offset 差值，或 proxy 指标。若探针缺失，只剩错误快路径——静默停滞无法被发现，这是必须补齐的接入项，不能把“没有探针”当作可接受状态。
+重建动作：ERROR 日志（按原因分事件）+ 上述计数，关闭旧实例，用工厂新建一个 `SimpleConsumer`；成功则清零错误计数、刷新 `last_consume_at`，并重置 canary 静默窗口（避免每次轮询都重建）。**连续 3 次重建失败**：`mq_consumer_rebuild_failures_total`、`mq_consumer_fatal_total`，ERROR `mq.watchdog.fatal`，调用 `on_fatal`（默认 `SystemExit(1)`）让容器退出、由编排器重启。
+
+存活探针：`liveness_ok` 在 `stalled` 或 `fatal` 时为 false；`healthz_fragment()` 输出 `status=ok|stalled|fatal`、`live`、`stall_reason`、canary 快照及完整状态，供 `/healthz` 与指标导出使用。
+
+**backlog 探针是可选的补充**（`mqadmin consumerProgress` 的 offset 差值），需要 broker CLI 权限；没有它时静默停滞仍由 canary 覆盖，因此 M3 不再把“没有 backlog 探针”当作静默停滞不可发现的状态。
+
+### admin offset 路径评估（lag = max_offset − 本地 progress）
+
+曾评估用 gRPC 直接取每队列 max offset 作为主探针，结论是 **5.3.2 proxy 不可行**（实验见 `docs/mq-spike.md` §5.3）：
+
+- 协议里 `QueryOffset(policy=END)` 就是每队列 max offset、`GetOffset` 是消费位点，但直连 proxy（带完整 client metadata）实测两者均 `UNIMPLEMENTED`；`QueryRoute`/`QueryAssignment` 正常。
+- SDK 不封装这两个 RPC；`Message` 丢弃 `queue_id`/`queue_offset`；`receipt_handle` 只有当前消息的队列位点，没有队列尾部。
+- Python 包没有 admin client（`admin.proto` 只有 `ChangeLogLevel` 且生成模块不可导入）；Java AdminClient 走 remoting，不引入 JVM 依赖。
+
+因此 backlog 继续由 `mqadmin`（可选）提供，canary 是必备的静默停滞探针；若 proxy 将来实现 `QueryOffset(END)`，可在 `app/mq/backlog.py` 增加 gRPC 探针直接算 lag。
 
 明确不做的：不在 watchdog 内做业务重试（重试交给 broker 的 `retryMaxTimes`）、不自动重放 DLQ、不在重建时改变消费组（同组重建才能从原 offset 续消费）。
 
@@ -131,7 +147,7 @@ M3 起需要一条异步事件总线承载 `query.completed` 等事件，要求 
 
 
 - 主链路可以按 5.x gRPC 客户端设计，但必须把“发送失败由调用方重试/落库补偿”作为前提：SDK 在 broker/proxy 故障时不缓存消息，直接抛 `AioRpcError`/`NotFoundException`/`InternalErrorException`。
-- **proxy 重启不是透明运维操作**：producer 能自愈；运行中的 consumer（push 与 pull 都一样）会卡在设置丢失的坏循环。M3 依靠看门狗在进程内重建 pull consumer 来吸收这类重启，因此代理重启后无需人工滚动重启消费者，但必须保证 watchdog 与 backlog 探针真实生效；不能把 proxy 当作可随时重启的无状态组件。
+- **proxy 重启不是透明运维操作**：producer 能自愈；运行中的 consumer（push 与 pull 都一样）会卡在设置丢失的坏循环。M3 依靠看门狗在进程内重建 pull consumer 来吸收这类重启，因此代理重启后无需人工滚动重启消费者，但必须保证 watchdog 与 canary 心跳真实生效（canary 发送端、消费者白名单、tracker 缺一不可）；不能把 proxy 当作可随时重启的无状态组件。
 - 消费者退出策略是“重建 3 次仍失败就退出容器”，依赖编排器（K8s restartPolicy / compose restart）拉起；没有编排器时进程会直接退出，这是有意的失败可见化。
 - Tier A 的 outbox relay 与数据面 30 s 版本轮询是 MQ 之外的第二条通道；上线前必须验证“relay 全停 5 分钟，数据面仍能拿到新版本”。
 - 审计日志同步写库会略微增加业务事务时长；这是为满足不可丢失要求付出的确定成本。

@@ -168,9 +168,33 @@ KEY BROKER_SELFHEAL (True, 0)
 
 结论：pull 与 push 都无法在 proxy 重启后实例级自愈，但 pull 的重建是确定、廉价、可从原 offset 续消费的；broker 重启对 pull 透明。**因此 M3 选 pull**（低消费量、需要显式的存活/backlog 信号），并用看门狗承担重建。push 保留为对照。
 
-### 5.2 看门狗
+### 5.2 看门狗与 canary 心跳
 
-`app/mq/watchdog.py` 的 `ConsumerWatchdog` 托管 pull consumer：每 5 s 轮询，记录 `last_consume_at`；连续 3 次 `receive` 异常（proxy 重启快路径）或空闲 ≥300 s 且 backlog ≥1（静默停滞慢路径）时 ERROR + 计数并重建 consumer；连续 3 次重建失败退出容器（`SystemExit(1)`）；`liveness_ok` 在 stalled/fatal 时为 false，`healthz_fragment()` 给出 `status=ok|stalled|fatal`。backlog 探针由接入方注入（Python SDK 无 backlog API），M3 必须补齐，否则只能发现报错型停滞。
+`app/mq/watchdog.py` 的 `ConsumerWatchdog` 托管 pull consumer：每 5 s 轮询，记录 `last_consume_at`。停滞按原因分两类，指标与日志分开：
+
+| 类型 | 触发 | 指标 | 日志与提示 |
+| --- | --- | --- | --- |
+| `receive_error` | 连续 3 次 `receive` 异常（proxy 重启快路径） | `mq_consumer_stalled_total{reason="receive_error"}`、`mq_consumer_rebuild_total{reason="receive_error"}` | ERROR `mq.watchdog.stall_receive_error`，hint=check network/proxy |
+| `silent` | ① 超过 3 分钟未收到 canary（canary 仍在正常发送）；或 ② 空闲 ≥300 s 且 backlog ≥1 | `...{reason="silent"}` | ERROR `mq.watchdog.stall_silent`，hint=check subscription/routing |
+
+**canary 心跳**（`app/mq/canary.py`）：独立守护线程每 60 s 往消费者订阅的每个 topic 发一条 `event_type=canary` 的固定消息；消费者在 dedupe 与业务处理**之前**识别并直接 ack 丢弃，只回调 `CanaryTracker.mark_received`。因此 canary 不写 Redis 去重键（白名单）、不进业务 handler、不写 `dp_audit_query_log`。若 3 分钟内一条 canary 都没收到（且最近 timeout 内有成功发送），判定 `stall_silent` → ERROR + 重建。canary **不需要任何 broker admin 能力**，是 proxy 只答不收、订阅/路由静默失效时的唯一可靠探针。发送端自身失联或持续发送失败（最近 timeout 内无成功发送）时不据此判断消费者，避免把“canary 发不出去”误判成消费停滞。
+
+backlog 探针（`mqadmin consumerProgress` 的 offset 差值）是**可选补充**：它需要 broker CLI 权限，只覆盖“有积压但空闲”的场景；没有它时静默停滞仍由 canary 覆盖。连续 3 次重建失败退出容器（`SystemExit(1)`）；`liveness_ok` 在 stalled/fatal 时为 false，`healthz_fragment()` 给出 `status=ok|stalled|fatal`、`stall_reason=receive_error|silent` 与 canary 快照。
+
+### 5.3 admin offset 路径评估（lag = max_offset − 本地 progress）
+
+结论：**5.3.2 的 gRPC proxy 做不到，不能作为主探针。** 实测如下：
+
+1. 协议层存在所需 RPC：`MessagingService` 的 `QueryOffsetRequest` 带 `message_queue` 与 `query_offset_policy`（`BEGINNING/END/TIMESTAMP`），`END` 语义上就是每队列 max offset；`GetOffsetRequest(group, message_queue)` 返回消费位点。若可用，lag 可直接逐队列相减。
+2. 直连 proxy（`127.0.0.1:8081`，带 SDK 同样的 `x-mq-client-id`/`x-mq-language`/`x-mq-protocol`/`x-mq-client-version`/`authorization` metadata）：
+   - `QueryRoute` 正常（20000，返回 4 个队列及 broker-a）；
+   - `QueryAssignment` 正常（OK，队列 id=-1 表示全队列）；
+   - `QueryOffset(END)`、`QueryOffset(BEGINNING)`、`GetOffset` 对每个队列都返回 `StatusCode.UNIMPLEMENTED`（`Method apache.rocketmq.v2.MessagingService/QueryOffset is unimplemented`）。
+   - 缺少 metadata 时是 `40017 CLIENT_ID_REQUIRED`，不是协议/参数问题；补全后仍是 UNIMPLEMENTED，说明 proxy 未实现该 RPC。
+3. Python SDK 层也没有替代：SDK 只封装上述业务 RPC，不调用 `QueryOffset`/`GetOffset`；`Message` 解析时丢弃 proto 里的 `queue_id`/`queue_offset`；`receipt_handle` 实测格式为 `0 <ts> 10000 6 0 broker-a <queueId> <queueOffset> <id>`，只能拿到“刚收到这条消息的队列位点”，拿不到队列尾部，无法据此算 lag。
+4. Python 包里没有 admin client：`grpc_protocol/admin.proto` 只有 `ChangeLogLevel`，且生成模块的 import 是坏的（顶层 `import admin_pb2`）；Java 的 AdminClient（走 remoting 10911）才能直接读 max offset，但项目不引入 JVM 依赖。
+
+因此本项目的 backlog 仍由 `mqadmin consumerProgress`（broker admin CLI）提供，作为**可选**补充；静默停滞的**主探针是 canary**。若将来 proxy 实现了 `QueryOffset(END)`，可直接在 `app/mq/backlog.py` 增加一个 gRPC 探针并把 `lag = max_offset − 消费位点` 接进看门狗，无需改协议或表结构。
 
 ## 6. 延迟与吞吐（1k 条）
 
@@ -248,7 +272,10 @@ podman run -d --name smq-mqproxy --network smq-mqnet -p 8081:8081 \
 | 推送消费者 + 幂等桥接 | `backend/app/mq/consumer.py` |
 | pull 消费者（M3 选择） | `backend/app/mq/consumer.py::PullEventConsumer` |
 | 消费者看门狗 | `backend/app/mq/watchdog.py` |
+| canary 心跳与 tracker | `backend/app/mq/canary.py` |
+| 运行时装配（canary + watchdog 线程） | `backend/app/mq/runtime.py` |
 | Redis 去重 | `backend/app/mq/dedup.py` |
 | 单元测试（envelope / dedup） | `backend/tests/test_mq_envelope.py`、`test_mq_dedup.py` |
+| 单元测试（canary） | `backend/tests/test_mq_canary.py` |
 | 单元测试（pull / watchdog） | `backend/tests/test_mq_watchdog.py` |
 | 集成测试（send/consume/retry/DLQ/幂等） | `backend/tests/test_mq_spike.py` |
