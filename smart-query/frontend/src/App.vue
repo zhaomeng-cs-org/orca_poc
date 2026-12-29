@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { RouterLink, RouterView } from 'vue-router'
 
+import { QUERY_RUN } from '@/constants/permissions'
 import { useAuthStore } from '@/stores/auth'
 
 const auth = useAuthStore()
@@ -12,6 +13,7 @@ const auth = useAuthStore()
       <RouterLink class="brand" to="/">智能问数 <span>M0</span></RouterLink>
       <nav class="nav">
         <RouterLink to="/">概览</RouterLink>
+        <RouterLink v-if="auth.isAuthenticated && auth.has(QUERY_RUN)" to="/query">问数</RouterLink>
         <RouterLink v-if="!auth.isAuthenticated" to="/login">登录</RouterLink>
         <button v-else type="button" class="link-button" @click="auth.logout()">退出</button>
       </nav>
