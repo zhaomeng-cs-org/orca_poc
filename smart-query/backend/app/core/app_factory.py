@@ -22,6 +22,7 @@ from app.core.config import Settings
 from app.core.db import create_engine, create_session_factory, ping_database, pool_usage
 from app.core.errors import install_exception_handlers
 from app.core.logging import bind_request_id, clear_request_context, configure_logging, get_logger
+from app.core.preload import preload_background_thread_imports
 from app.core.redis import PermissionCache, RefreshTokenStore, create_redis, ping_redis
 from app.export.activities import ExportDependencies
 from app.export.gateway import TemporalGateway
@@ -173,6 +174,10 @@ def create_service_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         configure_logging(level=settings.log_level, json_logs=settings.log_json)
+        # Third-party modules first used by background threads are imported
+        # here, on the startup thread, before any thread exists. Rule and
+        # rationale: docs/adr/ADR-0007-background-thread-import-preload.md.
+        preload_background_thread_imports()
         engine = create_engine(settings, service_name=service_name)
         session_factory = create_session_factory(engine)
         redis = create_redis(settings)

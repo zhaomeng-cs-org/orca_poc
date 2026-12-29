@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from app.core import preload as preload_module
 from app.core.config import Settings
 from app.mq import runtime as runtime_module
 from app.mq.canary import CANARY_EVENT_TYPE, CanaryTracker
@@ -539,10 +540,13 @@ def test_runtime_preloads_sdk_before_starting_threads(monkeypatch: pytest.Monkey
 
     Importing ``rocketmq`` from the watchdog and canary threads at the same
     time deadlocks the Python 3.12 import machinery (observed against a real
-    broker). ``ConsumerRuntime.start`` therefore warms the modules first.
+    broker). Rule and rationale:
+    ``docs/adr/ADR-0007-background-thread-import-preload.md``.
     """
     order: list[str] = []
-    monkeypatch.setattr(runtime_module, "preload_client_sdk", lambda: order.append("preload"))
+    monkeypatch.setattr(
+        runtime_module, "preload_background_thread_imports", lambda: order.append("preload")
+    )
 
     class FakeThread:
         def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -564,3 +568,46 @@ def test_runtime_preloads_sdk_before_starting_threads(monkeypatch: pytest.Monkey
     runtime.start()
 
     assert order == ["preload", "start:mq-consumer-watchdog"]
+
+
+def test_preload_list_covers_modules_used_by_background_threads() -> None:
+    """ADR-0007: the startup preload list is the contract for background imports."""
+    modules = set(preload_module.BACKGROUND_THREAD_MODULES)
+    assert {
+        "rocketmq",
+        "rocketmq.v5.client",
+        "rocketmq.v5.consumer.simple",
+        "rocketmq.v5.consumer.push",
+        "rocketmq.v5.model",
+        "rocketmq.v5.producer",
+        "redis",
+        "passlib.context",
+        "passlib.handlers.argon2",
+        "argon2",
+        "boto3",
+        "botocore.config",
+        "botocore.exceptions",
+    } <= modules
+
+
+def test_preload_imports_every_listed_module_in_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    imported: list[str] = []
+
+    def fake_import(name: str) -> object:
+        imported.append(name)
+        return object()
+
+    monkeypatch.setattr(preload_module.importlib, "import_module", fake_import)
+    preload_module.preload_background_thread_imports()
+
+    assert imported == list(preload_module.BACKGROUND_THREAD_MODULES)
+
+
+def test_preload_tolerates_missing_optional_modules(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The mq/boto extras are optional; a missing one must not break startup."""
+
+    def missing(name: str) -> object:
+        raise ModuleNotFoundError(name)
+
+    monkeypatch.setattr(preload_module.importlib, "import_module", missing)
+    preload_module.preload_background_thread_imports()

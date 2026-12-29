@@ -18,6 +18,7 @@ from temporalio.worker import Worker
 from app.core.config import get_settings
 from app.core.db import create_engine, create_session_factory
 from app.core.logging import configure_logging, get_logger
+from app.core.preload import preload_background_thread_imports
 from app.export.activities import ACTIVITIES, ExportDependencies, configure
 from app.export.storage import build_storage
 from app.export.workflow import WORKFLOWS
@@ -28,6 +29,9 @@ logger = get_logger(__name__)
 async def main() -> None:
     settings = get_settings()
     configure_logging(level=settings.log_level, json_logs=settings.log_json)
+    # Temporal runs blocking work on worker threads; preload on the main
+    # thread first (ADR-0007: docs/adr/ADR-0007-background-thread-import-preload.md).
+    preload_background_thread_imports()
     engine = create_engine(settings, service_name="smq-export-worker")
     session_factory = create_session_factory(engine)
     try:

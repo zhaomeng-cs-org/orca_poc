@@ -383,11 +383,17 @@ _ModuleLock('rocketmq.v5.producer')
 Python 3.12 的模块锁检测到跨线程死锁，消费者线程直接退出。`/healthz.mq_consumer`
 显示 `running=false`。
 
-**修复**：`app/mq/runtime.py` 新增 `preload_client_sdk()`，在
+**修复（初版）**：`app/mq/runtime.py` 新增 `preload_client_sdk()`，在
 `ConsumerRuntime.start()` 启动任何守护线程**之前**由调用线程一次性 import 完整客户端
 模块图；线程内的懒加载随后命中 `sys.modules`，不再竞争模块锁。
 新增回归测试 `tests/test_mq_watchdog.py::test_runtime_preloads_sdk_before_starting_threads`
 断言顺序为 `preload → start:<watchdog thread>`。
+
+**后续一般化**：该问题并不限于 RocketMQ。按 ADR-0007，预热统一到
+`app/core/preload.py::preload_background_thread_imports()`，启动入口（ASGI lifespan、
+导出 worker）先统一 import 所有会被后台线程/`asyncio.to_thread` 首次导入的第三方
+模块；`ConsumerRuntime.start()` 只保留防御性调用。规则与清单见
+`docs/adr/ADR-0007-background-thread-import-preload.md`。
 
 修复后同一环境启动：`mq.pull_consumer.started`、`mq.watchdog.started` 均正常，
 消费者持续消费（`messages_consumed` 从 4 增长到 13）。相关测试：
