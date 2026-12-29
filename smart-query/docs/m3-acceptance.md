@@ -27,15 +27,19 @@
 - 环境：真实 PostgreSQL 16.13（`localhost:5433`）+ 真实 Redis 7（`localhost:6380`）。
   测试库由 `backend/tests/conftest.py` 每 session `DROP DATABASE … WITH (FORCE)` 后重建，
   `pytest -n 4` 下每个 worker 使用独立 `smq_test_gwN`，互不干扰。
-- 方式：**只测不改**。本轮复验没有修改任何业务代码；命令为
-  `cd backend && uv run pytest -n 4 tests/test_query_sql_audit.py tests/test_query_sql_write_guard.py tests/test_export.py -q`。
-- **复验结论（原样抄录）**：`35 passed, 2 warnings in 23.43s`。覆盖
+- 独立 QA 签字（基线 `679f658`）：QA 在 `679f658` 独立复验并出具**“清除 `dp_query_sql` 阻断”**
+  结论——真实 PostgreSQL 16/Redis、隔离库、只测不改；两条原探针在加强断言后通过；
+  扩展边界 5 条通过；四态全库双向 drift 零错位；导出与权限快照回归通过。
+  **签字范围仅到 `679f658`**：其后的 `c0e0f52`、`b57a6af`、`7232b28`、`a8f7ddc`
+  属于加固与增量（`details` 合并、写入守卫边界、导出再守卫与逐页审计、参数化边界），
+  **未再经 QA 复验**，不能理解为 QA 签的是最终 head。
+- 交付方本地复跑（自查，非 QA 签字）：在真实 PG16/Redis + 隔离测试库上执行
+  `cd backend && uv run pytest -n 4 tests/test_query_sql_audit.py tests/test_query_sql_write_guard.py tests/test_export.py -q`，
+  结果 `35 passed, 2 warnings in 23.43s`。覆盖
   `queued/running/succeeded/failed`（阻断/超时/执行失败/成功）四态落库、
   `details` 合并写入、`drop_unknown_refs` 终态净化，以及导出每页审计携带
   来源 `turn_id`（`turn_id` 不存在时写 NULL 并记入 `details.stale_refs`）。
   同一 head 的全量结果为 `453 passed`（`make ci` 下 4 skipped，装 `mq` extra 时 9 skipped）。
-- 独立 QA 签字：本轮未收到独立 QA 报告文件；若评审要求第三方签字，请以上述命令在
-  隔离库复跑并附输出，结论文字补在本节（不要只写“已验证”）。
 
 **证据文件**
 
