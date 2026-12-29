@@ -308,15 +308,16 @@ async def _record_page_audit(
     duration_ms: int | None,
     error_code: str | None = None,
     error_message: str | None = None,
+    audit_kind: str = "page",
 ) -> None:
-    """Append one audit row for one page execution (success or failure).
+    """Append one audit row for one page (or count) execution.
 
     References are checked in the same transaction: a deleted task/turn is
     written as NULL and noted in ``details.stale_refs`` instead of failing the
     export with a foreign-key error.
     """
     async with session_factory() as session:
-        details: dict[str, Any] = {}
+        details: dict[str, Any] = {"audit_kind": audit_kind}
         stale: dict[str, str] = {}
         export_exists = await session.scalar(
             select(ExportTask.id).where(ExportTask.id == export_id)
@@ -362,6 +363,7 @@ async def _record_failed_page(
     error_message: str,
     executed_sql: str | None = None,
     row_count: int | None = None,
+    audit_kind: str = "page",
 ) -> None:
     """Best-effort audit for a failed attempt; never hide the real error."""
     with contextlib.suppress(SQLAlchemyError):
@@ -378,6 +380,7 @@ async def _record_failed_page(
             duration_ms=duration_ms,
             error_code=error_code,
             error_message=error_message,
+            audit_kind=audit_kind,
         )
 
 
@@ -403,17 +406,41 @@ async def plan_pages(payload: dict[str, Any]) -> dict[str, Any]:
     await _verify_identity(task=task, snapshot=snapshot)
 
     count_wrapper = COUNT_WRAPPER.format(sql=task.source_sql)
-    execution = await _execute_wrapper(
-        deps,
-        task=task,
-        snapshot=snapshot,
-        wrapper=count_wrapper,
-        row_limit=1,
-        offset=None,
-    )
+    count_started = time.perf_counter()
+    try:
+        execution = await _execute_wrapper(
+            deps,
+            task=task,
+            snapshot=snapshot,
+            wrapper=count_wrapper,
+            row_limit=1,
+            offset=None,
+        )
+    except ApplicationError as exc:
+        await _record_failed_page(
+            deps,
+            task,
+            page_no=0,
+            duration_ms=int((time.perf_counter() - count_started) * 1000),
+            error_code=str(exc.type or ErrorCode.SQL_EXECUTION_FAILED),
+            error_message=str(exc)[:2000],
+            audit_kind="count",
+        )
+        raise
+    count_duration_ms = int((time.perf_counter() - count_started) * 1000)
     try:
         total = int(execution.rows[0].get("__smq_count") or 0)
     except (IndexError, KeyError, TypeError, ValueError) as exc:
+        await _record_failed_page(
+            deps,
+            task,
+            page_no=0,
+            duration_ms=count_duration_ms,
+            error_code=str(ErrorCode.SQL_EXECUTION_FAILED),
+            error_message="Export row count could not be read",
+            executed_sql=execution.sql,
+            audit_kind="count",
+        )
         raise _app_error(
             AppError(
                 "Export row count could not be read",
@@ -421,6 +448,21 @@ async def plan_pages(payload: dict[str, Any]) -> dict[str, Any]:
                 details={"reason": "count_unreadable"},
             )
         ) from exc
+
+    # COUNT(*) is a real query too: page_no 0 marks it in the append-only log.
+    await _record_page_audit(
+        deps.session_factory,
+        tenant_id=task.tenant_id,
+        export_id=task.id,
+        turn_id=task.turn_id,
+        page_no=0,
+        re_guarded=task.re_guarded,
+        policy_diff=task.policy_diff,
+        executed_sql=execution.sql,
+        row_count=total,
+        duration_ms=count_duration_ms,
+        audit_kind="count",
+    )
 
     if total > deps.settings.export_max_rows:
         raise _app_error(

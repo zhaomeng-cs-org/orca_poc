@@ -292,6 +292,8 @@ class ExportSql(UUIDPrimaryKeyMixin, TenantMixin, Base):
     state. ``executed_sql`` is the exact statement handed to the adapter —
     including the pagination wrapper — not the turn's recorded SQL.
 
+    ``page_no=0`` is the ``plan_pages`` COUNT(*) execution; real pages are 1+.
+
     ``export_id`` is RESTRICT (a task with audit rows cannot be deleted) while
     ``turn_id`` is SET NULL; when either reference is already gone at write time
     the column is written as NULL and the loss is noted in ``details``.

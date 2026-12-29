@@ -181,7 +181,8 @@ async def test_unchanged_snapshot_is_not_re_guarded(
     assert "policy_diff" not in body
 
     rows = await _export_rows(query_app, uuid.UUID(body["task_id"]))
-    assert [row.page_no for row in rows] == [1, 2, 3]
+    # page_no 0 is the COUNT(*) audit row; real pages follow.
+    assert [row.page_no for row in rows] == [0, 1, 2, 3]
     assert all(row.re_guarded is False and row.policy_diff is None for row in rows)
 
 
@@ -254,7 +255,9 @@ async def test_changed_snapshot_reguards_and_executes_the_new_sql(
     assert "tenant_id" not in audited
 
     rows = await _export_rows(query_app, uuid.UUID(body["task_id"]))
-    assert [row.executed_sql for row in rows] == page_calls
+    assert rows[0].page_no == 0
+    assert rows[0].details["audit_kind"] == "count"
+    assert [row.executed_sql for row in rows if row.page_no >= 1] == page_calls
     assert all(row.re_guarded is True and row.policy_diff is not None for row in rows)
 
 
@@ -294,10 +297,16 @@ async def test_each_page_writes_one_export_sql_row(
         await activities.fetch_page({**payload, "page_no": page_no, "page_size": 2})
 
     rows = await _export_rows(query_app, task_id)
-    assert [row.page_no for row in rows] == [1, 2]
+    assert [row.page_no for row in rows] == [0, 1, 2]
+    count_row = rows[0]
+    assert count_row.details["audit_kind"] == "count"
+    assert count_row.executed_sql is not None and "__smq_count" in count_row.executed_sql
+    assert count_row.row_count == 5
     page_calls = [sql for sql, _, _ in dataset.calls if "__smq_count" not in sql]
-    assert [row.executed_sql for row in rows] == page_calls
-    assert [row.row_count for row in rows] == [2, 2]
+    page_rows = [row for row in rows if row.page_no >= 1]
+    assert [row.executed_sql for row in page_rows] == page_calls
+    assert [row.row_count for row in page_rows] == [2, 2]
+    assert all(row.details["audit_kind"] == "page" for row in page_rows)
     assert all(row.tenant_id == tenant_id for row in rows)
     assert all(row.turn_id == turn_id for row in rows)
     assert all(row.duration_ms is not None and row.duration_ms >= 0 for row in rows)
@@ -342,8 +351,10 @@ async def test_failed_page_is_recorded(
     assert caught.value.non_retryable is False
 
     rows = await _export_rows(query_app, task_id)
-    assert len(rows) == 1
-    row = rows[0]
+    assert len(rows) == 2
+    assert rows[0].page_no == 0  # COUNT(*) succeeded before the page failed
+    assert rows[0].details["audit_kind"] == "count"
+    row = rows[1]
     assert row.page_no == 1
     assert row.executed_sql is None  # failed before any statement reached the adapter
     assert row.error_code is not None
