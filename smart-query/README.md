@@ -692,14 +692,58 @@ uv run --directory backend python ../scripts/demo_query.py \
 - 两个服务合计最多 `(10+5)+(25+10)=50` 条连接；PostgreSQL `max_connections` 100 仍留出维护余量。多副本时按副本数线性放大，需同步调大数据库上限或接 PgBouncer。
 - 调整并发目标时重新套公式：`pool_size ≈ 1.25 × N × H / L`，overflow 取 `pool_size` 的 30%～40%。
 
+### 8.13 CSV 导出与 Temporal 工作流（M3 第二块）
+
+**接口（query-svc）**
+
+| 方法 | 路径 | 权限 | 说明 |
+| --- | --- | --- | --- |
+| `POST` | `/api/v1/query/exports` | `query:export` | `{turn_id, sql_text, sql_ir_hash?, format=csv, page_size}`；20 s 内完成则直接 `succeeded`，否则 202 + `workflow_id` |
+| `GET` | `/api/v1/query/exports/{task_id}` | `query:export` | `{status, pages_done, pages_total, bytes, download_url?, error_code?, error_message?}`；他人任务 404 |
+
+- 请求体必须携带 `sql_text`（客户端回显 `sql_checked` 事件中的 SQL）。本轮问数链路**未把 SQL 落库**（`dp_query_sql` 表保留给后续块），因此无法仅凭 `turn_id` 找回语句；服务端从不信任该 SQL：`prepare_export` 与每个分页活动都会重新经过安全层，且 `sql_ir_hash` 与当前重新改写的 SQL/参数不一致时直接失败。
+- 任务写入 `dp_export_task`（迁移 `202612291400`，可空 turn/session/release 外键 + `SET NULL`），状态 `pending → running → succeeded|failed`；创建时同事务写审计 `query.export.requested`，完成/失败在同一状态事务写 `query.export.completed` / `query.export.failed`（审计不走 MQ）。
+
+**唯一执行入口与同步上限**
+
+- 导出同样只调用 `app.sqlguard.execute.execute_guarded_sql`：行过滤/脱敏在包装 CTE 内部生效，外层由安全层强制 `LIMIT`（页大小被 `MAX_LIMIT=5000` 夹紧，满足"每页 ≤50k"），并带 `OFFSET`。`tests/test_sqlguard.py::test_no_sql_execution_bypasses_the_guard` 的 AST 白名单覆盖 `app/export/**`。
+- 同步路径硬上限是**模块常量** `app/export/service.py::SYNC_EXECUTION_HARD_TIMEOUT_SECONDS = 20`，不在 `Settings`/环境变量中，不能被运维调大；注释要求它必须小于 Nginx `proxy_read_timeout`（60 s）。超时、或遇到可重试的瞬时失败，一律把整单交给 Temporal（202），**没有灰区**；权限/校验类不可重试失败直接返回错误并标记 `failed`。
+- Temporal 不可用（连接/启动工作流失败）→ 任务标 `failed`，HTTP **503**，错误码 `SMQ-SYS-001`（`DependencyUnavailableError`；该系统容量码现有默认语义是 DB 池超时，此处 message/details 明确写 `temporal_unavailable`，不新增错误码），不是 500。
+
+**工作流与活动**
+
+- Workflow：`ExportQueryWorkflow`（`app/export/workflow.py`）；活动：`plan_pages` → `fetch_page` → `write_csv_chunk` → `finalize`，另加 `mark_failed`。工作流只做控制流，不访问网络/DB/对象存储/时钟；`workflow.unsafe.imports_passed_through()` 隔离活动实现。
+- `plan_pages`：起始权限复核 → 载入任务创建时绑定的 release 快照 → 重算并比对 `sql_ir_hash` → `COUNT(*)`（包装 CTE，外层 `LIMIT 1`）→ 超过 `SMQ_EXPORT_MAX_ROWS`（默认 100 万）拒绝 → 写 `pages_total`。
+- **两处权限复核**：任务开始（`plan_pages`）和**每一页**（`fetch_page`）都调用 `load_principal_snapshot`（直接读 RBAC 表，不走 Redis 缓存），要求账号 active 且仍有 `query:export`；撤销 → `ApplicationError(non_retryable=True, type="SMQ-AUTH-006")`，工作流立即 `mark_failed`，已写分片**保留**（便于排查），不生成最终文件。
+- 分页：`WITH __smq_export_page AS (<sql>) SELECT * FROM __smq_export_page`，由安全层加 `LIMIT page_size OFFSET (n-1)*page_size`；行值统一格式化为字符串（Decimal 定点、时间为 ISO、NULL 空串），页载荷 >1.5 MB 时以 `SMQ-COMMON-422`（`reason=export_page_too_large`）失败，提示减小 `page_size`（Temporal 默认 2 MB 载荷限制）。
+- 幂等：分片对象键 `.../{export_id}.csv.parts/turn-{turn_id}/page-00001.csv`（逻辑键 `turn_id + page_no`，export id 隔离不同任务），重试覆盖同一对象；`pages_done` 只前进，`bytes` 用 `head` 差值累计；`finalize` 先 `head` 最终对象，存在则直接复用（整单重跑安全，**不支持断点续传**）。
+- CSV：分片写入不含 BOM，`finalize` 组合 `UTF-8 BOM + header + 各分片`；空结果产出仅 BOM 的合法 CSV。对象键 `{tenant_id}/yyyy-mm/{export_id}.csv`；上传后删除分片（删除失败只告警）。
+- 可重试分类：DB 连接/超时、对象存储错误 → 可重试（Temporal 最多 4 次，指数退避）；权限撤销、SQL 校验/越权、hash 变化、页过大、release 丢失 → 不可重试。
+- 下载：`ObjectStorage`（`put/get/put_file/head/presign/delete`），默认 S3/MinIO（boto3，path-style + s3v4）；凭据来自 `secret_ref`（复用数据源 `env:`/`k8s-file:` 解析器，JSON 的 `username/password` 即 access/secret key），**不落库、不进日志、不回显**。`download_url` 每次轮询重新签名，TTL 15 分钟（`SMQ_STORAGE_PRESIGN_TTL_SECONDS=900`）。
+
+**本地 Temporal / MinIO**
+
+```bash
+make export-up        # PostgreSQL + Redis + Temporal(auto-setup/UI) + MinIO
+cd backend && uv sync # temporalio==1.38.0、boto3==1.45.9 已固定
+cp ../.env.example ../.env   # 填 SMQ_STORAGE_SECRET_REF / SMQ_STORAGE_SECRET
+make export-worker    # 轮询 smq-export；namespace smart-query
+make export-down
+```
+
+- Temporal 与业务共用 PostgreSQL 实例，但数据库独立：`deploy/postgres/init-temporal.sql` 建 `temporal` / `temporal_visibility`；该脚本只在**全新** `smq_pgdata` 卷执行，已有卷需手工 `createdb`（见 compose 注释）。命名空间 `smart-query` 由一次性 `temporal-init` 创建，任务队列 `smq-export`，UI 在 `:8088`。
+- **验证记录（如实）**：`temporalio/auto-setup:1.25.2` 与 `temporalio/ui:2.31.2` 镜像可拉取并实际运行（本环境用 podman `--network host` 启动，指向本地 5433 的 `temporal` 库）；`temporalio/admin-tools:1.25.2` 标签不存在，compose 已改用 `latest` 并需在正式环境改回可复核的固定 tag。启动 `app.export.worker` 后，对一条真实 `dp_export_task`（快照指向本地 PostgreSQL 的 `demo_orders`，5 行、`page_size=2`）执行 `ExportQueryWorkflow`，结果为 `succeeded`、3 页、48 字节，对象内容为 BOM + header + 5 行，presigned URL 可生成——即 **Temporal 工作流/活动/真实数据源链路已实测通过**。
+- **MinIO 未能启动（发布阻塞项）**：本环境拉取 `minio/minio` 与 `minio/mc`（Docker Hub 及 Quay）均返回 `requested access to the resource is denied`（官方镜像需登录/已限制匿名拉取）。上述实测改用 **moto S3 兼容服务**（`python -m moto.server -p 9000`，仅验证用、不加入依赖）完成 put/head/get/presign 的真实 S3 API 路径；`deploy/docker-compose.export.yml` 中的 MinIO 服务与 `minio-init` 建桶逻辑**未在本环境验证**。放行前必须：可匿名/已授权拉取 MinIO 镜像 → `make export-up` → 用真实 MinIO 重跑同一导出并检查 `:9001` 控制台与 presigned 下载。
+- 已知限制：分页依赖 turn SQL 自身的 `ORDER BY`（跨页无一致性快照，导出期间数据变化可能出现重复/缺失）；问数 SQL 未落库，导出必须由客户端回传 `sql_text`；`page_size` 上限 5000（安全层硬上限）而非规格的 50k；Temporal 2 MB 载荷限制；空结果无表头；不审计每页（只在任务创建/完成/失败写审计）。
+
 ## 9. 测试
 
 ```bash
 make test
 ```
 
-- `pytest` + `pytest-asyncio` + `httpx.AsyncClient` + `asgi-lifespan`，真实走 ASGI 与 PostgreSQL/Redis；共 **299 条**。
-- `pytest -n 4`（pytest-xdist）可用：每个 worker 使用独立测试库 `smq_test_gwN` 与 Redis 逻辑 DB（从配置的 15 向下分配），互不 DROP/flush 干扰；本块连跑 3 次均为 `296 passed, 3 skipped`。
+- `pytest` + `pytest-asyncio` + `httpx.AsyncClient` + `asgi-lifespan`，真实走 ASGI 与 PostgreSQL/Redis；当前共 **377 passed, 9 skipped**（含导出 13 条、`/healthz.outbox` 4 条）。
+- `pytest -n 4`（pytest-xdist）可用：每个 worker 使用独立测试库 `smq_test_gwN` 与 Redis 逻辑 DB（从配置的 15 向下分配），互不 DROP/flush 干扰；本块连跑 3 次均为 `377 passed, 9 skipped`（xdist 每 worker 独立库/Redis DB）。
 - 会话开始时 DROP/CREATE 独立测试库 `smq_test`，执行 `alembic upgrade head`，并 flush Redis DB 15 —— 可重复运行。`tests/test_migration_0004.py` 另建临时库，在 0003 上灌入旧权限/角色/用户数据后升级到 head，断言旧授权直接映射为新码、无重复 link、孤立码被删。
 - 验证环境：Podman（`postgres:16-alpine`、`redis:7`），与 compose 文件、`.env.example` 的端口/账号一致。
 - 覆盖（共 299 条）：
@@ -730,6 +774,9 @@ make test
   - AgentScope 编排（53 条，含 3 条默认跳过的 live smoke）：30 条中文 golden question 以假模型替换 SQL 文本，真实走快照/工具/提示词/IR 校验/`execute_guarded_sql`，按 AST 断言表、聚合、时间过滤与维度，并断言事件序；6 条未登记指标/字段走 `clarify` 且零模型调用；自纠 1→2 次成功、3 次非法 SQL `SMQ-DP-003` 且零执行、执行错误重试后成功/耗尽 `SMQ-DP-005`、调用预算 `SMQ-DP-004`、慢模型超时 `SMQ-DP-004`；提示词缺失零调用、模板来自快照而非内联；工具过滤隐藏表/列/指标、模型请求隐藏列在执行层 `SMQ-DP-006`；`usage` 按角色写入 `dp_query_turn`；源码扫描无厂商 SDK 导入/具体模型 id。`@pytest.mark.llm` 3 条真实网关 smoke 默认跳过（`SMQ_RUN_LLM_TESTS=1` + `SMQ_LITELLM_API_BASE/API_KEY`）。
   - `202612291200` 迁移：空库/`202612291100` 上 `usage` 列升级、降级删除、再次升级，`alembic check` 通过。
   - `202612291300` 迁移：空库升级建 `cp_outbox`（JSONB/状态/唯一 event_id/索引）、降级删除、再次升级，`alembic check` 通过。
+  - `202612291400` 迁移：空库升级建 `dp_export_task`（状态/格式 CHECK、外键、租户+创建时间索引）、`downgrade base` 后再次升级，`alembic check` 通过。
+  - CSV 导出（13 条）：3 页导出 BOM/表头/5 行、同页重试不重复计数、整单重跑复用最终对象；每页 `LIMIT/OFFSET` 由安全层产生；起始无 `query:export` 直接失败且零分片；第 3 页前撤销权限 → 1–2 页分片保留、第 3 页不写、`failed` 且错误信息无凭据；`monkeypatch` 在第 3 页翻转权限判定（断言每页各一次 RBAC 查询）；20 s 上限是模块常量且 `Settings` 无对应字段、超时转工作流而非抛错；presign TTL/重复签名；同步完成 202 + 进度接口每次重签且他人任务 404/无权限 403、Temporal 不可用 503 `SMQ-SYS-001`。
+  - `/healthz.outbox`（4 条）：3 条 2 分钟前 + 2 条新 pending → `pending_total/+5`、`pending_stuck_over_2m/+3`；超过 100 条旧 pending → `degraded=true` 但 HTTP 200 且其它字段正常；admin/query 两个服务都有该片段；查询失败只把 outbox 片段变成 `{error}`，不影响 `checks.database`。
   - M3 outbox/审计：发布在同一事务写 activation + `cp_outbox` + `dp_audit_query_log`；语义 CRUD 写 `cp.semantic.changed`；relay 仅在 sender 成功后标 `sent`、失败保持 pending/attempts 增长、达上限标 failed、已 sent 不重发；Tier B 3 次重试后丢弃并计数；审计与 outbox 随业务事务回滚；backlog 解析 mqadmin offset 差值；`/healthz` 设置与 engine 池不一致时 `mismatch=true` 且仍 200。
   - M3 看门狗/canary：连续 receive 错误与 canary 静默分别打 `receive_error`/`silent` 标签并各自重建；canary 超时触发静默重建且重建后不连环重建；canary 到达或发送端失联均不误判；消费者在 dedupe 与业务 handler 之前丢弃 canary（不占去重键、不 ack 失败重投）；心跳按 topic 各发一条、单 topic 发送失败不影响其余 topic。
   - 结果格式化与图表（13 条）：250 行结果截断为 200 行且 `row_count=250`/`truncated=true`、执行器截断标记、Decimal 保留标度字符串（`"123.4500"`/`"100"`）、naive 时间补 UTC、带偏移时间保留偏移、NULL 保持 `null`；单维度+单度量 `bar`、时间维度 `line`、双维度 `table`、占比且 ≤8 类 `pie`、>8 类不用 `pie`；LLM 建议在 `table` 规则下被采纳、非法建议回退 `table` 且 `reason` 含拒绝原因、非 `table` 规则忽略建议。
@@ -762,7 +809,7 @@ make mq-down
 
 ## 11. 依赖版本
 
-- 后端直接依赖已在 `pyproject.toml` 中**精确固定**（`==`）到本轮验证通过的版本（fastapi 0.169.1、sqlalchemy 2.0.59、alembic 1.20.1、pydantic 2.14.4、redis 6.4.0、pyjwt 2.15.1、aiomysql 0.3.2、PyYAML 6.0.5、python-multipart 0.0.20、pglast 8.9、sqlglot 30.41.0、agentscope 2.0.13、litellm 1.115.1 等）；压测依赖 `locust==2.43.1` 仅在 `dev` 组，不进入运行时镜像。
+- 后端直接依赖已在 `pyproject.toml` 中**精确固定**（`==`）到本轮验证通过的版本（fastapi 0.169.1、sqlalchemy 2.0.59、alembic 1.20.1、pydantic 2.14.4、redis 6.4.0、pyjwt 2.15.1、aiomysql 0.3.2、PyYAML 6.0.5、python-multipart 0.0.20、pglast 8.9、sqlglot 30.41.0、agentscope 2.0.13、litellm 1.115.1、temporalio 1.38.0、boto3 1.45.9 等）；压测依赖 `locust==2.43.1` 仅在 `dev` 组，不进入运行时镜像。
 - `backend/uv.lock` **不入库**：仓库所在网络的 git 代理限制单次上传约 100KB，`uv.lock`（约 364KB）推送被拒（`OversizedFiles`）。本地/CI 需要时用 `uv lock` 自行生成。
 - **CI 方案（M1 落地流水线时启用）**：CI 中先执行 `uv lock` 生成锁文件，缓存 key 使用 `pyproject.toml` 的哈希；安装阶段使用 `uv sync --locked`，随后运行 `uv lock --check` 校验锁文件与 `pyproject.toml` 一致。锁文件只在 CI/本地生成，不提交到仓库，避免与 `pyproject.toml` 双写漂移。
 - 前端 `frontend/package-lock.json` 已入库，`npm ci` 可复现安装。
@@ -804,7 +851,7 @@ make typecheck   # mypy(strict, app/tests/alembic env) + vue-tsc --noEmit
 - 审计本块只提供只读查询；管理面不写审计，查询审计写入随数据面 SQL 执行落地。
 - Doris 仅 mock 验证，目标版本 2.1；M3 部署前必须完成 §7.3 的五项真实实例 smoke，通过前 `verification_status` 保持 `unverified`。
 - 用户禁用 / 角色变更目前没有管理接口（M1），失效依赖调用 `invalidate_permissions()`；access token 30 分钟内仍可能命中缓存，显式失效后立即生效。
-- LiteLLM / AgentScope 已接入且业务代码禁止任何厂商 SDK；RocketMQ 5.x gRPC 客户端已完成 spike 与最小封装（`app/mq/`）但**未接入**主链路，Temporal 尚未接入。`app/` 中不出现具体模型 id，角色别名到模型组的映射只在 `deploy/litellm-config.yaml`。
+- LiteLLM / AgentScope 已接入且业务代码禁止任何厂商 SDK；RocketMQ 5.x gRPC 客户端已完成 spike 与最小封装（`app/mq/`）但**未接入**主链路；Temporal 1.38.0 已接入导出工作流（本地实测通过），MinIO 镜像拉取受限见 §8.13。`app/` 中不出现具体模型 id，角色别名到模型组的映射只在 `deploy/litellm-config.yaml`。
 - **迁移编号冲突（M1 变基后已解决）**：M1 分支的 `0009_agent_active_unique` 保留 `0009`；原分支的 `0009_query_turn_clarification` 已重编号为 `202612291100_query_turn_clarification`（文件前缀与 revision 同为日期串），`down_revision` 指向 M1 的 `0009`；`202612291200_query_turn_usage` 的 `down_revision` 指向 `202612291100`。合并后迁移链为 `0008 → 0009 → 202612291100 → 202612291200`，`alembic heads` 只有一个 head（`202612291200`）。两个 M2 迁移的顺序按语义先后排列：先补 `clarification` 列与查询索引，再补按角色汇总的 `usage`。
 
 ## 14. 里程碑
@@ -812,4 +859,4 @@ make typecheck   # mypy(strict, app/tests/alembic env) + vue-tsc --noEmit
 - **M0**：骨架、双服务、七版迁移、JWT + RBAC + 权限指纹、refresh 轮换吊销、测试、compose、前端空壳。
 - **M1**：数据源注册 CRUD + PG/Doris 适配器 + 只读探活（第一块）；语义层 / 指标 CRUD + YAML/CSV 导入 + validate + graph（第二块）；发布快照/门禁/激活/回滚、配额策略与生效值、审计查询、Agent/提示词版本（第三块，本次）；角色/用户管理留待后续。
 - **M2**：SQL 安全层（统一 IR、PG/Doris 解析回写、校验与行过滤/脱敏）、数据面会话/SSE 骨架（事件序、终态、心跳、断连取消、配额预检）、AgentScope + LiteLLM 问数编排（固定五工具、自纠、预算、按角色 usage），以及结果格式化（200 行预览、Decimal/时间/NULL 精度）、规则优先图表与可选 LLM 建议、Demo 脚本和 Locust 压测基线（`docs/perf-m2.md`）；Temporal / RocketMQ 编排与正式配额计量在后续块。
-- **M3**：SQL 执行、配额计量与审计闭环；第一块已落地 `/healthz` 池指标以 engine 为准（不一致标 `mismatch`）、`cp_outbox` 同事务 Tier A 事件与独立 relay、Tier B 直发、pull 消费者看门狗与 `/healthz.mq_consumer`、审计同事务红线；`query.completed` 等业务事件接入与配额计量在后续块。
+- **M3**：SQL 执行、配额计量与审计闭环；第一块已落地 `/healthz` 池指标以 engine 为准（不一致标 `mismatch`）、`cp_outbox` 同事务 Tier A 事件与独立 relay、Tier B 直发、pull 消费者看门狗与 `/healthz.mq_consumer`、审计同事务红线；第二块已落地唯一执行入口收口（SELECT 白名单/强制 LIMIT/只读事务/语句超时）、`/healthz.outbox` 积压指标与 `degraded`、Temporal `ExportQueryWorkflow`（两处权限复核、分页幂等、CSV+BOM、S3 预签名）、`dp_export_task` 与 20 s 同步硬上限；`query.completed` 等业务事件接入与配额计量在后续块。

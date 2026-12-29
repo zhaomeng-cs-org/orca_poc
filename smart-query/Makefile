@@ -8,7 +8,8 @@ ADMIN_PORT ?= 8001
 QUERY_PORT ?= 8002
 
 .PHONY: help install lint typecheck test migrate migrate-down migrate-check \
-	dev-admin dev-query compose-up compose-down mq-up mq-down mq-test
+	dev-admin dev-query compose-up compose-down mq-up mq-down mq-test \
+	export-up export-down export-worker
 
 help: ## Show available targets
 	@echo "make install       install backend (uv) + frontend (npm) dependencies"
@@ -25,6 +26,9 @@ help: ## Show available targets
 	@echo "make mq-up         also start RocketMQ 5.x namesrv/broker/proxy (gRPC :8081)"
 	@echo "make mq-down       stop the full stack including RocketMQ"
 	@echo "make mq-test       run live MQ spike tests (needs mq-up + mq extra)"
+	@echo "make export-up     also start Temporal (:7233, UI :8088) and MinIO (:9000)"
+	@echo "make export-down   stop the full stack including Temporal/MinIO"
+	@echo "make export-worker run the Temporal worker for smq-export"
 
 install:
 	cd backend && uv sync
@@ -73,3 +77,14 @@ mq-down:
 
 mq-test:
 	cd backend && uv run pytest tests/test_mq_spike.py --run-mq -v
+
+export-up:
+	cd deploy && COMPOSE_PROJECT_NAME=smq docker compose \
+		-f docker-compose.yml -f docker-compose.export.yml up -d
+
+export-down:
+	cd deploy && COMPOSE_PROJECT_NAME=smq docker compose \
+		-f docker-compose.yml -f docker-compose.export.yml down
+
+export-worker:
+	cd backend && uv run python -m app.export.worker

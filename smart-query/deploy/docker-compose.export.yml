@@ -1,0 +1,104 @@
+# Temporal + MinIO for the M3 CSV export workflow.
+#
+# Layer it on top of the default stack:
+#   COMPOSE_PROJECT_NAME=smq podman compose \
+#     -f deploy/docker-compose.yml -f deploy/docker-compose.export.yml up -d
+#   (or: make export-up)
+#
+# Temporal uses the SAME PostgreSQL instance as the application but its own
+# databases (`temporal`, `temporal_visibility`). The init SQL is mounted into
+# the postgres entrypoint, so it only runs for a *fresh* `smq_pgdata` volume;
+# with an existing volume create them once:
+#   podman exec smq-postgres-1 createdb -U smq temporal
+#   podman exec smq-postgres-1 createdb -U smq temporal_visibility
+#
+# Image tags below were chosen from the upstream release lines but were NOT
+# pulled in the delivery environment (no registry access); see README
+# "导出（M3）" for the verification status.
+services:
+  postgres:
+    volumes:
+      - ./postgres/init-temporal.sql:/docker-entrypoint-initdb.d/10-temporal.sql:ro
+
+  temporal:
+    image: temporalio/auto-setup:1.25.2
+    container_name: smq-temporal
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB: postgres12
+      DB_PORT: 5432
+      POSTGRES_USER: smq
+      POSTGRES_PWD: smq
+      POSTGRES_SEEDS: postgres
+      DBNAME: temporal
+      VISIBILITY_DBNAME: temporal_visibility
+    ports:
+      - "7233:7233"
+
+  # auto-setup creates the `default` namespace only; the export workflow asks
+  # for `smart-query` (SMQ_TEMPORAL_NAMESPACE).
+  temporal-init:
+    image: temporalio/admin-tools:1.25.2
+    container_name: smq-temporal-init
+    depends_on:
+      - temporal
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        for i in $$(seq 1 60); do
+          if temporal operator cluster health --address temporal:7233 >/dev/null 2>&1; then
+            break
+          fi
+          sleep 2
+        done
+        temporal operator namespace create \
+          --namespace smart-query --address temporal:7233 --retention 24h || true
+
+  temporal-ui:
+    image: temporalio/ui:2.31.2
+    container_name: smq-temporal-ui
+    depends_on:
+      - temporal
+    environment:
+      TEMPORAL_ADDRESS: temporal:7233
+      TEMPORAL_CORS_ORIGINS: http://localhost:8088
+    ports:
+      - "8088:8080"
+
+  minio:
+    image: minio/minio:RELEASE.2024-10-13T13-34-11Z
+    container_name: smq-minio
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: smq
+      MINIO_ROOT_PASSWORD: smq-minio-secret
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - smq_miniodata:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  minio-init:
+    image: minio/mc:RELEASE.2024-10-08T09-37-26Z
+    container_name: smq-minio-init
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        mc alias set local http://minio:9000 smq smq-minio-secret
+        mc mb --ignore-existing local/smq-exports
+        mc anonymous set none local/smq-exports
+
+volumes:
+  smq_miniodata:
