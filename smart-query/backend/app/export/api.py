@@ -24,7 +24,7 @@ from app.export.service import (
 from app.export.storage import StorageError
 from app.models.query import ExportTask
 from app.schemas.common import ERROR_RESPONSES
-from app.schemas.export import ExportCreate, ExportLaunch, ExportRead
+from app.schemas.export import ExportCreate, ExportLaunch, ExportProgress, ExportRead
 
 router = APIRouter(prefix="/exports", tags=["query-exports"])
 
@@ -55,8 +55,9 @@ async def _download_url(deps: ExportDependencies, task: ExportTask) -> str | Non
         raise system_capacity_error("object_storage_unavailable") from exc
 
 
-def _read(task: ExportTask, *, download_url: str | None) -> ExportRead:
-    return ExportRead(
+def _progress(task: ExportTask, *, download_url: str | None) -> ExportProgress:
+    """Shared launch/list progress; the detail endpoint adds ``policy_diff``."""
+    return ExportProgress(
         task_id=task.id,
         status=task.status,
         format=task.format,
@@ -67,7 +68,6 @@ def _read(task: ExportTask, *, download_url: str | None) -> ExportRead:
         error_code=task.error_code,
         error_message=task.error_message,
         re_guarded=task.re_guarded,
-        policy_diff=task.policy_diff,
         created_at=task.created_at,
         updated_at=task.updated_at,
     )
@@ -98,7 +98,7 @@ async def create_export(
     if outcome.completed:
         await session.refresh(task)
         return ExportLaunch(
-            **_read(task, download_url=await _download_url(deps, task)).model_dump(),
+            **_progress(task, download_url=await _download_url(deps, task)).model_dump(),
             workflow_id=None,
         )
     if outcome.error is not None:
@@ -138,7 +138,7 @@ async def create_export(
     await session.commit()
     await session.refresh(task)
     return ExportLaunch(
-        **_read(task, download_url=None).model_dump(),
+        **_progress(task, download_url=None).model_dump(),
         workflow_id=workflow_id,
     )
 
@@ -157,7 +157,10 @@ async def get_export(
 ) -> ExportRead:
     deps = _export_deps(request)
     task = await get_task(session, principal, task_id)
-    return _read(task, download_url=await _download_url(deps, task))
+    return ExportRead(
+        **_progress(task, download_url=await _download_url(deps, task)).model_dump(),
+        policy_diff=task.policy_diff,
+    )
 
 
 __all__ = ["router"]

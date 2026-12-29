@@ -157,18 +157,6 @@
             ],
             "title": "Pages Total"
           },
-          "policy_diff": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Policy Diff"
-          },
           "re_guarded": {
             "title": "Re Guarded",
             "type": "boolean"
@@ -220,6 +208,7 @@
         "type": "object"
       },
       "ExportRead": {
+        "description": "Detail surface (``GET /exports/{id}``): includes the bounded diff.",
         "properties": {
           "bytes": {
             "title": "Bytes",

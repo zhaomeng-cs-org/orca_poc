@@ -22,7 +22,9 @@ class ExportCreate(BaseModel):
     page_size: int = Field(default=1000, ge=1, le=5000)
 
 
-class ExportRead(BaseModel):
+class ExportProgress(BaseModel):
+    """List/launch surface: re-guard status only, never the full diff."""
+
     task_id: uuid.UUID
     status: ExportStatus
     format: ExportFormat
@@ -36,13 +38,27 @@ class ExportRead(BaseModel):
     #: and produced a different statement than the audited ``rewritten_sql``.
     #: The export still proceeds; per-page executed SQL is audited separately.
     re_guarded: bool
-    policy_diff: dict[str, Any] | None = None
     created_at: datetime
     updated_at: datetime
 
 
-class ExportLaunch(ExportRead):
+class ExportRead(ExportProgress):
+    """Detail surface (``GET /exports/{id}``): includes the bounded diff."""
+
+    #: before/after SQL are each truncated to 4 KiB server-side; the payload
+    #: carries ``truncated=true`` rather than leaking an unbounded statement.
+    policy_diff: dict[str, Any] | None = None
+
+
+class ExportLaunch(ExportProgress):
     workflow_id: str | None = None
 
 
-__all__ = ["ExportCreate", "ExportFormat", "ExportLaunch", "ExportRead", "ExportStatus"]
+__all__ = [
+    "ExportCreate",
+    "ExportFormat",
+    "ExportLaunch",
+    "ExportProgress",
+    "ExportRead",
+    "ExportStatus",
+]

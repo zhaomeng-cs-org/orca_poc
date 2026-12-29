@@ -6,7 +6,7 @@ import uuid
 from typing import Any
 
 import pytest
-from app.export import activities
+from app.export import activities, service
 from app.export.activities import ExportDependencies, ExportPrincipal
 from app.export.gateway import TemporalGateway
 from app.models.query import ExportSql, ExportTask, QuerySession, QuerySql, QueryTurn
@@ -178,7 +178,7 @@ async def test_unchanged_snapshot_is_not_re_guarded(
     body = response.json()
     assert body["status"] == "succeeded"
     assert body["re_guarded"] is False
-    assert body["policy_diff"] is None
+    assert "policy_diff" not in body
 
     rows = await _export_rows(query_app, uuid.UUID(body["task_id"]))
     assert [row.page_no for row in rows] == [1, 2, 3]
@@ -232,12 +232,20 @@ async def test_changed_snapshot_reguards_and_executes_the_new_sql(
     body = response.json()
     assert body["status"] == "succeeded"
     assert body["re_guarded"] is True
-    diff = body["policy_diff"]
+    # policy_diff is detail-only: launch/list responses stay small.
+    assert "policy_diff" not in body
+    detail = await query_client.get(
+        f"/api/v1/query/exports/{body['task_id']}",
+        headers=auth_header(audit_token),
+    )
+    assert detail.status_code == 200, detail.text
+    diff = detail.json()["policy_diff"]
     assert diff["before_sql"] == audited
     assert "tenant_id" in diff["after_sql"]
     assert diff["after_sql"] != diff["before_sql"]
     assert diff["token_diff"]
     assert diff["applied_policies"]
+    assert diff["truncated"] is False
 
     page_calls = [sql for sql, _, _ in dataset.calls if "__smq_count" not in sql]
     assert page_calls
@@ -380,7 +388,23 @@ async def test_missing_references_are_nulled_and_annotated(
     }
 
 
+def test_policy_diff_is_truncated_at_four_kib() -> None:
+    before = "SELECT " + "x" * 10_000
+    after = "SELECT " + "y" * 10_000
+    diff = service._policy_diff(before, after, [])
+    assert diff["truncated"] is True
+    assert len(diff["before_sql"].encode("utf-8")) <= service.POLICY_DIFF_SQL_MAX_BYTES
+    assert len(diff["after_sql"].encode("utf-8")) <= service.POLICY_DIFF_SQL_MAX_BYTES
+    # The diff is derived from the bounded copies, so the whole payload stays
+    # proportional to 4 KiB rather than to the original statement.
+    assert diff["token_diff"]
+
+
 async def test_openapi_exposes_reguard_fields(query_client: AsyncClient) -> None:
     spec = (await query_client.get("/api/v1/query/openapi.json")).json()
-    props = spec["components"]["schemas"]["ExportRead"]["properties"]
-    assert {"re_guarded", "policy_diff"} <= set(props)
+    schemas = spec["components"]["schemas"]
+    detail_props = schemas["ExportRead"]["properties"]
+    launch_props = schemas["ExportLaunch"]["properties"]
+    assert {"re_guarded", "policy_diff"} <= set(detail_props)
+    assert "re_guarded" in launch_props
+    assert "policy_diff" not in launch_props

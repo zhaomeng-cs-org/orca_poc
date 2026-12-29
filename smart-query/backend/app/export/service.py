@@ -32,6 +32,9 @@ logger = get_logger(__name__)
 # (Nginx 60s), and an operator must not be able to raise it into SSE-hang
 # territory by editing env/config. Everything slower becomes a workflow.
 SYNC_EXECUTION_HARD_TIMEOUT_SECONDS = 20
+#: ``policy_diff`` is a debugging aid, not a copy of the statement. Bound each
+#: SQL side so one enormous statement cannot bloat the task row or the API.
+POLICY_DIFF_SQL_MAX_BYTES = 4096
 
 
 def normalize_dialect(value: str | None) -> Dialect:
@@ -62,26 +65,38 @@ def _normalize_sql(sql: str) -> str:
     return " ".join(sql.split())
 
 
+def _truncate_sql(sql: str) -> tuple[str, bool]:
+    encoded = sql.encode("utf-8")
+    if len(encoded) <= POLICY_DIFF_SQL_MAX_BYTES:
+        return sql, False
+    # Cut on a UTF-8 boundary; the caller only needs a readable prefix.
+    return encoded[:POLICY_DIFF_SQL_MAX_BYTES].decode("utf-8", "ignore"), True
+
+
 def _policy_diff(
     before_sql: str, after_sql: str, applied_policies: list[dict[str, Any]]
 ) -> dict[str, Any]:
-    """Structured explanation of a re-guard, never a rejection reason."""
+    """Structured, bounded explanation of a re-guard (never a rejection)."""
+    before, before_truncated = _truncate_sql(before_sql)
+    after, after_truncated = _truncate_sql(after_sql)
     return {
         "reason": "current_snapshot_rewrite",
-        "before_sql": before_sql,
-        "after_sql": after_sql,
+        "before_sql": before,
+        "after_sql": after,
+        "truncated": before_truncated or after_truncated,
         "applied_policies": applied_policies,
         "token_diff": list(
             difflib.unified_diff(
-                before_sql.split(),
-                after_sql.split(),
+                before.split(),
+                after.split(),
                 fromfile="audited",
                 tofile="export",
                 lineterm="",
             )
         ),
         "note": (
-            "Export executes the re-guarded statement; per-page SQL is recorded in dp_export_sql"
+            "Export executes the re-guarded statement; per-page SQL is recorded "
+            "in dp_export_sql. before_sql/after_sql are capped at 4 KiB each."
         ),
     }
 
