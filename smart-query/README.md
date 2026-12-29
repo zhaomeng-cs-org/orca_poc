@@ -733,21 +733,36 @@ make test
   - 容量与闸门（3 条）：池设为 1 并占满后请求 `503 SMQ-SYS-001`（`retryable`）；同一 model 两个并发导入一个成功、一个 `409 SMQ-SEM-002`（带 `model_id`）；占满唯一全局槽后另一 model 导入 `429 SMQ-SYS-002`。`/healthz.database_pool` 断言大小/借出/等待/利用率字段与 `capacity = size + max_overflow`。
 - 依赖 compose 中的 PostgreSQL（5433）与 Redis（6380）；默认使用测试库 `smq_test` 与 Redis DB 15，可用 `SMQ_TEST_DATABASE_URL` / `SMQ_TEST_REDIS_URL` 覆盖（会话开始会 DROP/CREATE 测试库，切勿指向真实库）。
 
-## 10. 依赖版本
+## 10. 事件总线 spike（RocketMQ 5.x，M3 前置）
+
+结论：采用 **RocketMQ 5.3.2 + 官方 gRPC Python 客户端**（`rocketmq-python-client` 5.1.2，按 commit 安装，不在 PyPI），详情与实测数字见 [`docs/mq-spike.md`](docs/mq-spike.md)，决策见 [ADR-0005](docs/adr/ADR-0005-rocketmq-client.md)。本轮**未接入业务主链路**。
+
+```bash
+make mq-up        # PostgreSQL + Redis + namesrv/broker/proxy（gRPC localhost:8081）
+cd backend && uv sync --extra mq
+make mq-test      # pytest tests/test_mq_spike.py --run-mq（默认无 MQ 时 skip）
+make mq-down
+```
+
+- 主题由 compose 的一次性 `mqinit` 在 proxy 启动前创建；proxy 对未建主题会缓存 40402。
+- 幂等：`SET smq:mq:dedup:{event_id} 1 NX EX 86400`，处理失败时释放 claim。封装在 `backend/app/mq/`。
+- **运维约束**：producer 可跨 proxy/broker 重启自愈（实测 4.9 s / 18.9 s），push consumer 可跨 broker 重启续消费；但 **proxy 重启后运行中的 push consumer 不会自愈**（`50001`/`40015`），必须滚动重启消费者。重投间隔约 20 s，`retryMaxTimes` 控制次数（默认 16）。
+
+## 11. 依赖版本
 
 - 后端直接依赖已在 `pyproject.toml` 中**精确固定**（`==`）到本轮验证通过的版本（fastapi 0.169.1、sqlalchemy 2.0.59、alembic 1.20.1、pydantic 2.14.4、redis 6.4.0、pyjwt 2.15.1、aiomysql 0.3.2、PyYAML 6.0.5、python-multipart 0.0.20、pglast 8.9、sqlglot 30.41.0、agentscope 2.0.13、litellm 1.115.1 等）；压测依赖 `locust==2.43.1` 仅在 `dev` 组，不进入运行时镜像。
 - `backend/uv.lock` **不入库**：仓库所在网络的 git 代理限制单次上传约 100KB，`uv.lock`（约 364KB）推送被拒（`OversizedFiles`）。本地/CI 需要时用 `uv lock` 自行生成。
 - **CI 方案（M1 落地流水线时启用）**：CI 中先执行 `uv lock` 生成锁文件，缓存 key 使用 `pyproject.toml` 的哈希；安装阶段使用 `uv sync --locked`，随后运行 `uv lock --check` 校验锁文件与 `pyproject.toml` 一致。锁文件只在 CI/本地生成，不提交到仓库，避免与 `pyproject.toml` 双写漂移。
 - 前端 `frontend/package-lock.json` 已入库，`npm ci` 可复现安装。
 
-## 11. lint / 类型检查
+## 12. lint / 类型检查
 
 ```bash
 make lint        # ruff check + ruff format --check + eslint + prettier
 make typecheck   # mypy(strict, app/tests/alembic env) + vue-tsc --noEmit
 ```
 
-## 12. 契约确认点 / 已知限制
+## 13. 契约确认点 / 已知限制
 
 **ADR 规则**：凡偏离外部契约、修改数据模型（新增/修改 Alembic 迁移）或引入新组件/依赖/基础设施，必须先在 `docs/adr/` 新增 ADR（背景/决策/后果/何时重评），再实现；编号从 ADR-0001 连续递增，索引见 [`docs/adr/README.md`](docs/adr/README.md)。已记录四项 M2 决策：确定性 intent/plan/format、工具确定性调用与次数硬限、越权 SQL 使用 `SMQ-DP-006`、语义导入并发闸门。
 
@@ -777,12 +792,12 @@ make typecheck   # mypy(strict, app/tests/alembic env) + vue-tsc --noEmit
 - 审计本块只提供只读查询；管理面不写审计，查询审计写入随数据面 SQL 执行落地。
 - Doris 仅 mock 验证，目标版本 2.1；M3 部署前必须完成 §7.3 的五项真实实例 smoke，通过前 `verification_status` 保持 `unverified`。
 - 用户禁用 / 角色变更目前没有管理接口（M1），失效依赖调用 `invalidate_permissions()`；access token 30 分钟内仍可能命中缓存，显式失效后立即生效。
-- LiteLLM / AgentScope 已接入且业务代码禁止任何厂商 SDK；Temporal / RocketMQ 尚未接入。`app/` 中不出现具体模型 id，角色别名到模型组的映射只在 `deploy/litellm-config.yaml`。
+- LiteLLM / AgentScope 已接入且业务代码禁止任何厂商 SDK；RocketMQ 5.x gRPC 客户端已完成 spike 与最小封装（`app/mq/`）但**未接入**主链路，Temporal 尚未接入。`app/` 中不出现具体模型 id，角色别名到模型组的映射只在 `deploy/litellm-config.yaml`。
 - **迁移编号冲突（M1 变基后已解决）**：M1 分支的 `0009_agent_active_unique` 保留 `0009`；原分支的 `0009_query_turn_clarification` 已重编号为 `202612291100_query_turn_clarification`（文件前缀与 revision 同为日期串），`down_revision` 指向 M1 的 `0009`；`202612291200_query_turn_usage` 的 `down_revision` 指向 `202612291100`。合并后迁移链为 `0008 → 0009 → 202612291100 → 202612291200`，`alembic heads` 只有一个 head（`202612291200`）。两个 M2 迁移的顺序按语义先后排列：先补 `clarification` 列与查询索引，再补按角色汇总的 `usage`。
 
-## 13. 里程碑
+## 14. 里程碑
 
 - **M0**：骨架、双服务、七版迁移、JWT + RBAC + 权限指纹、refresh 轮换吊销、测试、compose、前端空壳。
 - **M1**：数据源注册 CRUD + PG/Doris 适配器 + 只读探活（第一块）；语义层 / 指标 CRUD + YAML/CSV 导入 + validate + graph（第二块）；发布快照/门禁/激活/回滚、配额策略与生效值、审计查询、Agent/提示词版本（第三块，本次）；角色/用户管理留待后续。
 - **M2**：SQL 安全层（统一 IR、PG/Doris 解析回写、校验与行过滤/脱敏）、数据面会话/SSE 骨架（事件序、终态、心跳、断连取消、配额预检）、AgentScope + LiteLLM 问数编排（固定五工具、自纠、预算、按角色 usage），以及结果格式化（200 行预览、Decimal/时间/NULL 精度）、规则优先图表与可选 LLM 建议、Demo 脚本和 Locust 压测基线（`docs/perf-m2.md`）；Temporal / RocketMQ 编排与正式配额计量在后续块。
-- **M3**：SQL 执行、配额计量与审计闭环。
+- **M3**：SQL 执行、配额计量与审计闭环；RocketMQ 客户端 spike（选型与最小封装，见 §10）已完成，`query.completed` 等事件接入在后续块。

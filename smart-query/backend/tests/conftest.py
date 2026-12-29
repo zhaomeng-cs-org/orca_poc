@@ -86,6 +86,26 @@ from app.models.rbac import Permission, Role, RolePermission, Tenant, User, User
 get_settings.cache_clear()
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--run-mq",
+        action="store_true",
+        default=False,
+        help="run live RocketMQ spike tests (needs the compose MQ stack)",
+    )
+
+
+def pytest_collection_modifyitems(
+    config: pytest.Config, items: list[pytest.Item]
+) -> None:
+    if config.getoption("--run-mq") or os.environ.get("SMQ_MQ_TESTS") == "1":
+        return
+    skip = pytest.mark.skip(reason="need --run-mq (or SMQ_MQ_TESTS=1) and the MQ stack")
+    for item in items:
+        if "mq" in item.keywords:
+            item.add_marker(skip)
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _prepared_database() -> None:
     async def _reset_database() -> None:

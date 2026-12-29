@@ -8,7 +8,7 @@ ADMIN_PORT ?= 8001
 QUERY_PORT ?= 8002
 
 .PHONY: help install lint typecheck test migrate migrate-down migrate-check \
-	dev-admin dev-query compose-up compose-down
+	dev-admin dev-query compose-up compose-down mq-up mq-down mq-test
 
 help: ## Show available targets
 	@echo "make install       install backend (uv) + frontend (npm) dependencies"
@@ -22,6 +22,9 @@ help: ## Show available targets
 	@echo "make dev-query     uvicorn app.query.main:app on $(QUERY_PORT)"
 	@echo "make compose-up    start PostgreSQL 16 + Redis 7"
 	@echo "make compose-down  stop the local stack"
+	@echo "make mq-up         also start RocketMQ 5.x namesrv/broker/proxy (gRPC :8081)"
+	@echo "make mq-down       stop the full stack including RocketMQ"
+	@echo "make mq-test       run live MQ spike tests (needs mq-up + mq extra)"
 
 install:
 	cd backend && uv sync
@@ -59,3 +62,14 @@ compose-up:
 
 compose-down:
 	cd deploy && COMPOSE_PROJECT_NAME=smq docker compose down
+
+mq-up:
+	cd deploy && COMPOSE_PROJECT_NAME=smq docker compose \
+		-f docker-compose.yml -f docker-compose.mq.yml up -d --wait
+
+mq-down:
+	cd deploy && COMPOSE_PROJECT_NAME=smq docker compose \
+		-f docker-compose.yml -f docker-compose.mq.yml down
+
+mq-test:
+	cd backend && uv run pytest tests/test_mq_spike.py --run-mq -v

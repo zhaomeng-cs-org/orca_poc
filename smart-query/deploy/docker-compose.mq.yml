@@ -1,0 +1,112 @@
+# RocketMQ 5.x broker + proxy used by the M3 gRPC/TCP client spike.
+#
+# Layer it on top of the default stack:
+#   COMPOSE_PROJECT_NAME=smq podman compose \
+#     -f deploy/docker-compose.yml -f deploy/docker-compose.mq.yml up -d
+#
+# Ports are published on the host but the *advertised* broker address is the
+# compose service name (brokerIP1=mqbroker in deploy/rocketmq/broker.conf), so
+# TCP clients must run inside the compose network. gRPC clients only need the
+# proxy endpoint (localhost:8081).
+#
+# Note: RocketMQ's gRPC proxy listens on 8081 (remoting is 8080), hence
+# "8081:8081" below. Topics are created by the one-shot mqinit service before
+# the proxy starts: the proxy caches a 40402 "no route" answer for a topic it
+# queried before the topic existed, so creating them later requires a proxy
+# restart (see docs/mq-spike.md).
+services:
+  mqnamesrv:
+    image: apache/rocketmq:5.3.2
+    container_name: smq-mqnamesrv
+    command: sh mqnamesrv
+    environment:
+      JAVA_OPT_EXT: -server -Xms256m -Xmx256m -Xmn128m
+    ports:
+      - "9876:9876"
+    volumes:
+      - smq_mqnamesrv_logs:/home/rocketmq/logs
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9876"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+
+  mqbroker:
+    image: apache/rocketmq:5.3.2
+    container_name: smq-mqbroker
+    command: sh mqbroker -c /home/rocketmq/rocketmq-5.3.2/conf/broker.conf
+    depends_on:
+      mqnamesrv:
+        condition: service_healthy
+    environment:
+      NAMESRV_ADDR: mqnamesrv:9876
+      JAVA_OPT_EXT: -server -Xms512m -Xmx512m -Xmn256m
+    ports:
+      - "10909:10909"
+      - "10911:10911"
+    volumes:
+      - ./rocketmq/broker.conf:/home/rocketmq/rocketmq-5.3.2/conf/broker.conf:ro
+      - smq_mqbroker_store:/home/rocketmq/store
+      - smq_mqbroker_logs:/home/rocketmq/logs
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/10911"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  # One-shot topic/group provisioning. It must finish before the proxy starts,
+  # otherwise the proxy caches "no route" for topics that did not exist yet.
+  mqinit:
+    image: apache/rocketmq:5.3.2
+    container_name: smq-mqinit
+    depends_on:
+      mqbroker:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        cd /home/rocketmq/rocketmq-5.3.2/bin
+        for topic in smq-spike-send smq-spike-consume smq-spike-retry \
+                     smq-spike-dlq smq-spike-idempotent smq-spike-bench; do
+          ./mqadmin updateTopic -n mqnamesrv:9876 -c DefaultCluster \
+            -t "$$topic" -r 4 -w 4 >/dev/null 2>&1 || true
+        done
+        for group in smq-spike-retry-group smq-spike-dlq-group; do
+          ./mqadmin updateSubGroup -n mqnamesrv:9876 -c DefaultCluster \
+            -g "$$group" -r 3 \
+            -p '{"type":"CUSTOMIZED","customizedRetryPolicy":{"next":[10000,20000,30000]}}' \
+            >/dev/null 2>&1 || true
+        done
+        echo "rocketmq topics/groups provisioned"
+    restart: "no"
+
+  mqproxy:
+    image: apache/rocketmq:5.3.2
+    container_name: smq-mqproxy
+    command: sh mqproxy -n mqnamesrv:9876
+    depends_on:
+      mqinit:
+        condition: service_completed_successfully
+    environment:
+      NAMESRV_ADDR: mqnamesrv:9876
+      JAVA_OPT_EXT: -server -Xms256m -Xmx256m -Xmn128m
+    ports:
+      # gRPC endpoint used by the RocketMQ 5.x clients (proxy default 8081).
+      - "8081:8081"
+    volumes:
+      - smq_mqproxy_logs:/home/rocketmq/logs
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8081"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+volumes:
+  smq_mqnamesrv_logs:
+  smq_mqbroker_store:
+  smq_mqbroker_logs:
+  smq_mqproxy_logs:

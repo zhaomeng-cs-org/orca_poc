@@ -25,6 +25,14 @@ dependencies = [
     "litellm==1.115.1",
 ]
 
+[project.optional-dependencies]
+# The official RocketMQ 5.x gRPC Python client is not published on PyPI
+# (`rocketmq-client` 0.1.0 there is an unusable stub). It is installed from
+# the pinned Apache commit. Install with: uv sync --extra mq
+mq = [
+    "rocketmq-python-client @ git+https://github.com/apache/rocketmq-clients.git@22971d39f07736af41dc96e8e84cc2e64ff81a58#subdirectory=python",
+]
+
 [dependency-groups]
 dev = [
     "asgi-lifespan==2.1.0",
@@ -68,6 +76,7 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["S105", "S106"]  # hardcoded test passwords/tokens
+"tests/test_mq_spike.py" = ["S603"]  # container CLI invocations in the opt-in spike tests
 "app/core/errors.py" = ["S105"]  # TOKEN_* error-code constants
 "app/schemas/auth.py" = ["S105"]  # "bearer" token type literal
 "app/core/security.py" = ["S106"]  # token_type keyword is not a secret
@@ -86,6 +95,10 @@ plugins = ["pydantic.mypy"]
 exclude = ["^alembic/versions/", "^\\.venv/"]
 
 [[tool.mypy.overrides]]
+module = ["rocketmq", "rocketmq.*", "grpc", "grpc.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
 module = ["asyncpg", "asyncpg.*"]
 ignore_missing_imports = true
 
@@ -101,7 +114,10 @@ warn_return_any = false
 ignore_errors = false
 
 [tool.pytest.ini_options]
-markers = ["llm: live LiteLLM gateway smoke tests (opt-in)"]
+markers = [
+    "llm: live LiteLLM gateway smoke tests (opt-in)",
+    "mq: live RocketMQ 5.x gRPC spike tests (opt-in, needs the compose MQ stack)",
+]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "session"
 asyncio_default_test_loop_scope = "session"
