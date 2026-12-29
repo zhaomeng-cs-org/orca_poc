@@ -8,7 +8,7 @@
 
 | 事件 | 层级 | 生产者 | 消费方 |
 | --- | --- | --- | --- |
-| `cp.release.published` | Tier A（事务性 outbox） | `app/outbox/service.py:69` `enqueue_release_published`，调用点 `app/services/release.py:792`；agent 复用 `enqueue_agent_published`（`app/outbox/service.py:107`，调用点 `app/services/agent.py:176`） | `ReleaseSyncService.handle_event` |
+| `cp.release.activated` | Tier A（事务性 outbox） | `app/outbox/service.py:69` `enqueue_release_activated`，调用点 `app/services/release.py:792`；agent 复用 `enqueue_agent_activated`（`app/outbox/service.py:107`，调用点 `app/services/agent.py:176`） | `ReleaseSyncService.handle_event` |
 | `cp.semantic.changed` | Tier A（事务性 outbox） | `app/outbox/service.py:140` `enqueue_semantic_changed`，调用点 `app/services/semantic.py:91` | `ReleaseSyncService.handle_event` |
 | `query.completed` | Tier B（直发，可丢） | `app/mq/business_events.py:57` `build_terminal_events`，由 `app/query/sse.py:348` 在终态帧后调度 | 本块无消费者（仅生产端） |
 | `query.failed` | Tier B | 同上；payload 仅含 `error_code` + 截断 300 字的 `error_message` | — |
@@ -17,13 +17,13 @@
 ### Tier A：同事务 outbox
 
 - `cp_outbox` 白名单常量锁死在 `app/mq/events.py`：`OUTBOX_ALLOWED_EVENT_TYPES =
-  {cp.release.published, cp.semantic.changed}`。`enqueue()` 对白名单外的类型抛
+  {cp.release.activated, cp.semantic.changed}`。`enqueue()` 对白名单外的类型抛
   `UnknownEventTypeError`，因此审计动作（`release.activated` 等）在结构上无法
   进入 MQ。
 - 审计仍由 `record_audit()` 在同一业务事务内写 `dp_audit_query_log`；测试
   `test_audit_actions_are_outside_the_outbox_allow_list` 断言审计动作与 outbox
   白名单不相交。
-- `cp.release.published` payload 至少含 `release_id / tenant_id / version /
+- `cp.release.activated` payload 至少含 `release_id / tenant_id / version /
   target_summary / occurred_at`；relay 用行的 `created_at` 作为 envelope 的
   `occurred_at`，envelope 的唯一 `event_id` 即 outbox 行的 `event_id`。
 - 事务回滚时 outbox 行随之消失（`tests/test_mq_pipeline.py` 与既有

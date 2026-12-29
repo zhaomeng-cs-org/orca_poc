@@ -1,17 +1,21 @@
 """Tier A transactional outbox: enqueue in the business transaction, relay later."""
 
 from app.outbox.service import (
-    RELEASE_PUBLISHED,
+    AGENT_ACTIVATED,
+    RELEASE_ACTIVATED,
     SEMANTIC_CHANGED,
     enqueue,
-    enqueue_release_published,
+    enqueue_agent_activated,
+    enqueue_release_activated,
     enqueue_semantic_changed,
 )
 
 __all__ = [
-    "RELEASE_PUBLISHED",
+    "AGENT_ACTIVATED",
+    "RELEASE_ACTIVATED",
     "SEMANTIC_CHANGED",
     "enqueue",
-    "enqueue_release_published",
+    "enqueue_agent_activated",
+    "enqueue_release_activated",
     "enqueue_semantic_changed",
 ]

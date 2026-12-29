@@ -2,13 +2,14 @@
 
 Two delivery guarantees share this catalogue:
 
-* **Tier A** (``cp.release.published`` / ``cp.semantic.changed``) travels
-  through ``cp_outbox`` in the business transaction and is relayed later.
+* **Tier A** (``cp.release.activated`` / ``cp.agent.activated`` /
+  ``cp.semantic.changed``) travels through ``cp_outbox`` in the business
+  transaction and is relayed later.
 * **Tier B** (``query.completed`` / ``query.failed`` / ``query.slow``) is sent
   directly, best-effort, and may be dropped after three attempts.
 
 The outbox allow-list is deliberately a closed constant (not a setting): a
-mutation may only announce these two event types. Audit records are **not**
+mutation may only announce these three event types. Audit records are **not**
 events — they are written synchronously in the same transaction as the state
 change and must never reach the bus, so ``AUDIT_ACTIONS`` is asserted disjoint
 from :data:`OUTBOX_ALLOWED_EVENT_TYPES`.
@@ -18,14 +19,17 @@ from __future__ import annotations
 
 from typing import Final
 
-RELEASE_PUBLISHED: Final = "cp.release.published"
+RELEASE_ACTIVATED: Final = "cp.release.activated"
+AGENT_ACTIVATED: Final = "cp.agent.activated"
 SEMANTIC_CHANGED: Final = "cp.semantic.changed"
 
 QUERY_COMPLETED: Final = "query.completed"
 QUERY_FAILED: Final = "query.failed"
 QUERY_SLOW: Final = "query.slow"
 
-TIER_A_EVENT_TYPES: Final[frozenset[str]] = frozenset({RELEASE_PUBLISHED, SEMANTIC_CHANGED})
+TIER_A_EVENT_TYPES: Final[frozenset[str]] = frozenset(
+    {RELEASE_ACTIVATED, AGENT_ACTIVATED, SEMANTIC_CHANGED}
+)
 
 # The only event types ``app.outbox.service.enqueue`` accepts. Anything else
 # (in particular an audit action) is a programming error, not a runtime input.

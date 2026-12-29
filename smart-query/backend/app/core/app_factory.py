@@ -184,7 +184,7 @@ def create_service_app(
         app.state.refresh_store = RefreshTokenStore(redis, settings)
         # Only the data plane consumes events in M3; enable with
         # SMQ_MQ_CONSUMER_TOPIC (point it at SMQ_MQ_EVENT_TOPIC). The handler
-        # applies cp.release.published / cp.semantic.changed to the in-memory
+        # applies cp.release.activated / cp.agent.activated / cp.semantic.changed to the in-memory
         # release cache; the watchdog exposes liveness via /healthz.
         release_sync: ReleaseSyncService | None = None
         mq_runtime: ConsumerRuntime | None = None

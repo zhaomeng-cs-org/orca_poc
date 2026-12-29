@@ -117,7 +117,7 @@ M3 起需要一条异步事件总线承载 `query.completed` 等事件，要求 
 
 事件按“丢了会怎样”分三层，写入 M3 设计：
 
-### Tier A：不可丢（`cp.release.published`、`cp.semantic.changed`）
+### Tier A：不可丢（`cp.release.activated`、`cp.semantic.changed`）
 
 - 业务事务内同时写 **local outbox 表**（与状态变更同一次 commit），事务成功即事件“已承诺”。
 - 独立 relay 轮询 outbox 发送，**只有 broker ack 后才标记 sent**；失败保留待下次重试。

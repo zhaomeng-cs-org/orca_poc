@@ -7,7 +7,7 @@
 
 ## 背景
 
-ADR-0005 把事件分成三层：Tier A 不可丢（`cp.release.published`、`cp.semantic.changed`），Tier B 可丢但记账（`query.completed`、`query.slow`），审计绝不走 MQ。Tier A 需要满足两个互相牵制的条件：
+ADR-0005 把事件分成三层：Tier A 不可丢（`cp.release.activated`、`cp.semantic.changed`），Tier B 可丢但记账（`query.completed`、`query.slow`），审计绝不走 MQ。Tier A 需要满足两个互相牵制的条件：
 
 1. 业务状态变更提交成功，事件就不能永久丢失；
 2. broker/proxy 故障不能阻塞或回滚业务事务（spike 实测 SDK 故障期快速失败，不缓存消息）。

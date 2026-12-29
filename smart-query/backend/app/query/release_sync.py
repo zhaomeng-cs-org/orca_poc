@@ -2,7 +2,7 @@
 
 Two paths keep the in-memory release version fresh:
 
-1. **Event driven** — the pull consumer subscribes to ``cp.release.published``
+1. **Event driven** — the pull consumer subscribes to ``cp.release.activated``
    and ``cp.semantic.changed`` and calls :meth:`ReleaseSyncService.handle_event`.
    The transport's Redis de-dupe already filters redeliveries; the cache is also
    version-aware so a replayed envelope with an unchanged version is a no-op.
@@ -34,7 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.models.semantic import Release, ReleaseActivation
 from app.mq.envelope import EventEnvelope
-from app.mq.events import RELEASE_PUBLISHED, SEMANTIC_CHANGED
+from app.mq.events import AGENT_ACTIVATED, RELEASE_ACTIVATED, SEMANTIC_CHANGED
 
 logger = structlog.get_logger(__name__)
 
@@ -42,7 +42,7 @@ logger = structlog.get_logger(__name__)
 # plane may be when the event bus is down. 30s is the M3 contract.
 RELEASE_POLL_INTERVAL_SECONDS = 30.0
 
-RELEASE_EVENT_TYPES = frozenset({RELEASE_PUBLISHED, SEMANTIC_CHANGED})
+RELEASE_EVENT_TYPES = frozenset({RELEASE_ACTIVATED, AGENT_ACTIVATED, SEMANTIC_CHANGED})
 
 
 class ReleaseConfigCache:

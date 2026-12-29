@@ -27,7 +27,8 @@ from app.mq.envelope import EventEnvelope
 from app.mq.events import (
     AUDIT_ACTIONS,
     OUTBOX_ALLOWED_EVENT_TYPES,
-    RELEASE_PUBLISHED,
+    AGENT_ACTIVATED,
+    RELEASE_ACTIVATED,
     SEMANTIC_CHANGED,
     UnknownEventTypeError,
 )
@@ -83,7 +84,7 @@ async def test_release_publish_payload_has_required_fields(
     async with admin_app.state.session_factory() as session:
         rows = (
             await session.scalars(
-                select(OutboxEvent).where(OutboxEvent.event_type == RELEASE_PUBLISHED)
+                select(OutboxEvent).where(OutboxEvent.event_type == RELEASE_ACTIVATED)
             )
         ).all()
     match = [row for row in rows if row.payload.get("release_id") == release["release_id"]]
@@ -117,7 +118,7 @@ async def test_agent_publish_writes_outbox_in_same_transaction(
     async with admin_app.state.session_factory() as session:
         rows = (
             await session.scalars(
-                select(OutboxEvent).where(OutboxEvent.event_type == RELEASE_PUBLISHED)
+                select(OutboxEvent).where(OutboxEvent.event_type == AGENT_ACTIVATED)
             )
         ).all()
     match = [row for row in rows if row.payload.get("agent_id") == agent["id"]]
@@ -135,7 +136,7 @@ async def test_outbox_rejects_non_allowlisted_event_types(admin_app: FastAPI) ->
 
 
 def test_audit_actions_are_outside_the_outbox_allow_list() -> None:
-    assert frozenset({RELEASE_PUBLISHED, SEMANTIC_CHANGED}) == OUTBOX_ALLOWED_EVENT_TYPES
+    assert frozenset({RELEASE_ACTIVATED, AGENT_ACTIVATED, SEMANTIC_CHANGED}) == OUTBOX_ALLOWED_EVENT_TYPES
     assert OUTBOX_ALLOWED_EVENT_TYPES.isdisjoint(AUDIT_ACTIONS)
     assert not any(action.startswith("audit") for action in OUTBOX_ALLOWED_EVENT_TYPES)
 
@@ -147,7 +148,7 @@ async def test_relay_marks_pending_sent_with_fake_producer(admin_app: FastAPI) -
         row = await enqueue(
             session,
             tenant_id=tenant_id,
-            event_type=RELEASE_PUBLISHED,
+            event_type=RELEASE_ACTIVATED,
             payload={"relay": "mainlink"},
             event_id=event_id,
         )
@@ -186,7 +187,7 @@ async def test_tier_a_consumer_dedupes_same_event_id(query_app: FastAPI) -> None
 
     envelope = EventEnvelope.create(
         tenant_id=str(tenant_id),
-        event_type=RELEASE_PUBLISHED,
+        event_type=RELEASE_ACTIVATED,
         payload={
             "tenant_id": str(tenant_id),
             "version": 7,

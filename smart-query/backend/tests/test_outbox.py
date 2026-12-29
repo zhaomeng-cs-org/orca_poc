@@ -13,7 +13,7 @@ from app.models.rbac import Tenant
 from app.mq.envelope import EventEnvelope
 from app.mq.publisher import DirectEventPublisher
 from app.outbox.relay import OutboxRelay, RelayConfig
-from app.outbox.service import RELEASE_PUBLISHED, SEMANTIC_CHANGED, enqueue
+from app.outbox.service import RELEASE_ACTIVATED, SEMANTIC_CHANGED, enqueue
 from app.services.audit import record_audit
 from fastapi import FastAPI
 from httpx import AsyncClient
@@ -92,7 +92,7 @@ async def test_publish_writes_outbox_and_audit(
     async with admin_app.state.session_factory() as session:
         events = (
             await session.scalars(
-                select(OutboxEvent).where(OutboxEvent.event_type == RELEASE_PUBLISHED)
+                select(OutboxEvent).where(OutboxEvent.event_type == RELEASE_ACTIVATED)
             )
         ).all()
         audits = (
@@ -130,7 +130,7 @@ async def test_audit_and_outbox_roll_back_with_business_transaction(
         await enqueue(
             session,
             tenant_id=tenant_id,
-            event_type=RELEASE_PUBLISHED,
+            event_type=RELEASE_ACTIVATED,
             payload={"case": "rollback"},
             event_id=event_id,
         )
@@ -154,7 +154,7 @@ async def test_relay_marks_sent_only_after_sender_ack(admin_app: FastAPI) -> Non
         row = await enqueue(
             session,
             tenant_id=tenant_id,
-            event_type=RELEASE_PUBLISHED,
+            event_type=RELEASE_ACTIVATED,
             payload={"relay": "ok"},
             event_id=event_id,
         )
@@ -196,7 +196,7 @@ async def test_relay_keeps_failed_row_pending_then_fails_at_limit(admin_app: Fas
         row = await enqueue(
             session,
             tenant_id=tenant_id,
-            event_type=RELEASE_PUBLISHED,
+            event_type=RELEASE_ACTIVATED,
             payload={"relay": "fail"},
             event_id=event_id,
         )

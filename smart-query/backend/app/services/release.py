@@ -40,7 +40,7 @@ from app.models.semantic import (
     SemanticTable,
     Synonym,
 )
-from app.outbox.service import enqueue_release_published
+from app.outbox.service import enqueue_release_activated
 from app.schemas.release import (
     ReleaseCreate,
     ReleasePublishRequest,
@@ -789,7 +789,7 @@ async def _stage_activation(
     await _flush_activation(session, activation)
     if old is not None:
         old.superseded_by = activation.id
-    await enqueue_release_published(
+    await enqueue_release_activated(
         session,
         tenant_id=tenant_id,
         release=release,

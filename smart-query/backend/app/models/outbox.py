@@ -1,7 +1,7 @@
 """Tier A transactional outbox.
 
 Rows are inserted in the same transaction as the state change they announce
-(``cp.release.published`` / ``cp.semantic.changed``). A separate relay polls
+(``cp.release.activated`` / ``cp.agent.activated`` / ``cp.semantic.changed``). A separate relay polls
 pending rows and only marks them ``sent`` after the broker acknowledges; a
 successful business commit therefore never loses the event, and a failed send
 never rolls back the business state.

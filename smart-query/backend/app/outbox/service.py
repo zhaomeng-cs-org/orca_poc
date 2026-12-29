@@ -17,18 +17,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.outbox import OutboxEvent
 from app.models.semantic import AgentConfig, Release, ReleaseActivation
 from app.mq.events import (
-    RELEASE_PUBLISHED,
+    AGENT_ACTIVATED,
+    RELEASE_ACTIVATED,
     SEMANTIC_CHANGED,
     assert_outbox_event_type,
 )
 
 __all__ = [
     "EVENT_VERSION",
-    "RELEASE_PUBLISHED",
+    "AGENT_ACTIVATED",
+    "RELEASE_ACTIVATED",
     "SEMANTIC_CHANGED",
     "enqueue",
-    "enqueue_agent_published",
-    "enqueue_release_published",
+    "enqueue_agent_activated",
+    "enqueue_release_activated",
     "enqueue_semantic_changed",
 ]
 
@@ -66,14 +68,14 @@ async def enqueue(
     return row
 
 
-async def enqueue_release_published(
+async def enqueue_release_activated(
     session: AsyncSession,
     *,
     tenant_id: uuid.UUID,
     release: Release,
     activation: ReleaseActivation,
 ) -> OutboxEvent:
-    """Tier A: a release was published and activated.
+    """Tier A: a release was activated.
 
     The payload is self-describing (the envelope's ``occurred_at`` also survives
     in the row's ``created_at``) so a consumer can rebuild the envelope without
@@ -83,7 +85,7 @@ async def enqueue_release_published(
     return await enqueue(
         session,
         tenant_id=tenant_id,
-        event_type=RELEASE_PUBLISHED,
+        event_type=RELEASE_ACTIVATED,
         payload={
             "release_id": str(release.release_id),
             "tenant_id": str(tenant_id),
@@ -104,7 +106,7 @@ async def enqueue_release_published(
     )
 
 
-async def enqueue_agent_published(
+async def enqueue_agent_activated(
     session: AsyncSession,
     *,
     tenant_id: uuid.UUID,
@@ -112,16 +114,16 @@ async def enqueue_agent_published(
 ) -> OutboxEvent:
     """Tier A: an agent config version became active.
 
-    The data plane reloads the same way it does for a release, so this uses the
-    ``cp.release.published`` event type. ``release_id`` is ``None`` because an
-    agent publish is not a snapshot release; consumers key off
+    The data plane reloads the same way it does for a release, but this is its
+    own event type (``cp.agent.activated``). ``release_id`` is ``None`` because
+    an agent activation is not a snapshot release; consumers key off
     ``tenant_id``/``version``.
     """
     occurred_at = datetime.now(UTC)
     return await enqueue(
         session,
         tenant_id=tenant_id,
-        event_type=RELEASE_PUBLISHED,
+        event_type=AGENT_ACTIVATED,
         payload={
             "release_id": None,
             "tenant_id": str(tenant_id),

@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import AgentConflictError, AgentImmutableError, AgentNotFoundError
 from app.models.semantic import AgentConfig, PromptTemplate
-from app.outbox.service import enqueue_agent_published
+from app.outbox.service import enqueue_agent_activated
 from app.schemas.agent import (
     AgentConfigCreate,
     AgentConfigUpdate,
@@ -173,7 +173,7 @@ async def publish_agent(session: AsyncSession, agent: AgentConfig) -> AgentConfi
     agent.status = "active"
     # Same transaction as the activation: the data plane is told to reload only
     # if this publish actually commits.
-    await enqueue_agent_published(session, tenant_id=agent.tenant_id, agent=agent)
+    await enqueue_agent_activated(session, tenant_id=agent.tenant_id, agent=agent)
     await _commit(session, reason="duplicate_active_agent")
     await session.refresh(agent)
     return agent
