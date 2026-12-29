@@ -49,7 +49,7 @@ def _log_only_handler(envelope: Any) -> None:
 
 def build_consumer_watchdog(
     settings: Settings,
-    handler: Callable[[Any], None] | None = None,
+    handler: Callable[[Any], object] | None = None,
     *,
     dedup: RedisDedupStore | None = None,
     on_fatal: Callable[[], None] | None = None,
@@ -209,7 +209,7 @@ def _hard_exit() -> None:
 
 def start_consumer_watchdog(
     settings: Settings,
-    handler: Callable[[Any], None] | None = None,
+    handler: Callable[[Any], object] | None = None,
     *,
     dedup: RedisDedupStore | None = None,
 ) -> ConsumerRuntime | None:

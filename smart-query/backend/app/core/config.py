@@ -131,6 +131,10 @@ class Settings(BaseSettings):
     # /healthz.outbox: pending outbox rows older than 2 minutes above this
     # count mark the fragment `degraded` (never a non-200 healthz).
     outbox_alert_threshold: int = 100
+    # Tier B (query.completed/failed/slow) is direct, best-effort send. Off by
+    # default so local/test deployments without a broker never pay three
+    # backoff attempts per turn; enable where the proxy is reachable.
+    mq_business_events_enabled: bool = False
 
     # -- export workflow (M3) --------------------------------------------
     # Temporal runs against the same PostgreSQL instance in its own database

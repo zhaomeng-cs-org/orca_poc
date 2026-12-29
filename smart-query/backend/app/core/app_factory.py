@@ -26,9 +26,13 @@ from app.core.redis import PermissionCache, RefreshTokenStore, create_redis, pin
 from app.export.activities import ExportDependencies
 from app.export.gateway import TemporalGateway
 from app.export.storage import build_storage
+from app.mq.config import MqClientConfig
 from app.mq.metrics import MQ_METRICS
+from app.mq.producer import RocketMqProducer
+from app.mq.publisher import DirectEventPublisher
 from app.mq.runtime import ConsumerRuntime, start_consumer_watchdog
 from app.outbox.metrics import outbox_health
+from app.query.release_sync import ReleaseSyncService
 
 logger = get_logger(__name__)
 
@@ -96,6 +100,10 @@ def build_health_router(service_name: str) -> APIRouter:
             request.app.state.session_factory,
             alert_threshold=settings.outbox_alert_threshold,
         )
+        release_sync: ReleaseSyncService | None = getattr(request.app.state, "release_sync", None)
+        release_sync_fragment = (
+            release_sync.healthz_fragment() if release_sync is not None else {"status": "disabled"}
+        )
         return {
             "status": "ok" if db_ok else "degraded",
             "service": service_name,
@@ -105,6 +113,7 @@ def build_health_router(service_name: str) -> APIRouter:
             "mq_consumer": mq_consumer,
             "mq_metrics": MQ_METRICS.snapshot(),
             "outbox": outbox,
+            "release_sync": release_sync_fragment,
             "checks": {
                 "database": "ok" if db_ok else "unavailable",
                 "redis": "ok" if redis_ok else "unavailable",
@@ -174,9 +183,35 @@ def create_service_app(
         app.state.permission_cache = PermissionCache(redis, settings)
         app.state.refresh_store = RefreshTokenStore(redis, settings)
         # Only the data plane consumes events in M3; enable with
-        # SMQ_MQ_CONSUMER_TOPIC. The watchdog exposes liveness via /healthz.
-        mq_runtime = start_consumer_watchdog(settings) if service_name == "query-svc" else None
+        # SMQ_MQ_CONSUMER_TOPIC (point it at SMQ_MQ_EVENT_TOPIC). The handler
+        # applies cp.release.published / cp.semantic.changed to the in-memory
+        # release cache; the watchdog exposes liveness via /healthz.
+        release_sync: ReleaseSyncService | None = None
+        mq_runtime: ConsumerRuntime | None = None
+        business_producer: RocketMqProducer | None = None
+        business_publisher: DirectEventPublisher | None = None
+        if service_name == "query-svc":
+            release_sync = ReleaseSyncService(session_factory)
+            release_sync.start()
+            mq_runtime = start_consumer_watchdog(settings, handler=release_sync.handle_event)
+            if settings.mq_business_events_enabled:
+                producer = RocketMqProducer(
+                    MqClientConfig(
+                        endpoints=settings.mq_endpoints,
+                        namespace=settings.mq_namespace,
+                        request_timeout_seconds=settings.mq_request_timeout_seconds,
+                    ),
+                    (settings.mq_event_topic,),
+                )
+
+                def _send(envelope: Any) -> str:
+                    return producer.send_event(envelope, topic=settings.mq_event_topic)
+
+                business_producer = producer
+                business_publisher = DirectEventPublisher(_send)
+        app.state.release_sync = release_sync
         app.state.mq_runtime = mq_runtime
+        app.state.business_event_publisher = business_publisher
         # Export needs object storage; without a secret_ref the endpoints
         # answer 503 instead of failing at request time. Temporal connects
         # lazily on the first handoff, so query-svc never blocks on it at boot.
@@ -207,6 +242,10 @@ def create_service_app(
         finally:
             if mq_runtime is not None:
                 mq_runtime.stop()
+            if release_sync is not None:
+                await release_sync.stop()
+            if business_producer is not None:
+                business_producer.shutdown()
             if temporal_gateway is not None:
                 await temporal_gateway.close()
             await redis.aclose()
