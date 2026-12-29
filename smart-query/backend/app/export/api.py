@@ -116,7 +116,8 @@ async def create_export(
             "perm_fp": principal.perm_fp,
         },
         "sql_ir_hash": task.sql_ir_hash,
-        "sql_text": task.sql_text,
+        "source_sql": task.source_sql,
+        "guarded_sql": task.guarded_sql,
         "format": task.format,
         "page_size": task.page_size,
     }

@@ -109,21 +109,56 @@ class QueryTurn(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
 
 
 class QuerySql(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
+    """One audited SQL decision per turn (``turn_id`` is unique).
+
+    ``status`` is ``ok`` / ``blocked`` / ``failed`` / ``clarify`` (an in-flight
+    statement is inserted as ``running`` before execution and finalised in the
+    turn's terminal transaction). ``draft_sql`` is exactly what the model
+    produced; ``rewritten_sql`` is the safety layer output that actually ran.
+    A blocked statement keeps its draft for audit but is never executed.
+
+    Retention: one row per turn, policy undecided — **M3 does not run a cleanup
+    job** for this table. Do not add a scheduled deleter here.
+    """
+
     __tablename__ = "dp_query_sql"
+    __table_args__ = (
+        UniqueConstraint("turn_id", name="uq_dp_query_sql_turn_id"),
+        Index("ix_dp_query_sql_tenant_created", "tenant_id", "created_at"),
+        {"comment": "One row per turn; retention policy undecided, no M3 cleanup job"},
+    )
 
     turn_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid, ForeignKey("dp_query_turn.id", ondelete="CASCADE"), nullable=False, index=True
+        Uuid, ForeignKey("dp_query_turn.id", ondelete="CASCADE"), nullable=False
     )
     datasource_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, ForeignKey("cp_datasource.id", ondelete="SET NULL"), nullable=True
     )
-    sql_text: Mapped[str] = mapped_column(Text, nullable=False)
-    sql_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    release_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid,
+        ForeignKey("cp_release.release_id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    #: Original statement produced by the model (never executed as-is).
+    draft_sql: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: Safety-layer output; the statement that actually ran (NULL if blocked).
+    rewritten_sql: Mapped[str | None] = mapped_column(Text, nullable=True)
+    sql_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     dialect: Mapped[str] = mapped_column(String(32), nullable=False, server_default="postgresql")
-    status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="generated")
+    status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="ok")
     row_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: Principal snapshot captured when the turn ran; never re-derived later.
+    perm_fp: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    role_snapshot: Mapped[list[Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    #: Clarify rationale, block rule name, retry/attempt metadata.
+    details: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
     explain: Mapped[dict[str, Any]] = mapped_column(
         JSONB, nullable=False, server_default=text("'{}'::jsonb")
     )
@@ -221,7 +256,12 @@ class ExportTask(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
     status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="pending")
     format: Mapped[str] = mapped_column(String(8), nullable=False, server_default="csv")
     page_size: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1000"))
-    sql_text: Mapped[str] = mapped_column(Text, nullable=False)
+    #: Server-resolved statement copied from the turn's ``dp_query_sql`` row.
+    #: No client-supplied SQL exists on this table.
+    guarded_sql: Mapped[str] = mapped_column(Text, nullable=False)
+    #: The turn's draft SQL; every activity re-guards *this* against the current
+    #: snapshot so what runs is re-derived server-side, never replayed blindly.
+    source_sql: Mapped[str] = mapped_column(Text, nullable=False)
     # Hash of the guarded/re-rendered SQL at task creation. A retry must not
     # silently export a different statement than the one that was approved.
     sql_ir_hash: Mapped[str] = mapped_column(String(64), nullable=False)

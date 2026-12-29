@@ -86,4 +86,16 @@ def _choose_datasource(snapshot: dict[str, Any]) -> dict[str, Any]:
     return dict(datasources[0])
 
 
-__all__ = ["DatasourceExecutorProvider", "ExecutorProvider"]
+def datasource_id_from_snapshot(snapshot: dict[str, Any]) -> uuid.UUID | None:
+    """Best-effort datasource id for audit; invalid ids are simply omitted."""
+    try:
+        return uuid.UUID(str(_choose_datasource(snapshot).get("id")))
+    except (ValueError, TypeError, SqlExecutionError):
+        return None
+
+
+__all__ = [
+    "DatasourceExecutorProvider",
+    "ExecutorProvider",
+    "datasource_id_from_snapshot",
+]

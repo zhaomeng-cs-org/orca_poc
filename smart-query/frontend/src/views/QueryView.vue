@@ -4,7 +4,7 @@ import { useRouter } from 'vue-router'
 
 import { SSE_EVENTS } from '@/api/generated/sse'
 import { ApiError } from '@/api/client'
-import { createSession, listTurns, type TurnList } from '@/api/query'
+import { createSession, createExport, listTurns, type TurnList } from '@/api/query'
 import ErrorPanel from '@/components/ErrorPanel.vue'
 import ResultsTable from '@/components/ResultsTable.vue'
 import SqlBlock from '@/components/SqlBlock.vue'
@@ -12,7 +12,7 @@ import SvgBarChart from '@/components/SvgBarChart.vue'
 import SvgLineChart from '@/components/SvgLineChart.vue'
 import SvgPieChart from '@/components/SvgPieChart.vue'
 import { useTurnStream, type ClientError } from '@/composables/useTurnStream'
-import { SESSION_READ_SELF } from '@/constants/permissions'
+import { QUERY_EXPORT, SESSION_READ_SELF } from '@/constants/permissions'
 import { useAuthStore } from '@/stores/auth'
 import { usePermissionStore } from '@/stores/permission'
 import type { ChartPoint } from '@/types/chart'
@@ -31,6 +31,9 @@ const clock = ref(Date.now())
 const historyOpen = ref(false)
 const history = ref<TurnList | null>(null)
 const historyError = ref('')
+const exporting = ref(false)
+const exportError = ref('')
+const downloadUrl = ref('')
 
 interface PendingClarification {
   question: string
@@ -110,6 +113,8 @@ async function ensureSession(): Promise<string | null> {
 async function onAsk(): Promise<void> {
   const text = input.value.trim()
   if (text === '' || isStreaming.value) return
+  downloadUrl.value = ''
+  exportError.value = ''
   const sid = await ensureSession()
   if (sid === null) return
   const pending = pendingClarification.value
@@ -136,7 +141,35 @@ async function retryLast(): Promise<void> {
   const run = lastRun.value
   const sid = await ensureSession()
   if (!run || sid === null) return
+  downloadUrl.value = ''
+  exportError.value = ''
   await submit(sid, run.question, run.clarification)
+}
+
+/** Export uses only the turn id; the server resolves and re-guards the SQL. */
+async function onExport(): Promise<void> {
+  const turn = current.value
+  if (!turn?.turnId || turn.status !== 'done' || exporting.value) return
+  exporting.value = true
+  exportError.value = ''
+  downloadUrl.value = ''
+  try {
+    const result = await createExport(auth.token ?? '', {
+      turn_id: turn.turnId,
+      format: 'csv',
+      page_size: 1000,
+    })
+    if (result.download_url) {
+      downloadUrl.value = result.download_url
+    } else {
+      exportError.value = `导出任务 ${result.status}，请稍后重试`
+    }
+  } catch (cause) {
+    exportError.value =
+      cause instanceof ApiError ? `${cause.code}: ${cause.message}` : '导出失败，请稍后重试'
+  } finally {
+    exporting.value = false
+  }
 }
 
 function chooseOption(option: string): void {
@@ -278,6 +311,15 @@ onBeforeUnmount(() => {
         <span class="turn-status">{{ current.status }}</span>
         <span class="turn-question">{{ current.question }}</span>
         <span v-if="current.done" class="turn-meta">{{ current.done.latency_ms }} ms</span>
+        <button
+          v-if="current.status === 'done' && current.turnId && permission.has(QUERY_EXPORT)"
+          type="button"
+          class="secondary"
+          :disabled="exporting"
+          @click="onExport"
+        >
+          {{ exporting ? '导出中…' : '导出 CSV' }}
+        </button>
       </header>
 
       <section v-if="current.intent" class="block">
@@ -352,6 +394,11 @@ onBeforeUnmount(() => {
         :row-count="current.rowsPreview.row_count"
         :truncated="current.rowsPreview.truncated"
       />
+
+      <p v-if="downloadUrl" class="export">
+        <a :href="downloadUrl" target="_blank" rel="noopener">下载 CSV</a>
+      </p>
+      <p v-if="exportError" class="error-text">{{ exportError }}</p>
 
       <section v-if="current.clarify" class="clarify">
         <h3>需要澄清</h3>

@@ -47,6 +47,11 @@ class TurnContext:
     clarification: str | None
     history: tuple[TurnHistory, ...] = ()
     release_snapshot: dict[str, Any] = field(default_factory=dict)
+    #: Principal snapshot captured at turn start (audit never re-derives it).
+    perm_fp: str = ""
+    roles: tuple[str, ...] = ()
+    #: ``SqlTurnRecorder`` when the caller wants ``dp_query_sql`` rows written.
+    sql_recorder: Any = None
 
 
 class TurnGenerator(Protocol):
@@ -82,10 +87,51 @@ class MockTurnGenerator:
             events = self._clarify_events(ctx)
         else:
             events = self._normal_events(ctx)
+        await self._record(ctx)
         for index, event in enumerate(events):
             if index and self.event_delay_seconds:
                 await asyncio.sleep(self.event_delay_seconds)
             yield event
+
+    async def _record(self, ctx: TurnContext) -> None:
+        """Mock turns still produce an audit row; tests can assert the shape."""
+        recorder = ctx.sql_recorder
+        if recorder is None:
+            return
+        if self.script == "error":
+            await recorder.finish(
+                status="failed",
+                error_code="SMQ-COMMON-500",
+                error_message="Mock generator failure",
+                details={"reason": "mock_error", "generator": "mock"},
+            )
+            return
+        if self.script == "clarify" and not ctx.clarification:
+            await recorder.finish(
+                status="clarify",
+                details={
+                    "reason": "clarify",
+                    "generator": "mock",
+                    "question": "请选择时间范围",
+                    "options": ["today", "last_7_days", "last_30_days"],
+                    "field": "time_range",
+                },
+            )
+            return
+        sql = "SELECT 1 AS value LIMIT 200"
+        await recorder.prepare(
+            draft_sql=sql,
+            rewritten_sql=sql,
+            dialect="pg",
+            datasource_id=None,
+            attempt=1,
+        )
+        await recorder.finish(
+            status="ok",
+            duration_ms=42,
+            row_count=1,
+            details={"generator": "mock"},
+        )
 
     def _normal_events(self, ctx: TurnContext) -> list[TurnEvent]:
         sql = "SELECT 1 AS value LIMIT 200"

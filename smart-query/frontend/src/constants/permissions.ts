@@ -9,4 +9,5 @@
 import type { PermissionCode } from '@/api/generated/permissions'
 
 export const QUERY_RUN: PermissionCode = 'query:run'
+export const QUERY_EXPORT: PermissionCode = 'query:export'
 export const SESSION_READ_SELF: PermissionCode = 'session:read:self'

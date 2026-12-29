@@ -16,11 +16,8 @@ class ExportCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     turn_id: uuid.UUID
-    # The caller echoes the guarded SQL it received in the `sql_checked`
-    # event. It is never trusted: the safety layer and the per-page permission
-    # recheck run again server-side.
-    sql_text: str = Field(min_length=1, max_length=100_000)
-    sql_ir_hash: str | None = Field(default=None, min_length=64, max_length=64)
+    # The server resolves the guarded SQL from the turn's ``dp_query_sql`` row
+    # and re-runs the safety layer. Client-supplied SQL is rejected (422).
     format: ExportFormat = "csv"
     page_size: int = Field(default=1000, ge=1, le=5000)
 
