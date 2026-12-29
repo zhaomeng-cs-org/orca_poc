@@ -760,7 +760,10 @@ make export-down
 ### 8.13.2 导出逐页审计（`dp_export_sql`，迁移 `202612291600`）
 
 - append-only：每次页执行（成功或失败）追加一行，重试再追加；`executed_sql` 是实际传给 adapter 的语句（含 `__smq_export_page` 包装器与 `LIMIT/OFFSET`），成功页记 `row_count`/`duration_ms`，失败页记 `error_code`/`error_message`（执行前失败时 `executed_sql=NULL`）。行上冗余 `re_guarded`/`policy_diff`，不依赖任务行是否仍存在。
-- 写入点：`app/export/activities.py::_record_page_audit`，由 `fetch_page` 在成功、执行失败、页过大三条路径调用。写前校验 `export_id`（FK RESTRICT）与 `turn_id`（FK SET NULL）是否存在，缺失写 NULL 并记 `details.stale_refs`。
+- `plan_pages` 的 `COUNT(*)` 也是一次真实查询：写一行 `page_no=0`、`details.audit_kind=count`、`executed_sql=实际 COUNT 语句`、`row_count=计数结果`（失败也留痕）；其余行 `audit_kind=page`。
+- 写入点：`app/export/activities.py::_record_page_audit`，由 `plan_pages`（count 成功/失败）与 `fetch_page`（成功、执行失败、页过大、权限/身份复核失败）调用。写前校验 `export_id`（FK RESTRICT）与 `turn_id`（FK SET NULL）是否存在，缺失写 NULL 并记 `details.stale_refs`。
+- **审计边界（有意为之，不要改）**：`dp_export_sql` 只存 SQL 文本与占位参数（PG `$n` / Doris `?`），**不存绑定值**。参数化的价值正是“能证明查了什么结构、不复制数据”：行过滤绑定的租户/用户标识或业务值不会进入审计库。需要查具体值时走业务数据库自己的审计/日志，不要给 `dp_export_sql` 增加参数值列。
+- `policy_diff` 只在详情接口 `GET /query/exports/{task_id}` 返回；创建/列表响应只给 `re_guarded`。`before_sql`/`after_sql` 各截断到 4 KiB，任一被截断时 `truncated=true`。
 - 保留期未定：与 `dp_query_sql` 一致，**M3 不运行清理任务**；表注释与 ADR-0008 写明。
 
 ### 8.14 前端问答页与契约产物（M3 第四块）
@@ -829,7 +832,7 @@ make test-serial   # uv run pytest —— 仅排查用
 - **CI 与本地的主跑法都是 `pytest -n 4`（`make test`）**。串行（`make test-serial`）
   只用于定位单个失败，**串行绿不能作为测试隔离性的证据**：顺序依赖、共享状态、
   未隔离的 fixture 只有在并行/打乱顺序时才会暴露。
-- `pytest` + `pytest-asyncio` + `httpx.AsyncClient` + `asgi-lifespan`，真实走 ASGI 与 PostgreSQL/Redis；当前全量 `-n 4` 为 **452 passed, 9 skipped**（含导出 17 条、导出逐页审计/再守卫 6 条、管理面 query-history 6 条、SQL 留痕 13 条、写入点结构守卫 5 条、`/healthz.outbox` 4 条、OpenAPI 漂移 4 条、SSE 契约 13 条、迁移回放 6 条）。9 个 skip 为 6 条真实 MQ spike（未加 `--run-mq`）+ 3 条 LiteLLM live smoke；dpsql 分支报告的 4 skip 是其环境未安装 mq extra 时整个 `test_mq_spike` 模块只记 1 个 skip（+3 条 LLM），本环境装了 mq extra，故按 6 个用例分别 skip。
+- `pytest` + `pytest-asyncio` + `httpx.AsyncClient` + `asgi-lifespan`，真实走 ASGI 与 PostgreSQL/Redis；当前全量 `-n 4` 为 **453 passed, 9 skipped**（含导出 17 条、导出逐页审计/再守卫 7 条、管理面 query-history 6 条、SQL 留痕 13 条、写入点结构守卫 5 条、`/healthz.outbox` 4 条、OpenAPI 漂移 4 条、SSE 契约 13 条、迁移回放 6 条）。9 个 skip 为 6 条真实 MQ spike（未加 `--run-mq`）+ 3 条 LiteLLM live smoke；dpsql 分支报告的 4 skip 是其环境未安装 mq extra 时整个 `test_mq_spike` 模块只记 1 个 skip（+3 条 LLM），本环境装了 mq extra，故按 6 个用例分别 skip。
 - `pytest -n 4`（pytest-xdist）：每个 worker 使用独立测试库 `smq_test_gwN` 与 Redis 逻辑 DB（xdist 下固定为 1..N），互不 DROP/flush 干扰。
 - 会话开始时 DROP/CREATE 独立测试库 `smq_test`，执行 `alembic upgrade head`，并 flush Redis DB 15 —— 可重复运行。`tests/test_migration_0004.py` 另建临时库，在 0003 上灌入旧权限/角色/用户数据后升级到 head，断言旧授权直接映射为新码、无重复 link、孤立码被删。
 - **并行 worktree 必须换独立测试库**：默认测试库 `smq_test`（以及 xdist 的 `smq_test_gwN`）是**整机共享**的；两个 worktree 同时跑 pytest 时，会话开始的 `DROP DATABASE ... WITH (FORCE)` 会互相打断（表现为迁移版本错乱、表突然消失）。并行工作区请各自指定独立库名，例如
@@ -989,3 +992,4 @@ M3 收尾有两项 release blocker：**真实 RocketMQ 主链路**与 **MinIO �
 - 导出**永远**把 `dp_query_sql.draft_sql` 交给当前安全层重新守卫（当前发布快照 + 当前 RBAC），不直接回放 `rewritten_sql`；守卫结果与轮次审计语句不同时只记 `re_guarded=true` + `policy_diff`，**不得因此拒绝导出**。
 - `dp_export_sql` 是 append-only：每执行一页（成功或失败）追加一行，重试再追加，禁止 UPDATE/DELETE 审计行；`executed_sql` 必须是实际传给 adapter 的语句（含分页包装器与 `LIMIT/OFFSET`），不是轮次记录里的 SQL。
 - 写 `dp_export_sql` 前先校验 `export_id` / `turn_id` 是否存在，不存在写 NULL 并记入 `details.stale_refs`；不要把清理/级联删除变成外键报错。M3 不运行该表的清理任务（保留策略未定）。
+- **审计只存 SQL 文本与占位参数，不存绑定值**（有意为之，不要改设计）：这样能证明“查了什么结构”而不复制租户/用户标识或业务数据；要查具体值请走业务库自己的审计。`COUNT(*)` 也按真实查询记一行（`page_no=0`、`audit_kind=count`）。
