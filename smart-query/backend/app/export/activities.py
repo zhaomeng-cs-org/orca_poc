@@ -15,10 +15,12 @@ raised as ``ApplicationError(non_retryable=True)`` with the stable SMQ code in
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
 import tempfile
+import time
 import uuid
 from dataclasses import dataclass
 from typing import Any
@@ -35,11 +37,11 @@ from app.core.logging import get_logger
 from app.core.rbac import ACTIVE_STATUS, load_principal_snapshot
 from app.export.csv import compose_final, format_cell, render_page
 from app.export.storage import ObjectStorage, StorageError, export_object_key, part_key
-from app.models.query import ExportTask
+from app.models.query import ExportSql, ExportTask, QueryTurn
 from app.models.semantic import Release
 from app.query.execution import DatasourceExecutorProvider, ExecutorProvider
 from app.services.audit import record_audit
-from app.sqlguard.guard import Dialect, guard_sql
+from app.sqlguard.guard import Dialect, GuardResult, guard_sql
 from app.sqlguard.snapshot import GuardPrincipal, Snapshot
 
 EXPORT_PERMISSION = "query:export"
@@ -173,6 +175,20 @@ async def _recheck_permission(
         raise _permission_revoked(f"{EXPORT_PERMISSION}_revoked")
 
 
+def guard_identity(
+    sql: str,
+    dialect: Dialect,
+    snapshot: Snapshot | dict[str, Any],
+    principal: GuardPrincipal,
+) -> tuple[GuardResult, str]:
+    """Guard once and return the full result plus its stable fingerprint."""
+    guarded = guard_sql(sql, dialect, snapshot, principal)
+    material = json.dumps(
+        {"sql": guarded.sql, "params": guarded.params}, sort_keys=True, default=str
+    ).encode("utf-8")
+    return guarded, hashlib.sha256(material).hexdigest()
+
+
 def guarded_identity(
     sql: str,
     dialect: Dialect,
@@ -180,11 +196,8 @@ def guarded_identity(
     principal: GuardPrincipal,
 ) -> tuple[str, list[Any], str]:
     """Stable fingerprint of the guarded statement (sql + bound params)."""
-    guarded = guard_sql(sql, dialect, snapshot, principal)
-    material = json.dumps(
-        {"sql": guarded.sql, "params": guarded.params}, sort_keys=True, default=str
-    ).encode("utf-8")
-    return guarded.sql, guarded.params, hashlib.sha256(material).hexdigest()
+    guarded, digest = guard_identity(sql, dialect, snapshot, principal)
+    return guarded.sql, guarded.params, digest
 
 
 async def _load_release_snapshot(
@@ -281,6 +294,93 @@ def _payload_size(payload: dict[str, Any]) -> int:
     return len(json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8"))
 
 
+async def _record_page_audit(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    export_id: uuid.UUID,
+    turn_id: uuid.UUID | None,
+    page_no: int,
+    re_guarded: bool,
+    policy_diff: dict[str, Any] | None,
+    executed_sql: str | None,
+    row_count: int | None,
+    duration_ms: int | None,
+    error_code: str | None = None,
+    error_message: str | None = None,
+) -> None:
+    """Append one audit row for one page execution (success or failure).
+
+    References are checked in the same transaction: a deleted task/turn is
+    written as NULL and noted in ``details.stale_refs`` instead of failing the
+    export with a foreign-key error.
+    """
+    async with session_factory() as session:
+        details: dict[str, Any] = {}
+        stale: dict[str, str] = {}
+        export_exists = await session.scalar(
+            select(ExportTask.id).where(ExportTask.id == export_id)
+        )
+        if export_exists is None:
+            stale["export_id"] = str(export_id)
+        turn_exists = True
+        if turn_id is not None:
+            turn_exists = (
+                await session.scalar(select(QueryTurn.id).where(QueryTurn.id == turn_id))
+                is not None
+            )
+            if not turn_exists:
+                stale["turn_id"] = str(turn_id)
+        if stale:
+            details["stale_refs"] = stale
+        session.add(
+            ExportSql(
+                tenant_id=tenant_id,
+                export_id=export_id if export_exists is not None else None,
+                turn_id=turn_id if turn_exists else None,
+                page_no=page_no,
+                executed_sql=executed_sql,
+                row_count=row_count,
+                duration_ms=duration_ms,
+                re_guarded=re_guarded,
+                policy_diff=policy_diff,
+                error_code=error_code,
+                error_message=error_message,
+                details=details,
+            )
+        )
+        await session.commit()
+
+
+async def _record_failed_page(
+    deps: ExportDependencies,
+    task: ExportTask,
+    *,
+    page_no: int,
+    duration_ms: int,
+    error_code: str,
+    error_message: str,
+    executed_sql: str | None = None,
+    row_count: int | None = None,
+) -> None:
+    """Best-effort audit for a failed attempt; never hide the real error."""
+    with contextlib.suppress(SQLAlchemyError):
+        await _record_page_audit(
+            deps.session_factory,
+            tenant_id=task.tenant_id,
+            export_id=task.id,
+            turn_id=task.turn_id,
+            page_no=page_no,
+            re_guarded=task.re_guarded,
+            policy_diff=task.policy_diff,
+            executed_sql=executed_sql,
+            row_count=row_count,
+            duration_ms=duration_ms,
+            error_code=error_code,
+            error_message=error_message,
+        )
+
+
 # ---------------------------------------------------------------------------
 # activities
 # ---------------------------------------------------------------------------
@@ -370,29 +470,58 @@ async def fetch_page(payload: dict[str, Any]) -> dict[str, Any]:
             )
         )
     task = await _load_task(deps.session_factory, task_id)
-    # Two-moment recheck: start is checked by plan_pages, every page is
-    # checked here against the current RBAC rows.
-    await _recheck_permission(
-        deps.session_factory,
-        user_id=task.user_id,
-        tenant_id=task.tenant_id,
-        moment=f"page:{page_no}",
-    )
-    snapshot = await _load_release_snapshot(
-        deps.session_factory, tenant_id=task.tenant_id, release_id=task.release_id
-    )
-    await _verify_identity(task=task, snapshot=snapshot)
+    page_started = time.perf_counter()
+    try:
+        # Two-moment recheck: start is checked by plan_pages, every page is
+        # checked here against the current RBAC rows.
+        await _recheck_permission(
+            deps.session_factory,
+            user_id=task.user_id,
+            tenant_id=task.tenant_id,
+            moment=f"page:{page_no}",
+        )
+        snapshot = await _load_release_snapshot(
+            deps.session_factory, tenant_id=task.tenant_id, release_id=task.release_id
+        )
+        await _verify_identity(task=task, snapshot=snapshot)
+    except ApplicationError as exc:
+        # Permission/identity failures never reach the adapter but still leave
+        # a failed-page audit row (executed_sql is NULL).
+        await _record_failed_page(
+            deps,
+            task,
+            page_no=page_no,
+            duration_ms=int((time.perf_counter() - page_started) * 1000),
+            error_code=str(exc.type or ErrorCode.SQL_EXECUTION_FAILED),
+            error_message=str(exc)[:2000],
+        )
+        raise
 
     offset = (page_no - 1) * task.page_size
     page_wrapper = PAGE_WRAPPER.format(sql=task.source_sql)
-    execution = await _execute_wrapper(
-        deps,
-        task=task,
-        snapshot=snapshot,
-        wrapper=page_wrapper,
-        row_limit=task.page_size,
-        offset=offset,
-    )
+    started = time.perf_counter()
+    try:
+        execution = await _execute_wrapper(
+            deps,
+            task=task,
+            snapshot=snapshot,
+            wrapper=page_wrapper,
+            row_limit=task.page_size,
+            offset=offset,
+        )
+    except ApplicationError as exc:
+        # A page that failed during execution still leaves an audit trail; the
+        # failed attempt is retried by Temporal and appends another row.
+        await _record_failed_page(
+            deps,
+            task,
+            page_no=page_no,
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            error_code=str(exc.type or ErrorCode.SQL_EXECUTION_FAILED),
+            error_message=str(exc)[:2000],
+        )
+        raise
+    duration_ms = int((time.perf_counter() - started) * 1000)
     columns = [str(column) for column in execution.columns]
     rows = [[format_cell(row.get(column)) for column in columns] for row in execution.rows]
     result = {
@@ -402,6 +531,16 @@ async def fetch_page(payload: dict[str, Any]) -> dict[str, Any]:
         "row_count": len(rows),
     }
     if _payload_size(result) > MAX_PAGE_PAYLOAD_BYTES:
+        await _record_failed_page(
+            deps,
+            task,
+            page_no=page_no,
+            duration_ms=duration_ms,
+            error_code=str(ErrorCode.VALIDATION_FAILED),
+            error_message="Export page exceeds the workflow payload limit",
+            executed_sql=execution.sql,
+            row_count=len(rows),
+        )
         raise _app_error(
             AppError(
                 "One export page exceeds the workflow payload limit; "
@@ -410,6 +549,23 @@ async def fetch_page(payload: dict[str, Any]) -> dict[str, Any]:
                 details={"reason": "export_page_too_large"},
             )
         )
+    # ``execution.sql`` is exactly what the adapter received (wrapper + LIMIT/
+    # OFFSET), which is what the audit row must preserve.
+    try:
+        await _record_page_audit(
+            deps.session_factory,
+            tenant_id=task.tenant_id,
+            export_id=task.id,
+            turn_id=task.turn_id,
+            page_no=page_no,
+            re_guarded=task.re_guarded,
+            policy_diff=task.policy_diff,
+            executed_sql=execution.sql,
+            row_count=len(rows),
+            duration_ms=duration_ms,
+        )
+    except SQLAlchemyError as exc:
+        raise _retryable("Export page audit write failed") from exc
     return result
 
 

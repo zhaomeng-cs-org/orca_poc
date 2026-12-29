@@ -66,6 +66,8 @@ def _read(task: ExportTask, *, download_url: str | None) -> ExportRead:
         download_url=download_url,
         error_code=task.error_code,
         error_message=task.error_message,
+        re_guarded=task.re_guarded,
+        policy_diff=task.policy_diff,
         created_at=task.created_at,
         updated_at=task.updated_at,
     )

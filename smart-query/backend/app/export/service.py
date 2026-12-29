@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import difflib
 import uuid
 from dataclasses import dataclass
 from typing import Any
@@ -17,7 +18,7 @@ from app.core.errors import AppError, ErrorCode, NotFoundError
 from app.core.logging import get_logger
 from app.core.rbac import Principal
 from app.export import activities
-from app.export.activities import ExportDependencies, ExportPrincipal, guarded_identity
+from app.export.activities import ExportDependencies, ExportPrincipal, guard_identity
 from app.models.query import ExportTask, QuerySession, QuerySql, QueryTurn
 from app.models.semantic import Release
 from app.schemas.export import ExportCreate
@@ -50,6 +51,39 @@ class PreparedExport:
     guarded_sql: str
     #: Release the audited statement was produced against.
     release_id: uuid.UUID | None
+    #: The current safety layer rewrote the draft to something different from
+    #: the turn's audited ``rewritten_sql`` (export still proceeds).
+    re_guarded: bool
+    #: Structured before/after diff when ``re_guarded`` is true.
+    policy_diff: dict[str, Any] | None
+
+
+def _normalize_sql(sql: str) -> str:
+    return " ".join(sql.split())
+
+
+def _policy_diff(
+    before_sql: str, after_sql: str, applied_policies: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Structured explanation of a re-guard, never a rejection reason."""
+    return {
+        "reason": "current_snapshot_rewrite",
+        "before_sql": before_sql,
+        "after_sql": after_sql,
+        "applied_policies": applied_policies,
+        "token_diff": list(
+            difflib.unified_diff(
+                before_sql.split(),
+                after_sql.split(),
+                fromfile="audited",
+                tofile="export",
+                lineterm="",
+            )
+        ),
+        "note": (
+            "Export executes the re-guarded statement; per-page SQL is recorded in dp_export_sql"
+        ),
+    }
 
 
 async def _load_own_turn(
@@ -124,11 +158,17 @@ async def prepare_export(
     dialect = normalize_dialect(sql_row.dialect)
     # Re-run the IR safety layer for the *current* snapshot/permissions; the
     # digest is what every activity re-verifies before executing.
-    _, _, digest = guarded_identity(
+    guarded, digest = guard_identity(
         sql_row.draft_sql,
         dialect,
         release_snapshot,
         ExportPrincipal(tenant_id=principal.tenant_id),
+    )
+    re_guarded = _normalize_sql(guarded.sql) != _normalize_sql(sql_row.rewritten_sql)
+    policy_diff = (
+        _policy_diff(sql_row.rewritten_sql, guarded.sql, guarded.applied_policies)
+        if re_guarded
+        else None
     )
     return PreparedExport(
         turn=turn,
@@ -140,6 +180,8 @@ async def prepare_export(
         # Exactly what the turn ran (audit copy); activities re-guard source_sql.
         guarded_sql=sql_row.rewritten_sql,
         release_id=sql_row.release_id or query_session.release_id,
+        re_guarded=re_guarded,
+        policy_diff=policy_diff,
     )
 
 
@@ -162,6 +204,8 @@ async def create_task(
         source_sql=prepared.source_sql,
         sql_ir_hash=prepared.sql_ir_hash,
         dialect=prepared.dialect,
+        re_guarded=prepared.re_guarded,
+        policy_diff=prepared.policy_diff,
     )
     session.add(task)
     # Audit shares the business transaction (never via MQ).

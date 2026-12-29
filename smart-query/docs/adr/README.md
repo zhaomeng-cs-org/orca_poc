@@ -11,5 +11,6 @@
 | [ADR-0005](ADR-0005-rocketmq-client.md) | RocketMQ 客户端选型：5.x gRPC + pull 消费 + 看门狗（条件接受） | Accepted |
 | [ADR-0006](ADR-0006-transactional-outbox.md) | Tier A 事务性 outbox 与独立 relay | Accepted |
 | [ADR-0007](ADR-0007-background-thread-import-preload.md) | 后台线程首次 import 的第三方模块在启动入口预热 | Accepted |
+| [ADR-0008](ADR-0008-export-reguards-sql.md) | 导出始终用当前安全层重新守卫，并逐页记录真正执行的 SQL | Accepted |
 
 相关证据：`docs/m2-report.md`（确定性通过率）、`docs/perf-m2.md`（压测基线）、`docs/mq-spike.md`（RocketMQ 四件事与重启实验）。

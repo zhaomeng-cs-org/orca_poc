@@ -157,6 +157,22 @@
             ],
             "title": "Pages Total"
           },
+          "policy_diff": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Diff"
+          },
+          "re_guarded": {
+            "title": "Re Guarded",
+            "type": "boolean"
+          },
           "status": {
             "enum": [
               "pending",
@@ -196,6 +212,7 @@
           "pages_done",
           "pages_total",
           "bytes",
+          "re_guarded",
           "created_at",
           "updated_at"
         ],
@@ -266,6 +283,22 @@
             ],
             "title": "Pages Total"
           },
+          "policy_diff": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Diff"
+          },
+          "re_guarded": {
+            "title": "Re Guarded",
+            "type": "boolean"
+          },
           "status": {
             "enum": [
               "pending",
@@ -294,6 +327,7 @@
           "pages_done",
           "pages_total",
           "bytes",
+          "re_guarded",
           "created_at",
           "updated_at"
         ],

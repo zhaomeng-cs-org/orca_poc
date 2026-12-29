@@ -710,10 +710,11 @@ uv run --directory backend python ../scripts/demo_query.py \
 | 方法 | 路径 | 权限 | 说明 |
 | --- | --- | --- | --- |
 | `POST` | `/api/v1/query/exports` | `query:export` | `{turn_id, format=csv, page_size}`；20 s 内完成则直接 `succeeded`，否则 202 + `workflow_id` |
-| `GET` | `/api/v1/query/exports/{task_id}` | `query:export` | `{status, pages_done, pages_total, bytes, download_url?, error_code?, error_message?}`；他人任务 404 |
+| `GET` | `/api/v1/query/exports/{task_id}` | `query:export` | `{status, pages_done, pages_total, bytes, re_guarded, policy_diff?, download_url?, error_code?, error_message?}`；他人任务 404 |
 
 - 请求体**只收 `turn_id`**（`format`/`page_size` 可选）。携带 `sql_text`/`sql_ir_hash` 等旧字段直接 422（`details.field_errors`），没有兼容分支。服务端从该 turn 的 `dp_query_sql` 行取 draft/rewritten SQL 与 `release_id`，用**当前**快照与权限重新走 IR 安全层；turn 不存在或不属于当前用户 → 404，turn 未成功、SQL 行非 `ok` → 422（`reason=turn_not_exportable`），绝不回退到任何客户端输入。
 - 任务写入 `dp_export_task`（迁移 `202612291500` 起列名为 `guarded_sql`：turn 记录中的改写 SQL；另有 `source_sql`：turn 的 draft，供每个活动重新过安全层），状态 `pending → running → succeeded|failed`；创建时同事务写审计 `query.export.requested`，完成/失败在同一状态事务写 `query.export.completed` / `query.export.failed`（审计不走 MQ）。
+- **再守卫可见性（迁移 `202612291600`，ADR-0008）**：任务创建时用当前快照重新守卫 turn 的 draft，与 turn 的 `rewritten_sql` 归一化比较；不同则 `dp_export_task.re_guarded=true`，`policy_diff` 记录 before/after、`applied_policies` 与 token diff，**导出照常执行**。响应与轮询都返回这两个字段。
 
 **唯一执行入口与同步上限**
 
@@ -745,7 +746,7 @@ make export-down
 - Temporal 与业务共用 PostgreSQL 实例，但数据库独立：`deploy/postgres/init-temporal.sql` 建 `temporal` / `temporal_visibility`；该脚本只在**全新** `smq_pgdata` 卷执行，已有卷需手工 `createdb`（见 compose 注释）。命名空间 `smart-query` 由一次性 `temporal-init` 创建，任务队列 `smq-export`，UI 在 `:8088`。
 - **验证记录（如实）**：`temporalio/auto-setup:1.25.2` 与 `temporalio/ui:2.31.2` 镜像可拉取并实际运行（本环境用 podman `--network host` 启动，指向本地 5433 的 `temporal` 库）；`temporalio/admin-tools:1.25.2` 标签不存在，compose 已改用 `latest` 并需在正式环境改回可复核的固定 tag。启动 `app.export.worker` 后，对一条真实 `dp_export_task`（快照指向本地 PostgreSQL 的 `demo_orders`，5 行、`page_size=2`）执行 `ExportQueryWorkflow`，结果为 `succeeded`、3 页、48 字节，对象内容为 BOM + header + 5 行，presigned URL 可生成——即 **Temporal 工作流/活动/真实数据源链路已实测通过**。
 - **MinIO 未能启动（发布阻塞项）**：本环境拉取 `minio/minio` 与 `minio/mc`（Docker Hub 及 Quay）均返回 `requested access to the resource is denied`（官方镜像需登录/已限制匿名拉取）。上述实测改用 **moto S3 兼容服务**（`python -m moto.server -p 9000`，仅验证用、不加入依赖）完成 put/head/get/presign 的真实 S3 API 路径；`deploy/docker-compose.export.yml` 中的 MinIO 服务与 `minio-init` 建桶逻辑**未在本环境验证**。放行前必须：可匿名/已授权拉取 MinIO 镜像 → `make export-up` → 用真实 MinIO 重跑同一导出并检查 `:9001` 控制台与 presigned 下载。
-- 已知限制：分页依赖 turn SQL 自身的 `ORDER BY`（跨页无一致性快照，导出期间数据变化可能出现重复/缺失）；`page_size` 上限 5000（安全层硬上限）而非规格的 50k；Temporal 2 MB 载荷限制；空结果无表头；不审计每页（只在任务创建/完成/失败写审计）。
+- 已知限制：分页依赖 turn SQL 自身的 `ORDER BY`（跨页无一致性快照，导出期间数据变化可能出现重复/缺失）；`page_size` 上限 5000（安全层硬上限）而非规格的 50k；Temporal 2 MB 载荷限制；空结果无表头。每页的执行审计见 §8.13.2。
 
 ### 8.13.1 问数 SQL 留痕（`dp_query_sql`，迁移 `202612291500`）
 
@@ -755,6 +756,12 @@ make export-down
 - **陈旧引用净化**：发布快照引用的 datasource/release 可能在 turn 结束前被删除。写 `dp_query_sql` 前统一调用 `drop_unknown_refs` 校验属主，不存在则置 NULL 并把原 id 写进 `details.stale_refs`；否则外键会让终态事务整体回滚、turn 永远停在 running/pending。done 但生成器没留记录时兜底写一行（`status=ok`，`details.reason=missing_generator_record`）。所有写入点由 `tests/test_query_sql_write_guard.py` 做 AST 结构断言（防回退启发式，能力边界见 §9），新增未净化路径直接红。
 - 索引：`turn_id` 唯一 + `(tenant_id, created_at)`。保留策略未定，**M3 不做清理作业**（只在模型/迁移注释与表 COMMENT 中说明，不加定时任务）。
 - `dp_query_sql` 只存 SQL 文本，凭据仍只在 `secret_ref`；写库前后都不记录解析后的凭据或连接串。
+
+### 8.13.2 导出逐页审计（`dp_export_sql`，迁移 `202612291600`）
+
+- append-only：每次页执行（成功或失败）追加一行，重试再追加；`executed_sql` 是实际传给 adapter 的语句（含 `__smq_export_page` 包装器与 `LIMIT/OFFSET`），成功页记 `row_count`/`duration_ms`，失败页记 `error_code`/`error_message`（执行前失败时 `executed_sql=NULL`）。行上冗余 `re_guarded`/`policy_diff`，不依赖任务行是否仍存在。
+- 写入点：`app/export/activities.py::_record_page_audit`，由 `fetch_page` 在成功、执行失败、页过大三条路径调用。写前校验 `export_id`（FK RESTRICT）与 `turn_id`（FK SET NULL）是否存在，缺失写 NULL 并记 `details.stale_refs`。
+- 保留期未定：与 `dp_query_sql` 一致，**M3 不运行清理任务**；表注释与 ADR-0008 写明。
 
 ### 8.14 前端问答页与契约产物（M3 第四块）
 
@@ -805,7 +812,7 @@ make test-serial   # uv run pytest —— 仅排查用
 - **CI 与本地的主跑法都是 `pytest -n 4`（`make test`）**。串行（`make test-serial`）
   只用于定位单个失败，**串行绿不能作为测试隔离性的证据**：顺序依赖、共享状态、
   未隔离的 fixture 只有在并行/打乱顺序时才会暴露。
-- `pytest` + `pytest-asyncio` + `httpx.AsyncClient` + `asgi-lifespan`，真实走 ASGI 与 PostgreSQL/Redis；当前全量 `-n 4` 为 **438 passed, 9 skipped**（含导出 17 条、SQL 留痕 13 条、写入点结构守卫 5 条、`/healthz.outbox` 4 条、OpenAPI 漂移 4 条、SSE 契约 13 条）。9 个 skip 为 6 条真实 MQ spike（未加 `--run-mq`）+ 3 条 LiteLLM live smoke；dpsql 分支报告的 4 skip 是其环境未安装 mq extra 时整个 `test_mq_spike` 模块只记 1 个 skip（+3 条 LLM），本环境装了 mq extra，故按 6 个用例分别 skip。
+- `pytest` + `pytest-asyncio` + `httpx.AsyncClient` + `asgi-lifespan`，真实走 ASGI 与 PostgreSQL/Redis；当前全量 `-n 4` 为 **446 passed, 9 skipped**（含导出 17 条、导出逐页审计/再守卫 6 条、SQL 留痕 13 条、写入点结构守卫 5 条、`/healthz.outbox` 4 条、OpenAPI 漂移 4 条、SSE 契约 13 条、迁移回放 2 条）。9 个 skip 为 6 条真实 MQ spike（未加 `--run-mq`）+ 3 条 LiteLLM live smoke；dpsql 分支报告的 4 skip 是其环境未安装 mq extra 时整个 `test_mq_spike` 模块只记 1 个 skip（+3 条 LLM），本环境装了 mq extra，故按 6 个用例分别 skip。
 - `pytest -n 4`（pytest-xdist）：每个 worker 使用独立测试库 `smq_test_gwN` 与 Redis 逻辑 DB（xdist 下固定为 1..N），互不 DROP/flush 干扰。
 - 会话开始时 DROP/CREATE 独立测试库 `smq_test`，执行 `alembic upgrade head`，并 flush Redis DB 15 —— 可重复运行。`tests/test_migration_0004.py` 另建临时库，在 0003 上灌入旧权限/角色/用户数据后升级到 head，断言旧授权直接映射为新码、无重复 link、孤立码被删。
 - **并行 worktree 必须换独立测试库**：默认测试库 `smq_test`（以及 xdist 的 `smq_test_gwN`）是**整机共享**的；两个 worktree 同时跑 pytest 时，会话开始的 `DROP DATABASE ... WITH (FORCE)` 会互相打断（表现为迁移版本错乱、表突然消失）。并行工作区请各自指定独立库名，例如
@@ -958,3 +965,9 @@ M3 收尾有两项 release blocker：**真实 RocketMQ 主链路**与 **MinIO �
 
 - 写 `dp_query_sql` 前必须调用 `drop_unknown_refs`；只允许 `upsert_sql_record` 作为唯一底层写入 helper，禁止用原生 SQL 或 `QuerySql.__table__` 直写。
 - `tests/test_query_sql_write_guard.py` 是**防回退启发式，不是结构保证**：它检查“同一函数内、更早行号存在净化调用”，模块级 `import ... as` 别名会被解析；`if False` 死分支、对另一个 record 净化、`getattr`/局部函数等运行时间接别名、非 `text()` 包裹的原生 SQL（如 `conn.execute("INSERT ...")`）、`QuerySql.__table__` / bulk 写入**均不在覆盖范围**。**新增终态写入路径必须人工确认。**
+
+### 16.3 导出审计（项目规约）
+
+- 导出**永远**把 `dp_query_sql.draft_sql` 交给当前安全层重新守卫（当前发布快照 + 当前 RBAC），不直接回放 `rewritten_sql`；守卫结果与轮次审计语句不同时只记 `re_guarded=true` + `policy_diff`，**不得因此拒绝导出**。
+- `dp_export_sql` 是 append-only：每执行一页（成功或失败）追加一行，重试再追加，禁止 UPDATE/DELETE 审计行；`executed_sql` 必须是实际传给 adapter 的语句（含分页包装器与 `LIMIT/OFFSET`），不是轮次记录里的 SQL。
+- 写 `dp_export_sql` 前先校验 `export_id` / `turn_id` 是否存在，不存在写 NULL 并记入 `details.stale_refs`；不要把清理/级联删除变成外键报错。M3 不运行该表的清理任务（保留策略未定）。

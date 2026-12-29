@@ -275,3 +275,61 @@ class ExportTask(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     temporal_workflow_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    #: True when re-guarding ``source_sql`` against the *current* snapshot
+    #: produced a different statement than the turn's audited ``rewritten_sql``.
+    #: The export is never rejected for this: the current safety layer wins and
+    #: every executed page records the SQL that actually ran.
+    re_guarded: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    #: Structured before/after diff when ``re_guarded`` is true (NULL otherwise).
+    policy_diff: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+
+
+class ExportSql(UUIDPrimaryKeyMixin, TenantMixin, Base):
+    """Append-only audit row for one executed export page.
+
+    Written once per page execution (successful or failed); retries append a
+    new row instead of updating the previous attempt, so the table is a log, not
+    state. ``executed_sql`` is the exact statement handed to the adapter —
+    including the pagination wrapper — not the turn's recorded SQL.
+
+    ``export_id`` is RESTRICT (a task with audit rows cannot be deleted) while
+    ``turn_id`` is SET NULL; when either reference is already gone at write time
+    the column is written as NULL and the loss is noted in ``details``.
+
+    Retention: **M3 does not run a cleanup job** for this table.
+    """
+
+    __tablename__ = "dp_export_sql"
+    __table_args__ = (
+        Index("ix_dp_export_sql_export_page", "export_id", "page_no"),
+        Index("ix_dp_export_sql_tenant_executed", "tenant_id", "executed_at"),
+        {
+            "comment": (
+                "Append-only export page audit; M3 has no cleanup job (retention policy undecided)"
+            )
+        },
+    )
+
+    export_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("dp_export_task.id", ondelete="RESTRICT"), nullable=True
+    )
+    turn_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("dp_query_turn.id", ondelete="SET NULL"), nullable=True
+    )
+    page_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    #: Exact SQL passed to the adapter for this attempt (NULL if it failed
+    #: before execution, e.g. the current guard rejected it).
+    executed_sql: Mapped[str | None] = mapped_column(Text, nullable=True)
+    row_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    executed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )
+    re_guarded: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    policy_diff: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: Non-SQL annotations, e.g. ``stale_refs`` when a reference was nulled.
+    details: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
