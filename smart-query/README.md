@@ -897,3 +897,15 @@ cd frontend && npm test   # Vitest：图表边界态、权限码、SSE 生成物
 - **M1**：数据源注册 CRUD + PG/Doris 适配器 + 只读探活（第一块）；语义层 / 指标 CRUD + YAML/CSV 导入 + validate + graph（第二块）；发布快照/门禁/激活/回滚、配额策略与生效值、审计查询、Agent/提示词版本（第三块，本次）；角色/用户管理留待后续。
 - **M2**：SQL 安全层（统一 IR、PG/Doris 解析回写、校验与行过滤/脱敏）、数据面会话/SSE 骨架（事件序、终态、心跳、断连取消、配额预检）、AgentScope + LiteLLM 问数编排（固定五工具、自纠、预算、按角色 usage），以及结果格式化（200 行预览、Decimal/时间/NULL 精度）、规则优先图表与可选 LLM 建议、Demo 脚本和 Locust 压测基线（`docs/perf-m2.md`）；Temporal / RocketMQ 编排与正式配额计量在后续块。
 - **M3**：SQL 执行、配额计量与审计闭环；第一块已落地 `/healthz` 池指标以 engine 为准（不一致标 `mismatch`）、`cp_outbox` 同事务 Tier A 事件与独立 relay、Tier B 直发、pull 消费者看门狗与 `/healthz.mq_consumer`、审计同事务红线；第二块已落地唯一执行入口收口（SELECT 白名单/强制 LIMIT/只读事务/语句超时）、`/healthz.outbox` 积压指标与 `degraded`、Temporal `ExportQueryWorkflow`（两处权限复核、分页幂等、CSV+BOM、S3 预签名）、`dp_export_task` 与 20 s 同步硬上限；`query.completed` 等业务事件接入与配额计量在后续块。
+
+## 15. M3 验收与发布阻塞项
+
+M3 收尾有两项 release blocker：**真实 RocketMQ 主链路**与 **MinIO 对象存储**。状态以现场记录为准，
+不接受“应该可以”：
+
+| Blocker | 当前状态 | 证据 / 下一步 |
+| --- | --- | --- |
+| **真实 RocketMQ 主链路** | **已验证（2026-12-29，可放行）** | 生产 activation→`cp_outbox` 同事务、relay→真实 broker、消费→Redis 去重与 `release_sync`、同 `event_id` 幂等、broker 停机 30–60s 时 30s 轮询兜底（实测 17.4s）、canary 恢复（51.8s）、`outbox.pending_stuck_over_2m` 2 分钟后 0→3、Tier B 断链不阻塞 SSE。逐条命令、输出与耗时见 [`docs/verification-m3-brokers.md`](docs/verification-m3-brokers.md)；`/healthz` 完整快照见 [`docs/verification-m3-brokers/healthz-query-svc.json`](docs/verification-m3-brokers/healthz-query-svc.json)。现场发现并修复了 Python 3.12 下双线程懒加载 `rocketmq` 的 `_DeadlockError`（`app/mq/runtime.py` 预加载 + 回归测试）。未单独验证项（agent activate、Doris）在文档 §10 列明。 |
+| **MinIO 对象存储** | **仍未验证（阻塞）** | 本环境无法匿名拉取 `minio/minio` / `minio/mc`（Docker Hub 与 Quay 均 `access denied`），导出链路实测用的是 moto S3 兼容服务。放行前必须：可拉取 MinIO 镜像 → `make export-up` → 用真实 MinIO 重跑导出并检查控制台与 presigned 下载，详见 §8.13。 |
+
+可复用的连续主链路验证脚本：[`scripts/verify-mq-mainlink.sh`](scripts/verify-mq-mainlink.sh)（不要求 CI 运行）。

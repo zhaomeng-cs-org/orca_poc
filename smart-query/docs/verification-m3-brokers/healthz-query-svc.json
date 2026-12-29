@@ -1,0 +1,91 @@
+{
+  "status": "ok",
+  "service": "query-svc",
+  "version": "0.1.0",
+  "capabilities": {
+    "turn_generator": "mock",
+    "model_roles": [],
+    "deterministic_roles": [],
+    "chart_llm_suggestion": true,
+    "max_tool_calls": 20
+  },
+  "database_pool": {
+    "size": 25,
+    "max_overflow": 10,
+    "capacity": 35,
+    "checked_out": 0,
+    "overflow": 0,
+    "waiting": 0,
+    "utilization": 0.0,
+    "pool_timeout_seconds": 5.0,
+    "configured_size": 25,
+    "configured_max_overflow": 10,
+    "expected_capacity": 35,
+    "mismatch": false
+  },
+  "mq_consumer": {
+    "status": "ok",
+    "live": true,
+    "running": true,
+    "last_consume_at": 1798548629.6226468,
+    "idle_seconds": 21.5,
+    "backlog": 0,
+    "backlog_probe_enabled": false,
+    "backlog_error": null,
+    "canary_enabled": true,
+    "canary": {
+      "sent": 5,
+      "received": 7,
+      "send_failures": 7,
+      "last_send_error": "AioRpcError: UNAVAILABLE: connection refused (local proxy endpoint redacted; the outage phase is documented in verification-m3-brokers.md section 5)",
+      "silence_seconds": 21.5,
+      "send_age_seconds": 22.1,
+      "last_send_ok_age_seconds": 22.1,
+      "sender_stalled": false
+    },
+    "messages_consumed": 13,
+    "consecutive_receive_errors": 0,
+    "rebuilds": 13,
+    "rebuild_failures": 0,
+    "stalled": false,
+    "stall_reason": null,
+    "last_stall_reason": "receive_error",
+    "fatal": false,
+    "counters": {
+      "mq_consumer_receive_errors_total": 40,
+      "mq_consumer_stalled_total{reason=\"receive_error\"}": 13,
+      "mq_consumer_rebuild_total{reason=\"receive_error\"}": 13,
+      "mq_send_dropped_total{event_type=\"query.completed\"}": 1
+    }
+  },
+  "mq_metrics": {
+    "mq_consumer_receive_errors_total": 40,
+    "mq_consumer_stalled_total{reason=\"receive_error\"}": 13,
+    "mq_consumer_rebuild_total{reason=\"receive_error\"}": 13,
+    "mq_send_dropped_total{event_type=\"query.completed\"}": 1
+  },
+  "outbox": {
+    "pending_total": 0,
+    "pending_stuck_over_2m": 0,
+    "alert_threshold": 100,
+    "degraded": false
+  },
+  "release_sync": {
+    "current_version": 5,
+    "last_poll_at": "2026-12-29T12:50:29.096234+00:00",
+    "stale_seconds": 22.1,
+    "poll_interval_seconds": 30.0,
+    "last_poll_error": null,
+    "tenants": 1,
+    "invalidations": 7
+  },
+  "checks": {
+    "database": "ok",
+    "redis": "ok",
+    "datasources": {
+      "verified": 0,
+      "unverified": 0,
+      "available": true
+    }
+  }
+}

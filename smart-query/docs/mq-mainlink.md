@@ -110,12 +110,11 @@ SMQ_MQ_BUSINESS_EVENTS_ENABLED=true   # 需要 Tier B 时
 
 ## 真实 broker 手工验证
 
-**未验证**：本块未在真实 RocketMQ 5.x（compose `make mq-up`）上手工跑通生产→
-relay→消费链路，CI 只使用 fake/stub。上线前应执行：
+**已验证（2026-12-29）**：在真实 RocketMQ 5.3.2 namesrv/broker/proxy + PostgreSQL 16 + Redis 7 上
+跑通了生产→relay→消费、幂等重投、broker/proxy 停机时的 30s 轮询兜底（实测 17.4s）、canary 恢复
+（51.8s）、outbox 积压指标（2 分钟后 0→3）与 Tier B 断链不阻塞 SSE。逐条命令、输出、耗时与
+“未验证项”见 [`verification-m3-brokers.md`](verification-m3-brokers.md)；`/healthz` 完整快照见
+[`verification-m3-brokers/healthz-query-svc.json`](verification-m3-brokers/healthz-query-svc.json)。
 
-1. `make mq-up`，设置上面三个 `SMQ_MQ_*` 变量后启动 query-svc 与
-   `python -m app.outbox.relay`。
-2. admin 发布一次 release，确认 `cp_outbox.status='sent'` 且
-   `/healthz.release_sync.current_version` 在一个轮询周期内变为新版本。
-3. 停掉 broker，发布第二次 release，确认 30s 内轮询兜底仍把
-   `current_version` 推进，且 `/healthz` 仍为 200。
+可复用脚本：`scripts/verify-mq-mainlink.sh`（连续主链路，不要求 CI）。停机与轮询兜底演练按
+`verification-m3-brokers.md` §6–§8 手工执行。
