@@ -6,11 +6,16 @@ from typing import Any
 
 import pytest
 from app.core.config import Settings
+from app.mq import runtime as runtime_module
 from app.mq.canary import CANARY_EVENT_TYPE, CanaryTracker
 from app.mq.config import MqClientConfig
 from app.mq.consumer import PullEventConsumer
 from app.mq.envelope import EventEnvelope
-from app.mq.runtime import build_canary_heartbeat, build_consumer_watchdog
+from app.mq.runtime import (
+    ConsumerRuntime,
+    build_canary_heartbeat,
+    build_consumer_watchdog,
+)
 from app.mq.watchdog import ConsumerWatchdog, MetricsCounters, WatchdogConfig
 
 
@@ -527,3 +532,35 @@ def test_stale_canary_sender_does_not_trigger_a_rebuild() -> None:
     watchdog.run_once()
     assert len(created) == 1
     assert watchdog.snapshot()["canary"]["sender_stalled"] is True
+
+
+def test_runtime_preloads_sdk_before_starting_threads(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The SDK import must happen on the caller's thread, not the daemons'.
+
+    Importing ``rocketmq`` from the watchdog and canary threads at the same
+    time deadlocks the Python 3.12 import machinery (observed against a real
+    broker). ``ConsumerRuntime.start`` therefore warms the modules first.
+    """
+    order: list[str] = []
+    monkeypatch.setattr(runtime_module, "preload_client_sdk", lambda: order.append("preload"))
+
+    class FakeThread:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.name = kwargs.get("name", "fake")
+
+        def start(self) -> None:
+            order.append(f"start:{self.name}")
+
+        def join(self, timeout: float | None = None) -> None:
+            return None
+
+    monkeypatch.setattr(runtime_module.threading, "Thread", FakeThread)
+
+    class IdleWatchdog:
+        def run_forever(self, stop_event: Any) -> bool:
+            return True
+
+    runtime = ConsumerRuntime(IdleWatchdog())  # type: ignore[arg-type]
+    runtime.start()
+
+    assert order == ["preload", "start:mq-consumer-watchdog"]

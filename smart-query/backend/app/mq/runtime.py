@@ -143,6 +143,30 @@ def build_canary_heartbeat(settings: Settings, tracker: CanaryTracker) -> Canary
     )
 
 
+def preload_client_sdk() -> None:
+    """Import ``rocketmq`` once on the caller's thread before threads start.
+
+    Both the watchdog thread (pull consumer) and the canary thread (producer)
+    import the SDK lazily. ``rocketmq``'s package ``__init__`` imports the
+    producer and consumer modules circularly, so two threads entering that
+    import graph at the same time raise ``_DeadlockError`` on Python 3.12 and
+    the consumer thread dies at startup (observed on the real broker main-link
+    verification). Warming the modules here — before either daemon thread is
+    started — keeps the in-thread imports to a lock-free ``sys.modules`` hit.
+
+    Missing optional extra is not an error here: the thread reports it with
+    the usual actionable message when it tries to build the client.
+    """
+    try:
+        import rocketmq  # noqa: F401
+        from rocketmq.v5.client import ClientConfiguration, Credentials  # noqa: F401
+        from rocketmq.v5.consumer.simple import SimpleConsumer  # noqa: F401
+        from rocketmq.v5.model import FilterExpression, Message  # noqa: F401
+        from rocketmq.v5.producer import Producer  # noqa: F401
+    except ImportError:
+        return
+
+
 class ConsumerRuntime:
     """Owns the watchdog thread, the canary thread and their stop event."""
 
@@ -166,6 +190,8 @@ class ConsumerRuntime:
         return self._heartbeat
 
     def start(self) -> None:
+        # Import the SDK on this thread first; see preload_client_sdk().
+        preload_client_sdk()
         self._thread.start()
         if self._heartbeat is not None:
             self._canary_thread.start()
