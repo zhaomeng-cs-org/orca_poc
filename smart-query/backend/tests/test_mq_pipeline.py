@@ -148,6 +148,70 @@ async def test_agent_publish_writes_outbox_in_same_transaction(
     assert match[0].payload["occurred_at"]
 
 
+async def test_agent_activated_outbox_row_is_relayed(
+    admin_client: AsyncClient, admin_app: FastAPI, admin_token: str
+) -> None:
+    """Agent publish/activate is durable and visible to the outbox relay.
+
+    No broker is involved: the relay's sender is a fake, so this proves the
+    ``cp_outbox`` row written by the publish transaction is exactly what the
+    relay hands to the producer (event id, type and payload).
+    """
+    headers = auth_header(admin_token)
+    created = await admin_client.post(
+        "/api/v1/admin/agents",
+        json={"name": f"agent_{uuid.uuid4().hex[:8]}", "llm_model": "smq/default"},
+        headers=headers,
+    )
+    assert created.status_code == 201, created.text
+    agent = created.json()
+
+    published = await admin_client.post(
+        f"/api/v1/admin/agents/{agent['id']}/publish", headers=headers
+    )
+    assert published.status_code == 200, published.text
+
+    async with admin_app.state.session_factory() as session:
+        rows = (
+            await session.scalars(
+                select(OutboxEvent).where(
+                    OutboxEvent.event_type == AGENT_ACTIVATED,
+                    OutboxEvent.status == "pending",
+                )
+            )
+        ).all()
+    match = [row for row in rows if row.payload.get("agent_id") == agent["id"]]
+    assert len(match) == 1
+    row = match[0]
+    assert AGENT_ACTIVATED == "cp.agent.activated"
+    assert row.event_type == "cp.agent.activated"
+    assert row.payload["version"] == agent["version"]
+
+    delivered: list[EventEnvelope] = []
+
+    def sender(envelope: EventEnvelope) -> str:
+        delivered.append(envelope)
+        return f"mid-{envelope.event_id}"
+
+    relay = OutboxRelay(
+        admin_app.state.session_factory,
+        sender,
+        config=RelayConfig(batch_size=100, max_attempts=3),
+    )
+    await relay.run_once()
+
+    envelopes = [envelope for envelope in delivered if envelope.event_id == str(row.event_id)]
+    assert len(envelopes) == 1
+    envelope = envelopes[0]
+    assert envelope.event_type == "cp.agent.activated"
+    assert envelope.payload["agent_id"] == agent["id"]
+    assert envelope.payload["version"] == agent["version"]
+
+    async with admin_app.state.session_factory() as session:
+        reloaded = await session.get(OutboxEvent, row.id)
+    assert reloaded is not None and reloaded.status == "sent"
+
+
 async def test_outbox_rejects_non_allowlisted_event_types(admin_app: FastAPI) -> None:
     tenant_id = await _tenant(admin_app)
     async with admin_app.state.session_factory() as session:

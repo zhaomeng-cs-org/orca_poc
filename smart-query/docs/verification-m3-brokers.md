@@ -419,7 +419,10 @@ tests/test_mq_watchdog.py ................. [100%] 17 passed in 3.11s
 
 - **agent activate 路径**：本次用 release publish/activate 验证同一 outbox 写路径；
   `POST /api/v1/admin/agents/{id}/publish` 的 `cp.agent.activated` 未单独跑真实 broker。
-  两者共用 `enqueue_agent_activated`/relay/consumer，但本次未单独取证。
+  已补最小单测证据（假 sender，无 broker）：
+  `tests/test_mq_pipeline.py::test_agent_activated_outbox_row_is_relayed` 断言 publish
+  同事务写入 `event_type=cp.agent.activated` 的 `cp_outbox` 行，relay 取到同一
+  event id/type/payload 并置 `sent`；真实 broker 路径仍共用同一 relay/consumer。
 - **proxy 单独重启后 push/pull 实例级不自愈**：本次走的是 watchdog 重建路径
   （恢复记录见 §6.2）；未重新测量第一块 spike 的 push 对照实验。
 - **Doris / MinIO / Temporal**：与本次 MQ 主链路无关，未在本轮验证；MinIO 仍为独立
