@@ -227,7 +227,7 @@ async def _verify_identity(
 ) -> None:
     try:
         _, _, digest = guarded_identity(
-            task.sql_text, _dialect(task), snapshot, _guard_principal(task)
+            task.source_sql, _dialect(task), snapshot, _guard_principal(task)
         )
     except AppError as exc:
         raise _app_error(exc) from exc
@@ -302,7 +302,7 @@ async def plan_pages(payload: dict[str, Any]) -> dict[str, Any]:
     )
     await _verify_identity(task=task, snapshot=snapshot)
 
-    count_wrapper = COUNT_WRAPPER.format(sql=task.sql_text)
+    count_wrapper = COUNT_WRAPPER.format(sql=task.source_sql)
     execution = await _execute_wrapper(
         deps,
         task=task,
@@ -384,7 +384,7 @@ async def fetch_page(payload: dict[str, Any]) -> dict[str, Any]:
     await _verify_identity(task=task, snapshot=snapshot)
 
     offset = (page_no - 1) * task.page_size
-    page_wrapper = PAGE_WRAPPER.format(sql=task.sql_text)
+    page_wrapper = PAGE_WRAPPER.format(sql=task.source_sql)
     execution = await _execute_wrapper(
         deps,
         task=task,

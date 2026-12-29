@@ -709,11 +709,11 @@ uv run --directory backend python ../scripts/demo_query.py \
 
 | 方法 | 路径 | 权限 | 说明 |
 | --- | --- | --- | --- |
-| `POST` | `/api/v1/query/exports` | `query:export` | `{turn_id, sql_text, sql_ir_hash?, format=csv, page_size}`；20 s 内完成则直接 `succeeded`，否则 202 + `workflow_id` |
+| `POST` | `/api/v1/query/exports` | `query:export` | `{turn_id, format=csv, page_size}`；20 s 内完成则直接 `succeeded`，否则 202 + `workflow_id` |
 | `GET` | `/api/v1/query/exports/{task_id}` | `query:export` | `{status, pages_done, pages_total, bytes, download_url?, error_code?, error_message?}`；他人任务 404 |
 
-- 请求体必须携带 `sql_text`（客户端回显 `sql_checked` 事件中的 SQL）。本轮问数链路**未把 SQL 落库**（`dp_query_sql` 表保留给后续块），因此无法仅凭 `turn_id` 找回语句；服务端从不信任该 SQL：`prepare_export` 与每个分页活动都会重新经过安全层，且 `sql_ir_hash` 与当前重新改写的 SQL/参数不一致时直接失败。
-- 任务写入 `dp_export_task`（迁移 `202612291400`，可空 turn/session/release 外键 + `SET NULL`），状态 `pending → running → succeeded|failed`；创建时同事务写审计 `query.export.requested`，完成/失败在同一状态事务写 `query.export.completed` / `query.export.failed`（审计不走 MQ）。
+- 请求体**只收 `turn_id`**（`format`/`page_size` 可选）。携带 `sql_text`/`sql_ir_hash` 等旧字段直接 422（`details.field_errors`），没有兼容分支。服务端从该 turn 的 `dp_query_sql` 行取 draft/rewritten SQL 与 `release_id`，用**当前**快照与权限重新走 IR 安全层；turn 不存在或不属于当前用户 → 404，turn 未成功、SQL 行非 `ok` → 422（`reason=turn_not_exportable`），绝不回退到任何客户端输入。
+- 任务写入 `dp_export_task`（迁移 `202612291500` 起列名为 `guarded_sql`：turn 记录中的改写 SQL；另有 `source_sql`：turn 的 draft，供每个活动重新过安全层），状态 `pending → running → succeeded|failed`；创建时同事务写审计 `query.export.requested`，完成/失败在同一状态事务写 `query.export.completed` / `query.export.failed`（审计不走 MQ）。
 
 **唯一执行入口与同步上限**
 
@@ -724,7 +724,7 @@ uv run --directory backend python ../scripts/demo_query.py \
 **工作流与活动**
 
 - Workflow：`ExportQueryWorkflow`（`app/export/workflow.py`）；活动：`plan_pages` → `fetch_page` → `write_csv_chunk` → `finalize`，另加 `mark_failed`。工作流只做控制流，不访问网络/DB/对象存储/时钟；`workflow.unsafe.imports_passed_through()` 隔离活动实现。
-- `plan_pages`：起始权限复核 → 载入任务创建时绑定的 release 快照 → 重算并比对 `sql_ir_hash` → `COUNT(*)`（包装 CTE，外层 `LIMIT 1`）→ 超过 `SMQ_EXPORT_MAX_ROWS`（默认 100 万）拒绝 → 写 `pages_total`。
+- `plan_pages`：起始权限复核 → 载入 turn 记录绑定的 release 快照 → 用当前快照重新改写 `source_sql` 并比对 `sql_ir_hash` → `COUNT(*)`（包装 CTE，外层 `LIMIT 1`）→ 超过 `SMQ_EXPORT_MAX_ROWS`（默认 100 万）拒绝 → 写 `pages_total`。
 - **两处权限复核**：任务开始（`plan_pages`）和**每一页**（`fetch_page`）都调用 `load_principal_snapshot`（直接读 RBAC 表，不走 Redis 缓存），要求账号 active 且仍有 `query:export`；撤销 → `ApplicationError(non_retryable=True, type="SMQ-AUTH-006")`，工作流立即 `mark_failed`，已写分片**保留**（便于排查），不生成最终文件。
 - 分页：`WITH __smq_export_page AS (<sql>) SELECT * FROM __smq_export_page`，由安全层加 `LIMIT page_size OFFSET (n-1)*page_size`；行值统一格式化为字符串（Decimal 定点、时间为 ISO、NULL 空串），页载荷 >1.5 MB 时以 `SMQ-COMMON-422`（`reason=export_page_too_large`）失败，提示减小 `page_size`（Temporal 默认 2 MB 载荷限制）。
 - 幂等：分片对象键 `.../{export_id}.csv.parts/turn-{turn_id}/page-00001.csv`（逻辑键 `turn_id + page_no`，export id 隔离不同任务），重试覆盖同一对象；`pages_done` 只前进，`bytes` 用 `head` 差值累计；`finalize` 先 `head` 最终对象，存在则直接复用（整单重跑安全，**不支持断点续传**）。
@@ -745,7 +745,15 @@ make export-down
 - Temporal 与业务共用 PostgreSQL 实例，但数据库独立：`deploy/postgres/init-temporal.sql` 建 `temporal` / `temporal_visibility`；该脚本只在**全新** `smq_pgdata` 卷执行，已有卷需手工 `createdb`（见 compose 注释）。命名空间 `smart-query` 由一次性 `temporal-init` 创建，任务队列 `smq-export`，UI 在 `:8088`。
 - **验证记录（如实）**：`temporalio/auto-setup:1.25.2` 与 `temporalio/ui:2.31.2` 镜像可拉取并实际运行（本环境用 podman `--network host` 启动，指向本地 5433 的 `temporal` 库）；`temporalio/admin-tools:1.25.2` 标签不存在，compose 已改用 `latest` 并需在正式环境改回可复核的固定 tag。启动 `app.export.worker` 后，对一条真实 `dp_export_task`（快照指向本地 PostgreSQL 的 `demo_orders`，5 行、`page_size=2`）执行 `ExportQueryWorkflow`，结果为 `succeeded`、3 页、48 字节，对象内容为 BOM + header + 5 行，presigned URL 可生成——即 **Temporal 工作流/活动/真实数据源链路已实测通过**。
 - **MinIO 未能启动（发布阻塞项）**：本环境拉取 `minio/minio` 与 `minio/mc`（Docker Hub 及 Quay）均返回 `requested access to the resource is denied`（官方镜像需登录/已限制匿名拉取）。上述实测改用 **moto S3 兼容服务**（`python -m moto.server -p 9000`，仅验证用、不加入依赖）完成 put/head/get/presign 的真实 S3 API 路径；`deploy/docker-compose.export.yml` 中的 MinIO 服务与 `minio-init` 建桶逻辑**未在本环境验证**。放行前必须：可匿名/已授权拉取 MinIO 镜像 → `make export-up` → 用真实 MinIO 重跑同一导出并检查 `:9001` 控制台与 presigned 下载。
-- 已知限制：分页依赖 turn SQL 自身的 `ORDER BY`（跨页无一致性快照，导出期间数据变化可能出现重复/缺失）；问数 SQL 未落库，导出必须由客户端回传 `sql_text`；`page_size` 上限 5000（安全层硬上限）而非规格的 50k；Temporal 2 MB 载荷限制；空结果无表头；不审计每页（只在任务创建/完成/失败写审计）。
+- 已知限制：分页依赖 turn SQL 自身的 `ORDER BY`（跨页无一致性快照，导出期间数据变化可能出现重复/缺失）；`page_size` 上限 5000（安全层硬上限）而非规格的 50k；Temporal 2 MB 载荷限制；空结果无表头；不审计每页（只在任务创建/完成/失败写审计）。
+
+### 8.13.1 问数 SQL 留痕（`dp_query_sql`，迁移 `202612291500`）
+
+- 每个 turn 一行（`turn_id` 唯一）。执行前先插入 `status=running` 的行（含 draft/改写 SQL、release、datasource、耗时/尝试号），因此进程在查询中途崩溃也能看到“当时打算执行什么”；终态（`ok` / `blocked` / `failed` / `clarify`）与 turn 终态在**同一事务**里写定（`finish_turn`），保证有终态的 turn 一定有审计行。
+- 字段：`draft_sql`（模型产出原文）、`rewritten_sql`（安全层输出、真正执行的那条）、`release_id`、`datasource_id`、`duration_ms`、`row_count`、`status`、`error_code`、`error_message`、`details`（clarify 的意图/候选口径/澄清问题，或 blocked 的具体 `rule` 名/命中项）、`perm_fp` 与 `role_snapshot`（**当时**的权限快照，事后审计不得用今天的权限表回推）。
+- 安全层拒绝：`status=blocked`，保存原始 draft，`details.rule` 写具体规则（如 `column_not_allowed`），**零执行**；执行失败：`status=failed` + `error_code`；clarify：SQL 列为空，`details` 记录为何不确定。
+- 索引：`turn_id` 唯一 + `(tenant_id, created_at)`。保留策略未定，**M3 不做清理作业**（只在模型/迁移注释与表 COMMENT 中说明，不加定时任务）。
+- `dp_query_sql` 只存 SQL 文本，凭据仍只在 `secret_ref`；写库前后都不记录解析后的凭据或连接串。
 
 ### 8.14 前端问答页与契约产物（M3 第四块）
 
@@ -778,7 +786,7 @@ make test-serial   # uv run pytest —— 仅排查用
 - **CI 与本地的主跑法都是 `pytest -n 4`（`make test`）**。串行（`make test-serial`）
   只用于定位单个失败，**串行绿不能作为测试隔离性的证据**：顺序依赖、共享状态、
   未隔离的 fixture 只有在并行/打乱顺序时才会暴露。
-- `pytest` + `pytest-asyncio` + `httpx.AsyncClient` + `asgi-lifespan`，真实走 ASGI 与 PostgreSQL/Redis；当前全量 `-n 4` 为 **411 passed, 9 skipped**（含导出 13 条、`/healthz.outbox` 4 条、OpenAPI 漂移 4 条、SSE 契约 13 条）。
+- `pytest` + `pytest-asyncio` + `httpx.AsyncClient` + `asgi-lifespan`，真实走 ASGI 与 PostgreSQL/Redis；当前全量 `-n 4` 为 **426 passed, 9 skipped**（含导出 17 条、SQL 留痕 6 条、`/healthz.outbox` 4 条、OpenAPI 漂移 4 条、SSE 契约 13 条）。9 个 skip 为 6 条真实 MQ spike（未加 `--run-mq`）+ 3 条 LiteLLM live smoke；dpsql 分支报告的 4 skip 是其环境未安装 mq extra 时整个 `test_mq_spike` 模块只记 1 个 skip（+3 条 LLM），本环境装了 mq extra，故按 6 个用例分别 skip。
 - `pytest -n 4`（pytest-xdist）：每个 worker 使用独立测试库 `smq_test_gwN` 与 Redis 逻辑 DB（xdist 下固定为 1..N），互不 DROP/flush 干扰。
 - 会话开始时 DROP/CREATE 独立测试库 `smq_test`，执行 `alembic upgrade head`，并 flush Redis DB 15 —— 可重复运行。`tests/test_migration_0004.py` 另建临时库，在 0003 上灌入旧权限/角色/用户数据后升级到 head，断言旧授权直接映射为新码、无重复 link、孤立码被删。
 - **并行 worktree 必须换独立测试库**：默认测试库 `smq_test`（以及 xdist 的 `smq_test_gwN`）是**整机共享**的；两个 worktree 同时跑 pytest 时，会话开始的 `DROP DATABASE ... WITH (FORCE)` 会互相打断（表现为迁移版本错乱、表突然消失）。并行工作区请各自指定独立库名，例如
@@ -814,7 +822,9 @@ make test-serial   # uv run pytest —— 仅排查用
   - `202612291200` 迁移：空库/`202612291100` 上 `usage` 列升级、降级删除、再次升级，`alembic check` 通过。
   - `202612291300` 迁移：空库升级建 `cp_outbox`（JSONB/状态/唯一 event_id/索引）、降级删除、再次升级，`alembic check` 通过。
   - `202612291400` 迁移：空库升级建 `dp_export_task`（状态/格式 CHECK、外键、租户+创建时间索引）、`downgrade base` 后再次升级，`alembic check` 通过。
-  - CSV 导出（13 条）：3 页导出 BOM/表头/5 行、同页重试不重复计数、整单重跑复用最终对象；每页 `LIMIT/OFFSET` 由安全层产生；起始无 `query:export` 直接失败且零分片；第 3 页前撤销权限 → 1–2 页分片保留、第 3 页不写、`failed` 且错误信息无凭据；`monkeypatch` 在第 3 页翻转权限判定（断言每页各一次 RBAC 查询）；20 s 上限是模块常量且 `Settings` 无对应字段、超时转工作流而非抛错；presign TTL/重复签名；同步完成 202 + 进度接口每次重签且他人任务 404/无权限 403、Temporal 不可用 503 `SMQ-SYS-001`。
+  - CSV 导出（17 条）：3 页导出 BOM/表头/5 行、同页重试不重复计数、整单重跑复用最终对象；每页 `LIMIT/OFFSET` 由安全层产生；起始无 `query:export` 直接失败且零分片；第 3 页前撤销权限 → 1–2 页分片保留、第 3 页不写、`failed` 且错误信息无凭据；`monkeypatch` 在第 3 页翻转权限判定（断言每页各一次 RBAC 查询）；20 s 上限是模块常量且 `Settings` 无对应字段、超时转工作流而非抛错；presign TTL/重复签名；同步完成 202 + 进度接口每次重签且他人任务 404/无权限 403、Temporal 不可用 503 `SMQ-SYS-001`；新契约：只传 `turn_id` 成功、携带 `sql_text`/`sql_ir_hash` → 422 `field_errors`、他人 turn 404、`blocked` turn 422 且零执行、执行 SQL 来自 turn 记录（任务行 `guarded_sql`/`source_sql` 与 turn 行一致）、导出前撤销权限 → 失败且零执行。
+  - SQL 留痕（6 条）：成功 turn 落 `status=ok` 且 `rewritten_sql` 等于 `sql_checked`、`row_count`/`duration_ms`/release/perm_fp/role 快照齐全；执行器执行瞬间库内已是 `running` 行（证明先落库再执行）；恶意 SQL → `blocked` + `details.rule` 且适配器零调用；执行失败 → `failed` + `SMQ-DP-005`；clarify → `clarify` 且 SQL 列为空、`details` 含意图/澄清问题/字段；`DROP TABLE` 原文入库但零执行。
+  - `202612291500` 迁移：空库 `upgrade head` 单一 head、`dp_query_sql` 新列/唯一 `turn_id`、`dp_export_task` 改为 `guarded_sql|source_sql`、降级回 `202612291400` 恢复旧列名后再次升级，`alembic check` 通过。
   - `/healthz.outbox`（4 条）：3 条 2 分钟前 + 2 条新 pending → `pending_total/+5`、`pending_stuck_over_2m/+3`；超过 100 条旧 pending → `degraded=true` 但 HTTP 200 且其它字段正常；admin/query 两个服务都有该片段；查询失败只把 outbox 片段变成 `{error}`，不影响 `checks.database`。
   - M3 outbox/审计：发布在同一事务写 activation + `cp_outbox` + `dp_audit_query_log`；agent publish 写入 `event_type=cp.agent.activated` 的 `cp_outbox` 行，relay（假 sender，无 broker）能取到同一 event id/type/payload 并置 `sent`；语义 CRUD 写 `cp.semantic.changed`；relay 仅在 sender 成功后标 `sent`、失败保持 pending/attempts 增长、达上限标 failed、已 sent 不重发；Tier B 3 次重试后丢弃并计数；审计与 outbox 随业务事务回滚；backlog 解析 mqadmin offset 差值；`/healthz` 设置与 engine 池不一致时 `mismatch=true` 且仍 200。
   - M3 看门狗/canary：连续 receive 错误与 canary 静默分别打 `receive_error`/`silent` 标签并各自重建；canary 超时触发静默重建且重建后不连环重建；canary 到达或发送端失联均不误判；消费者在 dedupe 与业务 handler 之前丢弃 canary（不占去重键、不 ack 失败重投）；心跳按 topic 各发一条、单 topic 发送失败不影响其余 topic。

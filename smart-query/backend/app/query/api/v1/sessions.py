@@ -23,6 +23,7 @@ from app.schemas.query import (
 )
 from app.services import query as service
 from app.services.query import TurnStateStore
+from app.services.query_audit import SqlTurnRecorder
 
 router = APIRouter(prefix="/sessions", tags=["query-sessions"])
 
@@ -158,6 +159,16 @@ async def create_turn(
     # End the read transaction before the long-lived response starts.
     await session.rollback()
 
+    session_factory = request.app.state.session_factory
+    recorder = SqlTurnRecorder(
+        session_factory,
+        turn_id=turn_id,
+        tenant_id=principal.tenant_id,
+        user_id=principal.user_id,
+        release_id=bound_release_id,
+        perm_fp=principal.perm_fp,
+        roles=tuple(sorted(principal.roles)),
+    )
     context = TurnContext(
         session_id=bound_session_id,
         turn_id=turn_id,
@@ -168,9 +179,12 @@ async def create_turn(
         clarification=clarification,
         history=history,
         release_snapshot=snapshot,
+        perm_fp=principal.perm_fp,
+        roles=tuple(sorted(principal.roles)),
+        sql_recorder=recorder,
     )
     settings = request.app.state.settings
-    state = TurnStateStore(request.app.state.session_factory, turn_id)
+    state = TurnStateStore(session_factory, turn_id, recorder)
     stream = SseTurnStream(
         request=request,
         generator=_turn_generator(request),

@@ -9,6 +9,8 @@ export type SessionRead = components['schemas']['SessionRead']
 export type TurnRead = components['schemas']['TurnRead']
 export type TurnList = components['schemas']['TurnList']
 export type TurnCreate = components['schemas']['TurnCreate']
+export type ExportCreate = components['schemas']['ExportCreate']
+export type ExportLaunch = components['schemas']['ExportLaunch']
 
 export async function createSession(
   token: string,
@@ -35,6 +37,20 @@ export async function listTurns(
   signal?: AbortSignal,
 ): Promise<TurnList> {
   return apiRequest<TurnList>('query', `/sessions/${sessionId}/turns`, { token, signal })
+}
+
+/** Export a finished turn. Only `turn_id` is sent; the server resolves the SQL. */
+export async function createExport(
+  token: string,
+  body: ExportCreate,
+  signal?: AbortSignal,
+): Promise<ExportLaunch> {
+  return apiRequest<ExportLaunch>('query', '/exports', {
+    method: 'POST',
+    token,
+    signal,
+    body,
+  })
 }
 
 export { apiRequest }

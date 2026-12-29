@@ -81,25 +81,6 @@
             "title": "Page Size",
             "type": "integer"
           },
-          "sql_ir_hash": {
-            "anyOf": [
-              {
-                "maxLength": 64,
-                "minLength": 64,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Sql Ir Hash"
-          },
-          "sql_text": {
-            "maxLength": 100000,
-            "minLength": 1,
-            "title": "Sql Text",
-            "type": "string"
-          },
           "turn_id": {
             "format": "uuid",
             "title": "Turn Id",
@@ -107,8 +88,7 @@
           }
         },
         "required": [
-          "turn_id",
-          "sql_text"
+          "turn_id"
         ],
         "title": "ExportCreate",
         "type": "object"

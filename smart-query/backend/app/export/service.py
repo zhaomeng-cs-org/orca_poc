@@ -13,12 +13,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from temporalio.exceptions import ApplicationError
 
-from app.core.errors import AppError, ErrorCode, NotFoundError, SqlValidationError
+from app.core.errors import AppError, ErrorCode, NotFoundError
 from app.core.logging import get_logger
 from app.core.rbac import Principal
 from app.export import activities
 from app.export.activities import ExportDependencies, ExportPrincipal, guarded_identity
-from app.models.query import ExportTask, QuerySession, QueryTurn
+from app.models.query import ExportTask, QuerySession, QuerySql, QueryTurn
 from app.models.semantic import Release
 from app.schemas.export import ExportCreate
 from app.services.audit import record_audit
@@ -33,15 +33,8 @@ logger = get_logger(__name__)
 SYNC_EXECUTION_HARD_TIMEOUT_SECONDS = 20
 
 
-def dialect_from_snapshot(snapshot: dict[str, Any]) -> Dialect:
-    values = {
-        str(item.get("dialect"))
-        for item in snapshot.get("datasources") or []
-        if item.get("dialect")
-    }
-    if values and values <= {"pg", "doris"}:
-        return "doris" if "doris" in values else "pg"
-    return "pg"
+def normalize_dialect(value: str | None) -> Dialect:
+    return "doris" if value == "doris" else "pg"
 
 
 @dataclass(slots=True)
@@ -51,6 +44,12 @@ class PreparedExport:
     release_snapshot: dict[str, Any]
     dialect: Dialect
     sql_ir_hash: str
+    #: The turn's draft SQL; activities re-guard this, never client input.
+    source_sql: str
+    #: Server-resolved rewritten SQL (what will be paged out).
+    guarded_sql: str
+    #: Release the audited statement was produced against.
+    release_id: uuid.UUID | None
 
 
 async def _load_own_turn(
@@ -76,38 +75,71 @@ async def _load_own_turn(
 async def prepare_export(
     session: AsyncSession, principal: Principal, payload: ExportCreate
 ) -> PreparedExport:
-    """Validate SQL through the safety layer before any task row exists."""
+    """Resolve the turn's audited SQL and re-run the safety layer.
+
+    The client only supplies ``turn_id``. Nothing from the request body can
+    influence the statement: it comes from ``dp_query_sql`` and is re-guarded
+    against the current snapshot before a task row exists.
+    """
     turn, query_session = await _load_own_turn(session, principal, payload.turn_id)
+    sql_row = await session.scalar(
+        select(QuerySql).where(
+            QuerySql.turn_id == turn.id,
+            QuerySql.tenant_id == principal.tenant_id,
+        )
+    )
+    if sql_row is None:
+        raise NotFoundError(
+            "Turn has no audited SQL record",
+            details={"reason": "sql_record_not_found"},
+        )
+    if turn.status != "done" or sql_row.status != "ok":
+        raise AppError(
+            "Only a successfully answered turn can be exported",
+            code=ErrorCode.VALIDATION_FAILED,
+            http_status=422,
+            details={
+                "reason": "turn_not_exportable",
+                "turn_status": turn.status,
+                "sql_status": sql_row.status,
+            },
+        )
+    if not sql_row.draft_sql or not sql_row.rewritten_sql:
+        raise AppError(
+            "The turn has no server-resolved SQL to export",
+            code=ErrorCode.VALIDATION_FAILED,
+            http_status=422,
+            details={"reason": "export_sql_missing"},
+        )
+
     release_snapshot: dict[str, Any] = {}
-    if query_session.release_id is not None:
+    if sql_row.release_id is not None:
         snapshot = await session.scalar(
             select(Release.snapshot).where(
                 Release.tenant_id == principal.tenant_id,
-                Release.release_id == query_session.release_id,
+                Release.release_id == sql_row.release_id,
             )
         )
         release_snapshot = dict(snapshot or {})
-    dialect = dialect_from_snapshot(release_snapshot)
-    try:
-        _, _, digest = guarded_identity(
-            payload.sql_text,
-            dialect,
-            release_snapshot,
-            ExportPrincipal(tenant_id=principal.tenant_id),
-        )
-    except AppError:
-        raise
-    if payload.sql_ir_hash is not None and payload.sql_ir_hash != digest:
-        raise SqlValidationError(
-            "Export SQL does not match the approved statement",
-            details={"reason": "sql_ir_hash_mismatch"},
-        )
+    dialect = normalize_dialect(sql_row.dialect)
+    # Re-run the IR safety layer for the *current* snapshot/permissions; the
+    # digest is what every activity re-verifies before executing.
+    _, _, digest = guarded_identity(
+        sql_row.draft_sql,
+        dialect,
+        release_snapshot,
+        ExportPrincipal(tenant_id=principal.tenant_id),
+    )
     return PreparedExport(
         turn=turn,
         query_session=query_session,
         release_snapshot=release_snapshot,
         dialect=dialect,
         sql_ir_hash=digest,
+        source_sql=sql_row.draft_sql,
+        # Exactly what the turn ran (audit copy); activities re-guard source_sql.
+        guarded_sql=sql_row.rewritten_sql,
+        release_id=sql_row.release_id or query_session.release_id,
     )
 
 
@@ -122,11 +154,12 @@ async def create_task(
         user_id=principal.user_id,
         session_id=prepared.query_session.id,
         turn_id=prepared.turn.id,
-        release_id=prepared.query_session.release_id,
+        release_id=prepared.release_id,
         status="pending",
         format=payload.format,
         page_size=payload.page_size,
-        sql_text=payload.sql_text,
+        guarded_sql=prepared.guarded_sql,
+        source_sql=prepared.source_sql,
         sql_ir_hash=prepared.sql_ir_hash,
         dialect=prepared.dialect,
     )
@@ -265,7 +298,6 @@ __all__ = [
     "InlineOutcome",
     "PreparedExport",
     "create_task",
-    "dialect_from_snapshot",
     "get_task",
     "prepare_export",
     "run_export_inline",

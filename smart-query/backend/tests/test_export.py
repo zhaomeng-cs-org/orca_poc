@@ -18,7 +18,7 @@ from app.export import activities, service
 from app.export.activities import ExportDependencies, ExportPrincipal, guarded_identity
 from app.export.gateway import TemporalGateway
 from app.export.storage import S3Storage
-from app.models.query import ExportTask, QuerySession, QueryTurn
+from app.models.query import ExportTask, QuerySession, QuerySql, QueryTurn
 from app.models.rbac import Tenant
 from app.models.semantic import Release
 from fastapi import FastAPI
@@ -189,7 +189,8 @@ async def _create_task(
             status="pending",
             format="csv",
             page_size=page_size,
-            sql_text=sql_text,
+            guarded_sql=sql_text,
+            source_sql=sql_text,
             sql_ir_hash=digest,
             dialect="pg",
         )
@@ -584,6 +585,21 @@ async def _create_session_and_turn(
             status="done",
         )
         session.add(turn)
+        await session.flush()
+        session.add(
+            QuerySql(
+                tenant_id=tenant_id,
+                turn_id=turn.id,
+                release_id=release_id,
+                draft_sql=SQL,
+                rewritten_sql=SQL,
+                sql_hash="0" * 64,
+                dialect="pg",
+                status="ok",
+                row_count=5,
+                duration_ms=12,
+            )
+        )
         await session.commit()
         return query_session.id, turn.id
 
@@ -625,7 +641,6 @@ async def test_export_api_sync_completes_and_progress_resigns(
         "/api/v1/query/exports",
         json={
             "turn_id": str(api_setup["turn_id"]),
-            "sql_text": SQL,
             "page_size": 2,
         },
         headers=auth_header(owner_token),
@@ -657,7 +672,7 @@ async def test_export_api_hides_other_users_tasks(
 ) -> None:
     created = await query_client.post(
         "/api/v1/query/exports",
-        json={"turn_id": str(api_setup["turn_id"]), "sql_text": SQL, "page_size": 2},
+        json={"turn_id": str(api_setup["turn_id"]), "page_size": 2},
         headers=auth_header(owner_token),
     )
     assert created.status_code == 202, created.text
@@ -707,7 +722,7 @@ async def test_export_api_temporal_unavailable_is_a_503(
     monkeypatch.setattr(query_app.state, "temporal_gateway", DownGateway(), raising=False)
     response = await query_client.post(
         "/api/v1/query/exports",
-        json={"turn_id": str(api_setup["turn_id"]), "sql_text": SQL, "page_size": 2},
+        json={"turn_id": str(api_setup["turn_id"]), "page_size": 2},
         headers=auth_header(owner_token),
     )
     assert response.status_code == 503, response.text
@@ -748,7 +763,7 @@ async def test_export_api_timeout_hands_off_to_the_workflow(
 
     response = await query_client.post(
         "/api/v1/query/exports",
-        json={"turn_id": str(api_setup["turn_id"]), "sql_text": SQL, "page_size": 2},
+        json={"turn_id": str(api_setup["turn_id"]), "page_size": 2},
         headers=auth_header(owner_token),
     )
     assert response.status_code == 202, response.text
@@ -780,23 +795,149 @@ async def test_export_api_requires_query_export_permission(
     token = await login(admin_client, NO_EXPORT_EMAIL, NO_EXPORT_PASSWORD)
     response = await query_client.post(
         "/api/v1/query/exports",
-        json={"turn_id": str(api_setup["turn_id"]), "sql_text": SQL},
+        json={"turn_id": str(api_setup["turn_id"])},
         headers=auth_header(token),
     )
     assert response.status_code == 403
     assert response.json()["error"]["code"] == str(ErrorCode.PERMISSION_DENIED)
 
 
-async def test_export_api_rejects_sql_outside_the_release(
+async def test_export_api_rejects_client_supplied_sql(
     query_client: AsyncClient, owner_token: str, api_setup: dict[str, Any]
 ) -> None:
+    """No compatibility path: echoing sql_text/sql_ir_hash is a 422."""
     response = await query_client.post(
         "/api/v1/query/exports",
         json={
             "turn_id": str(api_setup["turn_id"]),
             "sql_text": "SELECT id FROM customers",
+            "sql_ir_hash": "a" * 64,
         },
         headers=auth_header(owner_token),
     )
-    assert response.status_code in {400, 403}, response.text
-    assert response.json()["error"]["details"]["rule"]
+    assert response.status_code == 422, response.text
+    error = response.json()["error"]
+    assert error["code"] == str(ErrorCode.VALIDATION_FAILED)
+    fields = {item["field"] for item in error["details"]["field_errors"]}
+    assert {"sql_text", "sql_ir_hash"} <= {field.split(".")[-1] for field in fields}
+
+
+async def test_export_api_hides_another_users_turn(
+    admin_app: FastAPI,
+    query_client: AsyncClient,
+    owner_token: str,
+    api_setup: dict[str, Any],
+) -> None:
+    other_id = await create_user(
+        admin_app,
+        email=OTHER_EMAIL,
+        password=OTHER_PASSWORD,
+        permission_codes=["query:export"],
+    )
+    _, other_turn = await _create_session_and_turn(
+        admin_app, user_id=other_id, release_id=api_setup["release_id"]
+    )
+    response = await query_client.post(
+        "/api/v1/query/exports",
+        json={"turn_id": str(other_turn)},
+        headers=auth_header(owner_token),
+    )
+    assert response.status_code == 404, response.text
+    assert response.json()["error"]["details"]["reason"] == "turn_not_found"
+
+
+async def test_export_api_rejects_a_blocked_turn(
+    query_app: FastAPI,
+    query_client: AsyncClient,
+    owner_token: str,
+    api_setup: dict[str, Any],
+) -> None:
+    async with query_app.state.session_factory() as session:
+        row = await session.scalar(select(QuerySql).where(QuerySql.turn_id == api_setup["turn_id"]))
+        assert row is not None
+        row.status = "blocked"
+        row.error_code = str(ErrorCode.SQL_FORBIDDEN)
+        row.details = {"rule": "column_not_allowed"}
+        await session.commit()
+
+    response = await query_client.post(
+        "/api/v1/query/exports",
+        json={"turn_id": str(api_setup["turn_id"])},
+        headers=auth_header(owner_token),
+    )
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["details"]["reason"] == "turn_not_exportable"
+
+
+async def test_export_api_uses_the_turn_record_not_the_request(
+    query_app: FastAPI,
+    query_client: AsyncClient,
+    owner_token: str,
+    api_setup: dict[str, Any],
+    dataset: FakeDatasetExecutor,
+) -> None:
+    turn_sql = "SELECT id, amount FROM orders WHERE amount > 0 ORDER BY id"
+    async with query_app.state.session_factory() as session:
+        row = await session.scalar(select(QuerySql).where(QuerySql.turn_id == api_setup["turn_id"]))
+        assert row is not None
+        row.draft_sql = turn_sql
+        row.rewritten_sql = turn_sql
+        await session.commit()
+
+    response = await query_client.post(
+        "/api/v1/query/exports",
+        json={"turn_id": str(api_setup["turn_id"]), "page_size": 2},
+        headers=auth_header(owner_token),
+    )
+    assert response.status_code == 202, response.text
+    assert response.json()["status"] == "succeeded"
+    async with query_app.state.session_factory() as session:
+        task_row = await session.get(ExportTask, uuid.UUID(response.json()["task_id"]))
+        assert task_row is not None
+        # The stored guarded SQL is exactly the turn record, not any request
+        # input; source_sql is the draft the safety layer is re-run over.
+        assert task_row.guarded_sql == turn_sql
+        assert task_row.source_sql == turn_sql
+    executed = [sql for sql, _, _ in dataset.calls]
+    assert executed, "export must execute SQL"
+    assert all("amount > 0" in sql for sql in executed)
+    assert all("customers" not in sql for sql in executed)
+
+
+async def test_export_api_revoked_permission_fails_before_any_execution(
+    query_app: FastAPI,
+    query_client: AsyncClient,
+    owner_token: str,
+    api_setup: dict[str, Any],
+    dataset: FakeDatasetExecutor,
+    export_owner: uuid.UUID,
+) -> None:
+    """The safety layer re-runs with current permissions; revoked means no SQL."""
+    async with query_app.state.session_factory() as session:
+        from app.models.rbac import Permission, RolePermission, UserRole
+
+        role_ids = (
+            await session.scalars(select(UserRole.role_id).where(UserRole.user_id == export_owner))
+        ).all()
+        permission_id = await session.scalar(
+            select(Permission.id).where(Permission.code == "query:export")
+        )
+        assert permission_id is not None
+        for role_id in role_ids:
+            link = await session.scalar(
+                select(RolePermission).where(
+                    RolePermission.role_id == role_id,
+                    RolePermission.permission_id == permission_id,
+                )
+            )
+            if link is not None:
+                await session.delete(link)
+        await session.commit()
+
+    response = await query_client.post(
+        "/api/v1/query/exports",
+        json={"turn_id": str(api_setup["turn_id"]), "page_size": 2},
+        headers=auth_header(owner_token),
+    )
+    assert response.status_code in {401, 403}, response.text
+    assert dataset.calls == []
