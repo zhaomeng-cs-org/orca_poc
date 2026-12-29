@@ -9,7 +9,7 @@ QUERY_PORT ?= 8002
 
 .PHONY: help install lint typecheck test migrate migrate-down migrate-check \
 	dev-admin dev-query compose-up compose-down mq-up mq-down mq-test \
-	export-up export-down export-worker
+	export-up export-down export-worker openapi gen-api
 
 help: ## Show available targets
 	@echo "make install       install backend (uv) + frontend (npm) dependencies"
@@ -29,6 +29,8 @@ help: ## Show available targets
 	@echo "make export-up     also start Temporal (:7233, UI :8088) and MinIO (:9000)"
 	@echo "make export-down   stop the full stack including Temporal/MinIO"
 	@echo "make export-worker run the Temporal worker for smq-export"
+	@echo "make openapi       re-export docs/openapi/{admin,query}.json from the live apps"
+	@echo "make gen-api       generate frontend API types from docs/openapi/*.json"
 
 install:
 	cd backend && uv sync
@@ -88,3 +90,9 @@ export-down:
 
 export-worker:
 	cd backend && uv run python -m app.export.worker
+
+openapi:
+	cd backend && uv run python scripts/dump_openapi.py
+
+gen-api:
+	cd frontend && npm run gen:api
