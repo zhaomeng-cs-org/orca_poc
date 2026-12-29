@@ -1,0 +1,44 @@
+# Build context is smart-query/. Keep images small and never bake local state
+# or secrets into a layer.
+#
+# Backend image needs: backend/pyproject.toml, backend/uv.lock, backend/app,
+# backend/alembic, backend/alembic.ini, deploy/docker/healthcheck.py.
+# Frontend image needs: frontend/, docs/openapi/, deploy/nginx/.
+# Everything below is therefore unnecessary (and mostly harmful) to ship.
+
+# Secrets — never in a build context.
+.env
+.env.*
+!.env.example
+
+# Python local state
+backend/.venv/
+backend/**/__pycache__/
+backend/**/*.py[cod]
+backend/.mypy_cache/
+backend/.ruff_cache/
+backend/.pytest_cache/
+backend/.hypothesis/
+backend/htmlcov/
+backend/.coverage*
+
+# Node local state and build output (rebuilt inside the image)
+frontend/node_modules/
+frontend/dist/
+frontend/coverage/
+frontend/src/api/generated/
+
+# VCS and editor noise
+.git/
+.gitignore
+.idea/
+.vscode/
+.DS_Store
+
+# Tests, benchmarks and local artefacts are not needed at runtime. The leading
+# slash anchors these to the context root, so frontend/scripts/ (used by
+# `npm run gen:api`) is NOT excluded.
+/backend/tests/
+/backend/perf/
+/scripts/
+*.log
