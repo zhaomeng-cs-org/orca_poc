@@ -36,7 +36,10 @@ argon2 handler 和 `argon2` 包。任何"第一次 import 发生在后台线程"
    代码；缺失可选依赖时预热静默跳过，由功能点按原有方式报错。
 4. 回归测试 `backend/tests/test_mq_watchdog.py` 断言预热发生在
    `ConsumerRuntime` 线程 `start()` 之前，并校验清单包含 RocketMQ 子模块；注释与本
-   ADR 互相指向。
+   ADR 互相指向。清单本身只是文档，**执法由
+   `backend/tests/test_thread_import_guard.py` 负责**：子进程安装 `sys.meta_path`
+   观察器，跑启动预热与 watchdog/canary/轮询/executor 约 1 秒，任何非主线程发起的
+   import 都判红。需要放宽时，正确做法是改成启动入口预加载，而不是往白名单里加模块。
 
 ## 后果
 

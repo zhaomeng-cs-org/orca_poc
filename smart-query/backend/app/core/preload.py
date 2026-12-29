@@ -34,6 +34,9 @@ from __future__ import annotations
 import importlib
 
 # Keep this tuple ordered so tests can assert the exact preload sequence.
+# This list is documentation; enforcement lives in
+# ``tests/test_thread_import_guard.py`` (a sys.meta_path observer that fails on
+# any non-main-thread import), so drift cannot silently pass the suite.
 BACKGROUND_THREAD_MODULES: tuple[str, ...] = (
     # MQ watchdog + canary + Tier B publisher / relay (asyncio.to_thread)
     "rocketmq",
