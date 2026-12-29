@@ -8,7 +8,6 @@ the frontend types generated from them — in sync with the code.
 from __future__ import annotations
 
 import pytest
-
 from scripts.openapi_export import (
     ARTIFACTS,
     artifact_path,
@@ -24,9 +23,7 @@ def schemas() -> dict[str, dict[str, object]]:
 
 
 @pytest.mark.parametrize("name", ARTIFACTS)
-def test_artifact_matches_live_schema(
-    name: str, schemas: dict[str, dict[str, object]]
-) -> None:
+def test_artifact_matches_live_schema(name: str, schemas: dict[str, dict[str, object]]) -> None:
     path = artifact_path(name)
     assert path.exists(), f"{path} is missing; run `make openapi`"
     assert path.read_text(encoding="utf-8") == serialize(schemas[name]), (

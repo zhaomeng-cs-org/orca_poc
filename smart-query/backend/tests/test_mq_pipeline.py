@@ -25,9 +25,9 @@ from app.mq.consumer import IdempotentHandler
 from app.mq.dedup import RedisDedupStore
 from app.mq.envelope import EventEnvelope
 from app.mq.events import (
+    AGENT_ACTIVATED,
     AUDIT_ACTIONS,
     OUTBOX_ALLOWED_EVENT_TYPES,
-    AGENT_ACTIVATED,
     RELEASE_ACTIVATED,
     SEMANTIC_CHANGED,
     UnknownEventTypeError,
@@ -136,7 +136,10 @@ async def test_outbox_rejects_non_allowlisted_event_types(admin_app: FastAPI) ->
 
 
 def test_audit_actions_are_outside_the_outbox_allow_list() -> None:
-    assert frozenset({RELEASE_ACTIVATED, AGENT_ACTIVATED, SEMANTIC_CHANGED}) == OUTBOX_ALLOWED_EVENT_TYPES
+    assert (
+        frozenset({RELEASE_ACTIVATED, AGENT_ACTIVATED, SEMANTIC_CHANGED})
+        == OUTBOX_ALLOWED_EVENT_TYPES
+    )
     assert OUTBOX_ALLOWED_EVENT_TYPES.isdisjoint(AUDIT_ACTIONS)
     assert not any(action.startswith("audit") for action in OUTBOX_ALLOWED_EVENT_TYPES)
 

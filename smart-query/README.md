@@ -28,6 +28,7 @@ smart-query/
 ├── docs/perf-m2.md          # M2 压测一页报告（环境、参数、P95/P99、瓶颈）
 ├── docs/m2-report.md        # 确定性 intent / format 通过率与阈值判断
 ├── docs/adr/                # 架构决策记录（ADR-0001 起）
+├── docs/openapi/            # 入库的契约产物：admin.json / query.json / sse.json
 ├── scripts/demo_query.py    # 登录 → 建会话 → 一轮 SSE 的端到端 Demo
 ├── deploy/docker-compose.yml# PostgreSQL 16 + Redis 7（带 healthcheck）
 ├── backend/
@@ -46,11 +47,15 @@ smart-query/
 │   │   ├── sqlguard/        # 统一 IR、PG/Doris 解析回写、行过滤/脱敏与唯一执行入口
 │   │   ├── admin/           # admin-svc：main.py + api/v1/{auth,rbac,datasources,semantic}.py
 │   │   └── query/           # query-svc：sessions + orchestrator/AgentScope + semantic_tools + formatting + charting + sse + mock
+│   ├── scripts/             # dump_openapi.py（导出 docs/openapi/*.json）
 │   └── tests/               # pytest-asyncio + httpx AsyncClient + 增量 SSE ASGI transport + fixtures/（YAML/CSV 样例）
-└── frontend/                # Vue 3 + TS + Vite + Pinia + Vue Router（空壳）
+└── frontend/                # Vue 3 + TS + Vite + Pinia + Vue Router
+    ├── scripts/             # gen-contracts.mjs（sse.json / permissions.py → 生成常量）
     └── src/
-        ├── api/             # client.ts（统一信封解析）、auth.ts（契约类型）
+        ├── api/             # client.ts、auth.ts、query.ts、sse.ts；generated/ 由 npm run gen:api 生成（不入库）
         ├── stores/          # auth.ts、permission.ts（Set<string> + has(code)）
+        ├── composables/     # useTurnStream.ts（SSE 状态机）
+        ├── components/      # 表格、SQL、错误面板、自绘 SVG bar/line/pie
         ├── router/ views/ assets/
 ```
 
@@ -81,7 +86,7 @@ cd frontend && npm run dev           # http://127.0.0.1:5173（/api/v1/* 已代�
 # 登录：tenant_code 可省略（默认 default），只在登录时解析一次并写入 token
 curl -s http://127.0.0.1:8001/api/v1/admin/auth/login \
   -H 'Content-Type: application/json' \
-  -d '{"email":"admin@smq.io","password":"ChangeMe123!"}'
+  -d '{"username":"admin@smq.io","password":"ChangeMe123!"}'
 # -> {"access_token":"...","refresh_token":"...","token_type":"bearer","expires_in":1800,
 #     "user":{"id":"...","username":"admin@smq.io","display_name":"Super Admin"},
 #     "tenant":{"id":"...","code":"default"}}
@@ -373,7 +378,7 @@ try {
 
 ### 6.8 SSE
 
-M0/M1 固定了命名常量（`app/core/contracts.py`），M2 在此基础上落地完整事件序（`accepted / intent / semantic_hits / sql_draft / sql_checked / rows_preview / chart_spec / done|error|clarify`，外加无 `seq` 的 `ping` 心跳），详见 §8.9。所有 `error` 事件的 `data` 复用统一错误信封：
+M0/M1 固定了命名常量（`app/core/contracts.py`），M2 在此基础上落地完整事件序（`accepted / intent / semantic_hits / sql_draft / sql_checked / rows_preview / chart_spec / done|error|clarify`，外加无 `seq` 的 `ping` 心跳），详见 §8.9。M3 第四块把同一份契约落成 `docs/openapi/sse.json`（有序事件名、终态集合、`ping` 无 data、`seq` 从 0 单调 + `turn_id`、断连语义、各事件必填字段），`tests/test_sse_contract_artifact.py` 断言它与 `contracts.py`、payload 构造器一致；前端事件名由该 JSON 生成，不在页面里散落字符串。所有 `error` 事件的 `data` 复用统一错误信封：
 
 ```
 event: error
@@ -742,13 +747,34 @@ make export-down
 - **MinIO 未能启动（发布阻塞项）**：本环境拉取 `minio/minio` 与 `minio/mc`（Docker Hub 及 Quay）均返回 `requested access to the resource is denied`（官方镜像需登录/已限制匿名拉取）。上述实测改用 **moto S3 兼容服务**（`python -m moto.server -p 9000`，仅验证用、不加入依赖）完成 put/head/get/presign 的真实 S3 API 路径；`deploy/docker-compose.export.yml` 中的 MinIO 服务与 `minio-init` 建桶逻辑**未在本环境验证**。放行前必须：可匿名/已授权拉取 MinIO 镜像 → `make export-up` → 用真实 MinIO 重跑同一导出并检查 `:9001` 控制台与 presigned 下载。
 - 已知限制：分页依赖 turn SQL 自身的 `ORDER BY`（跨页无一致性快照，导出期间数据变化可能出现重复/缺失）；问数 SQL 未落库，导出必须由客户端回传 `sql_text`；`page_size` 上限 5000（安全层硬上限）而非规格的 50k；Temporal 2 MB 载荷限制；空结果无表头；不审计每页（只在任务创建/完成/失败写审计）。
 
+### 8.14 前端问答页与契约产物（M3 第四块）
+
+- **OpenAPI 入库**：`make openapi`（`backend/scripts/dump_openapi.py`）从 `app.openapi()` 导出 `docs/openapi/admin.json` 与 `query.json`，序列化固定为排序键 + 2 空格缩进，可重复执行。`tests/test_openapi_artifacts.py` 断言仓库 JSON 与当前 app 逐字节一致 —— 改路由/字段/错误信封却忘记导出时红。前端类型 **不入库**：`npm run gen:api` 用 openapi-typescript 生成到 `frontend/src/api/generated/`（已 gitignore），`typecheck`/`lint`/`build`/`test` 前自动执行。
+- **SSE 契约**：`docs/openapi/sse.json` 是事件名/顺序/终态/心跳/必填字段的唯一可读来源；`npm run gen:api` 同时生成 `SSE_EVENTS`、`SSE_EVENT_ORDER`、`SSE_TERMINAL_EVENTS`、`SSE_REQUIRED_FIELDS` 与 26 个权限码常量。
+- **`/query` 页面**：`fetch` + `ReadableStream` 手写解析（不用 EventSource，因为要 POST + `Authorization`）。逐帧校验 `seq` 从 0 递增且 `turn_id` 与首帧一致；乱序/重复/缺字段就地显示协议错误并把该轮标红、立即关流。`ping` 只刷新活跃时间，超过 3 个心跳周期（45 s）提示“可能已断线”。`done|error|clarify` 后立即停止读取；`clarify` 将选项回填下一轮输入；`sql_checked` 展示改写 SQL 与 `applied_policies`；`rows_preview` 最多渲染 200 行，NULL 灰色占位、Decimal 保持字符串；`chart_spec` 用自绘 SVG（bar/line/pie），其余回退表格。取消/卸载调用 `AbortController.abort()`，不自动重放断连轮次。
+- **RBAC**：路由守卫要求 `query:run`，历史按钮要求 `session:read:self`；权限码来自后端 `app/core/permissions.py` 的 26 个码（生成 + 单测断言，无硬编码新码）。页面挂载重新拉取 `/auth/me/permissions`，`perm_fingerprint` 变化时提示并刷新。
+- **本地跑通（fake LLM）**：
+
+```bash
+cd smart-query
+make compose-up && make migrate
+# 终端 1：控制面；终端 2：数据面，用 mock 生成器，无需模型网关
+make dev-admin
+SMQ_TURN_GENERATOR=mock make dev-query
+# 终端 3：
+cd frontend && npm run dev    # 打开 http://127.0.0.1:5173/login，用 bootstrap 管理员登录后进入“问数”
+```
+
+登录后 `/query` 会自动建会话并可用 `POST /api/v1/query/sessions/{id}/turns` 的完整事件流；也可用 `scripts/demo_query.py --question '最近7天订单量'` 逐帧核对 SSE 输出。截图未入库，按上述步骤可复现同一页面。
+
+
 ## 9. 测试
 
 ```bash
 make test
 ```
 
-- `pytest` + `pytest-asyncio` + `httpx.AsyncClient` + `asgi-lifespan`，真实走 ASGI 与 PostgreSQL/Redis；当前共 **377 passed, 9 skipped**（含导出 13 条、`/healthz.outbox` 4 条）。
+- `pytest` + `pytest-asyncio` + `httpx.AsyncClient` + `asgi-lifespan`，真实走 ASGI 与 PostgreSQL/Redis；当前共 **406 passed, 9 skipped**（含导出 13 条、`/healthz.outbox` 4 条、OpenAPI 漂移 4 条、SSE 契约 13 条）。
 - `pytest -n 4`（pytest-xdist）可用：每个 worker 使用独立测试库 `smq_test_gwN` 与 Redis 逻辑 DB（从配置的 15 向下分配），互不 DROP/flush 干扰；本块连跑 3 次均为 `377 passed, 9 skipped`（xdist 每 worker 独立库/Redis DB）。
 - 会话开始时 DROP/CREATE 独立测试库 `smq_test`，执行 `alembic upgrade head`，并 flush Redis DB 15 —— 可重复运行。`tests/test_migration_0004.py` 另建临时库，在 0003 上灌入旧权限/角色/用户数据后升级到 head，断言旧授权直接映射为新码、无重复 link、孤立码被删。
 - 验证环境：Podman（`postgres:16-alpine`、`redis:7`），与 compose 文件、`.env.example` 的端口/账号一致。
@@ -787,6 +813,8 @@ make test
   - M3 看门狗/canary：连续 receive 错误与 canary 静默分别打 `receive_error`/`silent` 标签并各自重建；canary 超时触发静默重建且重建后不连环重建；canary 到达或发送端失联均不误判；消费者在 dedupe 与业务 handler 之前丢弃 canary（不占去重键、不 ack 失败重投）；心跳按 topic 各发一条、单 topic 发送失败不影响其余 topic。
   - 结果格式化与图表（13 条）：250 行结果截断为 200 行且 `row_count=250`/`truncated=true`、执行器截断标记、Decimal 保留标度字符串（`"123.4500"`/`"100"`）、naive 时间补 UTC、带偏移时间保留偏移、NULL 保持 `null`；单维度+单度量 `bar`、时间维度 `line`、双维度 `table`、占比且 ≤8 类 `pie`、>8 类不用 `pie`；LLM 建议在 `table` 规则下被采纳、非法建议回退 `table` 且 `reason` 含拒绝原因、非 `table` 规则忽略建议。
   - 容量与闸门（3 条）：池设为 1 并占满后请求 `503 SMQ-SYS-001`（`retryable`）；同一 model 两个并发导入一个成功、一个 `409 SMQ-SEM-002`（带 `model_id`）；占满唯一全局槽后另一 model 导入 `429 SMQ-SYS-002`。`/healthz.database_pool` 断言大小/借出/等待/利用率字段与 `capacity = size + max_overflow`。
+  - 契约产物（4 条）：`docs/openapi/{admin,query}.json` 与当前 app 逐字节一致、导出可重复；`docs/openapi/sse.json` 的事件顺序/终态/心跳/envelope 与 `app/core/contracts.py` 一致，各事件必填字段覆盖 payload 构造器的必需键，且 schema 注册表与常量同名同序。
+  - 前端（`npm test`，19 条）：权限码生成物与后端 26 个码完全一致且 UI 不引用未知码；SSE 生成常量与 `sse.json` 一致、事件名不在源码内联；SSE 解析跨分片/CRLF/尾帧；bar/line/pie 的 0 行、单点、极值（1 vs 1e6，含负数）、40+ 字符标签截断边界。
 - 依赖 compose 中的 PostgreSQL（5433）与 Redis（6380）；默认使用测试库 `smq_test` 与 Redis DB 15，可用 `SMQ_TEST_DATABASE_URL` / `SMQ_TEST_REDIS_URL` 覆盖（会话开始会 DROP/CREATE 测试库，切勿指向真实库）。
 
 ## 10. 事件总线（RocketMQ 5.x，M3 第一块）
@@ -823,8 +851,11 @@ make mq-down
 ## 12. lint / 类型检查
 
 ```bash
-make lint        # ruff check + ruff format --check + eslint + prettier
+make lint        # ruff check + ruff format --check + eslint + prettier（前端先生成契约常量）
 make typecheck   # mypy(strict, app/tests/alembic env) + vue-tsc --noEmit
+make openapi     # 重新导出 docs/openapi/{admin,query}.json（契约漂移测试会校验）
+make gen-api     # docs/openapi/*.json + permissions.py → 前端类型/常量（generated/ 不入库）
+cd frontend && npm test   # Vitest：图表边界态、权限码、SSE 生成物与解析
 ```
 
 ## 13. 契约确认点 / 已知限制

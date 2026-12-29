@@ -24,8 +24,8 @@ from app.mq.events import (
 )
 
 __all__ = [
-    "EVENT_VERSION",
     "AGENT_ACTIVATED",
+    "EVENT_VERSION",
     "RELEASE_ACTIVATED",
     "SEMANTIC_CHANGED",
     "enqueue",
