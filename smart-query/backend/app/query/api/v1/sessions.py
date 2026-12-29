@@ -179,6 +179,7 @@ async def create_turn(
         heartbeat_seconds=settings.sse_heartbeat_seconds,
         turn_timeout_seconds=settings.sse_turn_timeout_seconds,
         terminal_audit_seconds=settings.sse_terminal_audit_seconds,
+        event_publisher=getattr(request.app.state, "business_event_publisher", None),
     )
     return StreamingResponse(
         stream.stream(),
