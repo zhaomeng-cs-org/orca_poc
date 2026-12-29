@@ -184,3 +184,52 @@ class QuotaUsage(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
     cost_used: Mapped[Decimal] = mapped_column(
         Numeric(18, 6), nullable=False, server_default=text("0")
     )
+
+
+class ExportTask(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
+    """One CSV export of a turn's guarded SQL (progress + object location).
+
+    ``status`` walks ``pending -> running -> succeeded|failed``. Rows are only
+    written by the service/activities; the workflow itself never touches the DB.
+    ``pages_done``/``bytes``/``object_key`` are the polling surface behind
+    ``GET /query/exports/{task_id}``.
+    """
+
+    __tablename__ = "dp_export_task"
+    __table_args__ = (
+        Index("ix_dp_export_task_tenant_created", "tenant_id", "created_at"),
+        Index("ix_dp_export_task_status_updated", "status", "updated_at"),
+        CheckConstraint(
+            "status IN ('pending', 'running', 'succeeded', 'failed')",
+            name="ck_dp_export_task_status",
+        ),
+        CheckConstraint("format IN ('csv')", name="ck_dp_export_task_format"),
+    )
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("cp_user.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    session_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("dp_query_session.id", ondelete="SET NULL"), nullable=True
+    )
+    turn_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("dp_query_turn.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    release_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("cp_release.release_id", ondelete="SET NULL"), nullable=True
+    )
+    status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="pending")
+    format: Mapped[str] = mapped_column(String(8), nullable=False, server_default="csv")
+    page_size: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1000"))
+    sql_text: Mapped[str] = mapped_column(Text, nullable=False)
+    # Hash of the guarded/re-rendered SQL at task creation. A retry must not
+    # silently export a different statement than the one that was approved.
+    sql_ir_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    dialect: Mapped[str] = mapped_column(String(32), nullable=False, server_default="pg")
+    pages_total: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    pages_done: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    bytes: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("0"))
+    object_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    temporal_workflow_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
