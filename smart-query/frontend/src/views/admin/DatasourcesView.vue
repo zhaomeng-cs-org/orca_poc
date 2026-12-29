@@ -426,7 +426,8 @@ onMounted(load)
             placeholder="env:SMQ_DATASOURCE_MAIN"
           />
           <small
-            >只接受 secret 引用，不接收明文密码。{{ editing ? '留空保持当前引用。' : '' }}</small
+            >填引用（如 env:VAR 或 k8s-file:/path），不是密码本身；只接受 secret
+            引用，不接收明文密码。{{ editing ? '留空保持当前引用。' : '' }}</small
           >
         </label>
         <label class="wide">
