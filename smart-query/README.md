@@ -167,6 +167,7 @@ curl -s http://127.0.0.1:8001/api/v1/admin/auth/me/permissions \
 - 除 `cp_tenant` 外**所有表都带 `tenant_id`**（FK → `cp_tenant.id`，ON DELETE CASCADE，带索引）。
 - 主键统一 UUID（应用侧 `uuid4`），`created_at` / `updated_at` 均有 `server_default now()`；关联表 `cp_user_role` / `cp_role_permission` 单独建表。
 - 命名约定统一（`pk_/fk_/uq_/ix_`），保证 autogenerate 无噪声；`alembic check` 输出 `No new upgrade operations detected.`
+- **迁移编号过渡期规则**：已合并的 M0/M1 迁移沿用 `000N` 顺序号（历史不改），M1 合并后新增迁移统一用 `YYYYMMDDHHMM` 日期号并按 `down_revision` 串链；当前链 `0008 → 0009 → 202612291100 → 202612291200` 正是该过渡规则的体现，混用顺序号与日期号属预期，不是编号失误。
 - `cp_release` 是**不可变快照**：`release_id`（UUID, unique）是对外唯一句柄，`snapshot` JSONB 冻结发布内容，`snapshot_hash` 是规范化 JSON 的 SHA-256；发布后行不再变更，重新发布产生新的租户内单调版本。`cp_release_activation` 记录 target 级生效关系，`(tenant_id,target_type,target_key) WHERE is_current` 部分唯一索引保证每 target 仅一个当前版本；回滚只写 activation，不改 release 状态。
 - `release_id`、`sql_hash`、`dp_quota_usage(tenant_id, policy_id, period_start)` 等均建了唯一索引。
 
