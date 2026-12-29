@@ -1,4 +1,8 @@
-"""0009: query-turn clarification column and history index are replayable."""
+"""202612291100: query-turn clarification column and history index are replayable.
+
+The M2 session migration was renumbered from the branch-local ``0009`` to
+``202612291100`` so it descends from M1's ``0009_agent_active_unique``.
+"""
 
 from __future__ import annotations
 
@@ -14,11 +18,12 @@ from sqlalchemy.engine import make_url
 
 from tests.conftest import ADMIN_DSN, BACKEND_DIR, TEST_DB_NAME, TEST_DB_URL
 
-MIGRATION_DB_NAME = f"{TEST_DB_NAME}_mig0009"
+MIGRATION_DB_NAME = f"{TEST_DB_NAME}_mig202612291100"
 _migration_url = make_url(TEST_DB_URL).set(database=MIGRATION_DB_NAME)
 MIGRATION_DB_URL = _migration_url.render_as_string(hide_password=False)
 MIGRATION_DSN = MIGRATION_DB_URL.replace("postgresql+asyncpg://", "postgresql://", 1)
 
+PREVIOUS_REVISION = "0009"
 INDEX_NAME = "ix_dp_query_turn_tenant_id_created_at"
 
 
@@ -75,10 +80,10 @@ async def _schema() -> tuple[set[str], set[str]]:
 
 
 @pytest.fixture(scope="module")
-def migrated_0009_database() -> Iterator[str]:
+def migrated_clarification_database() -> Iterator[str]:
     asyncio.run(_recreate_database())
     try:
-        _run_alembic("upgrade", "0008")
+        _run_alembic("upgrade", PREVIOUS_REVISION)
         columns, indexes = asyncio.run(_schema())
         assert "clarification" not in columns
         assert INDEX_NAME not in indexes
@@ -89,18 +94,18 @@ def migrated_0009_database() -> Iterator[str]:
         asyncio.run(_drop_database())
 
 
-def test_0009_adds_clarification_and_index(migrated_0009_database: str) -> None:
-    del migrated_0009_database
+def test_clarification_adds_column_and_index(migrated_clarification_database: str) -> None:
+    del migrated_clarification_database
     columns, indexes = asyncio.run(_schema())
     assert "clarification" in columns
     assert INDEX_NAME in indexes
 
 
-def test_0009_downgrade_and_reupgrade() -> None:
+def test_clarification_downgrade_and_reupgrade() -> None:
     asyncio.run(_recreate_database())
     try:
         _run_alembic("upgrade", "head")
-        _run_alembic("downgrade", "0008")
+        _run_alembic("downgrade", PREVIOUS_REVISION)
         columns, indexes = asyncio.run(_schema())
         assert "clarification" not in columns
         assert INDEX_NAME not in indexes
