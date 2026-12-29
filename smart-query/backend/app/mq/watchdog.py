@@ -7,20 +7,26 @@ themselves; rebuilding the client does. Pull mode makes the rebuild cheap and
 deterministic because consumption state lives in broker offsets, not in a
 long-lived push stream.
 
-Triggers for a rebuild:
+Triggers for a rebuild, with separate labels because their causes differ:
 
-* ``receive_error_threshold`` consecutive ``receive_batch`` failures (fast
-  path for a proxy restart), or
-* no message consumed for ``idle_threshold_seconds`` **and** the injected
-  backlog probe reports ``>= backlog_threshold`` pending messages (slow path
-  for silent stalls, e.g. a lost assignment while the proxy still answers).
+* **receive_error** — ``receive_error_threshold`` consecutive ``receive_batch``
+  failures (fast path for a proxy restart). Same instance never self-heals;
+  hint: check network/proxy.
+* **silent** — the connection answers but nothing arrives:
+  * no canary received for ``canary_timeout_seconds`` while canaries are still
+    being sent (primary: subscription/routing silently broken), or
+  * no message consumed for ``idle_threshold_seconds`` **and** the injected
+    backlog probe reports ``>= backlog_threshold`` pending messages
+    (supplementary: needs broker admin access and is not always configured).
 
 After ``max_rebuild_failures`` consecutive rebuild failures the watchdog marks
 itself fatal and invokes ``on_fatal`` (default: ``SystemExit(1)``) so the
-container exits and the orchestrator restarts it. Every stall/rebuild/failure
-is logged at ERROR and counted; counts are exposed via ``snapshot()`` and are
-intended to feed Prometheus (``mq_consumer_rebuild_total`` etc.) and
-``/healthz`` (``liveness_ok`` is false while stalled or fatal).
+container exits and the orchestrator restarts it. Stalls are counted per
+reason (``mq_consumer_stalled_total{reason=...}`` /
+``mq_consumer_rebuild_total{reason=...}``) and logged as
+``mq.watchdog.stall_receive_error`` / ``mq.watchdog.stall_silent`` with the
+different hints; ``/healthz`` exposes ``stall_reason`` and ``liveness_ok`` is
+false while stalled or fatal.
 """
 
 from __future__ import annotations
@@ -32,6 +38,8 @@ from dataclasses import dataclass
 from typing import Any
 
 import structlog
+
+from app.mq.canary import CanaryTracker
 
 logger = structlog.get_logger(__name__)
 
@@ -69,6 +77,7 @@ class WatchdogConfig:
     receive_error_threshold: int = 3
     max_rebuild_failures: int = 3
     backlog_threshold: int = 1
+    canary_timeout_seconds: float = 180.0
 
 
 class ConsumerWatchdog:
@@ -80,6 +89,7 @@ class ConsumerWatchdog:
         *,
         config: WatchdogConfig | None = None,
         backlog_probe: Callable[[], int] | None = None,
+        canary_tracker: CanaryTracker | None = None,
         counters: MetricsCounters | None = None,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
@@ -88,6 +98,7 @@ class ConsumerWatchdog:
         self._factory = consumer_factory
         self._config = config or WatchdogConfig()
         self._backlog_probe = backlog_probe
+        self._canary_tracker = canary_tracker
         self._counters = counters or MetricsCounters()
         self._clock = clock
         self._wall_clock = wall_clock
@@ -104,6 +115,8 @@ class ConsumerWatchdog:
         self._backlog = 0
         self._backlog_error: str | None = None
         self._stalled = False
+        self._stall_reason: str | None = None
+        self._last_stall_reason: str | None = None
         self._fatal = False
         self._lock = threading.Lock()
 
@@ -125,6 +138,10 @@ class ConsumerWatchdog:
     @property
     def counters(self) -> MetricsCounters:
         return self._counters
+
+    @property
+    def canary_tracker(self) -> CanaryTracker | None:
+        return self._canary_tracker
 
     @property
     def fatal(self) -> bool:
@@ -201,6 +218,10 @@ class ConsumerWatchdog:
 
     def _evaluate(self) -> None:
         backlog = self._read_backlog()
+        stalled_by_canary = self._canary_tracker is not None and self._canary_tracker.is_stalled(
+            self._config.canary_timeout_seconds
+        )
+        canary = self._canary_snapshot()
         with self._lock:
             idle_seconds = max(0.0, self._clock() - self._last_consume_at)
             errors = self._consecutive_receive_errors
@@ -211,25 +232,66 @@ class ConsumerWatchdog:
                 and idle_seconds >= self._config.idle_threshold_seconds
                 and backlog >= self._config.backlog_threshold
             )
-            self._stalled = stalled_by_error or stalled_by_idle
-        if self._stalled:
-            self._counters.inc("mq_consumer_stalled_total")
-            self._rebuild(idle_seconds=idle_seconds, backlog=backlog, errors=errors)
+            if stalled_by_error:
+                reason: str | None = "receive_error"
+            elif stalled_by_idle or stalled_by_canary:
+                reason = "silent"
+            else:
+                reason = None
+            self._stalled = reason is not None
+            self._stall_reason = reason
+            if reason is not None:
+                self._last_stall_reason = reason
+        if reason is not None:
+            self._counters.inc("mq_consumer_stalled_total", reason=reason)
+            self._rebuild(
+                reason=reason,
+                idle_seconds=idle_seconds,
+                backlog=backlog,
+                errors=errors,
+                canary=canary,
+            )
 
-    def _rebuild(self, *, idle_seconds: float, backlog: int, errors: int) -> None:
-        self._counters.inc("mq_consumer_rebuild_total")
-        logger.error(
-            "mq.watchdog.stalled",
-            idle_seconds=round(idle_seconds, 1),
-            backlog=backlog,
-            consecutive_errors=errors,
-        )
+    def _canary_snapshot(self) -> dict[str, Any] | None:
+        if self._canary_tracker is None:
+            return None
+        return self._canary_tracker.snapshot(self._config.canary_timeout_seconds)
+
+    def _rebuild(
+        self,
+        *,
+        reason: str,
+        idle_seconds: float,
+        backlog: int,
+        errors: int,
+        canary: dict[str, Any] | None,
+    ) -> None:
+        self._counters.inc("mq_consumer_rebuild_total", reason=reason)
+        if reason == "receive_error":
+            logger.error(
+                "mq.watchdog.stall_receive_error",
+                hint="check network/proxy",
+                consecutive_errors=errors,
+                threshold=self._config.receive_error_threshold,
+                idle_seconds=round(idle_seconds, 1),
+                backlog=backlog,
+            )
+        else:
+            logger.error(
+                "mq.watchdog.stall_silent",
+                hint="check subscription/routing",
+                idle_seconds=round(idle_seconds, 1),
+                backlog=backlog,
+                canary=canary,
+            )
         self._close_consumer()
         try:
             self._consumer = self._factory()
         except Exception as exc:
             self._fail_rebuild(exc)
             return
+        if self._canary_tracker is not None:
+            self._canary_tracker.mark_rebuild()
         with self._lock:
             self._rebuilds += 1
             self._consecutive_rebuild_failures = 0
@@ -237,7 +299,8 @@ class ConsumerWatchdog:
             self._last_consume_at = self._clock()
             self._last_consume_wall = self._wall_clock()
             self._stalled = False
-        logger.info("mq.watchdog.rebuilt", rebuilds=self._rebuilds)
+            self._stall_reason = None
+        logger.info("mq.watchdog.rebuilt", rebuilds=self._rebuilds, reason=reason)
 
     def _fail_rebuild(self, exc: Exception) -> None:
         with self._lock:
@@ -288,11 +351,15 @@ class ConsumerWatchdog:
                 "backlog": self._backlog,
                 "backlog_probe_enabled": self._backlog_probe is not None,
                 "backlog_error": self._backlog_error,
+                "canary_enabled": self._canary_tracker is not None,
+                "canary": self._canary_snapshot(),
                 "messages_consumed": self._received,
                 "consecutive_receive_errors": self._consecutive_receive_errors,
                 "rebuilds": self._rebuilds,
                 "rebuild_failures": self._rebuild_failures,
                 "stalled": self._stalled,
+                "stall_reason": self._stall_reason,
+                "last_stall_reason": self._last_stall_reason,
                 "fatal": self._fatal,
                 "counters": self._counters.snapshot(),
             }

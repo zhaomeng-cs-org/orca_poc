@@ -123,6 +123,11 @@ class Settings(BaseSettings):
     mq_watchdog_poll_seconds: float = 5.0
     mq_watchdog_error_threshold: int = 3
     mq_watchdog_max_rebuild_failures: int = 3
+    # Canary heartbeat: one event_type=canary message per consumed topic every
+    # interval; no canary for `timeout` means a silent (routing) stall. This is
+    # SDK-only and always available (unlike the mqadmin backlog probe).
+    mq_canary_interval_seconds: float = 60.0
+    mq_canary_timeout_seconds: float = 180.0
 
     # -- bootstrap seed --------------------------------------------------
     bootstrap_tenant_code: str = "default"

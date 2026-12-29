@@ -20,6 +20,7 @@ commit (see ``pyproject.toml`` extra ``mq``). Imports of the SDK happen lazily
 so the API service keeps starting without the extra installed.
 """
 
+from app.mq.canary import CANARY_EVENT_TYPE, CanaryConfig, CanaryHeartbeat, CanaryTracker
 from app.mq.config import MqClientConfig
 from app.mq.consumer import IdempotentHandler, PullEventConsumer, PushEventConsumer
 from app.mq.dedup import RedisDedupStore
@@ -28,6 +29,10 @@ from app.mq.producer import RocketMqProducer
 from app.mq.watchdog import ConsumerWatchdog, MetricsCounters, WatchdogConfig
 
 __all__ = [
+    "CANARY_EVENT_TYPE",
+    "CanaryConfig",
+    "CanaryHeartbeat",
+    "CanaryTracker",
     "ConsumerWatchdog",
     "EventEnvelope",
     "IdempotentHandler",

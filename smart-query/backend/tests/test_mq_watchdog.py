@@ -6,10 +6,11 @@ from typing import Any
 
 import pytest
 from app.core.config import Settings
+from app.mq.canary import CANARY_EVENT_TYPE, CanaryTracker
 from app.mq.config import MqClientConfig
 from app.mq.consumer import PullEventConsumer
 from app.mq.envelope import EventEnvelope
-from app.mq.runtime import build_consumer_watchdog
+from app.mq.runtime import build_canary_heartbeat, build_consumer_watchdog
 from app.mq.watchdog import ConsumerWatchdog, MetricsCounters, WatchdogConfig
 
 
@@ -101,7 +102,9 @@ def test_idle_with_backlog_triggers_rebuild() -> None:
     assert created[0].closed is True
     snapshot = watchdog.snapshot()
     assert snapshot["rebuilds"] == 1
-    assert snapshot["counters"]["mq_consumer_rebuild_total"] == 1
+    assert snapshot["stall_reason"] is None  # cleared by the successful rebuild
+    assert snapshot["last_stall_reason"] == "silent"
+    assert snapshot["counters"]['mq_consumer_rebuild_total{reason="silent"}'] == 1
 
 
 def test_consecutive_receive_errors_trigger_rebuild() -> None:
@@ -128,6 +131,9 @@ def test_consecutive_receive_errors_trigger_rebuild() -> None:
     watchdog.run_once()  # error 2
     watchdog.run_once()  # error 3 -> rebuild
     assert watchdog.snapshot()["rebuilds"] == 1
+    counters = watchdog.snapshot()["counters"]
+    assert counters['mq_consumer_stalled_total{reason="receive_error"}'] == 1
+    assert counters['mq_consumer_rebuild_total{reason="receive_error"}'] == 1
     assert len(created) == 2
     assert watchdog.liveness_ok is True
     assert watchdog.run_once() is True  # new consumer consumes 2
@@ -251,6 +257,33 @@ def test_runtime_builder_enables_backlog_only_when_command_is_set() -> None:
     assert with_probe.snapshot()["backlog_probe_enabled"] is True
 
 
+def test_runtime_builder_wires_canary_tracker_and_heartbeat() -> None:
+    settings = Settings(mq_consumer_topic="smq-events")
+    watchdog = build_consumer_watchdog(settings)
+    assert watchdog is not None
+    tracker = watchdog.canary_tracker
+    assert tracker is not None
+    assert watchdog.snapshot()["canary_enabled"] is True
+
+    heartbeat = build_canary_heartbeat(settings, tracker)
+    assert heartbeat is not None
+    assert heartbeat.topics == ("smq-events",)
+
+    disabled = build_consumer_watchdog(
+        Settings(mq_consumer_topic="smq-events", mq_canary_interval_seconds=0)
+    )
+    assert disabled is not None
+    assert disabled.canary_tracker is None
+    assert disabled.snapshot()["canary_enabled"] is False
+    assert (
+        build_canary_heartbeat(
+            Settings(mq_consumer_topic="smq-events", mq_canary_interval_seconds=0),
+            CanaryTracker(),
+        )
+        is None
+    )
+
+
 def test_backlog_probe_failure_is_visible_and_does_not_rebuild() -> None:
     clock = FakeClock()
     created: list[FakeConsumer] = []
@@ -282,9 +315,12 @@ def test_backlog_probe_failure_is_visible_and_does_not_rebuild() -> None:
 
 
 class FakeSdkMessage:
-    def __init__(self, event_id: str, should_fail: bool = False) -> None:
+    def __init__(self, event_id: str, should_fail: bool = False, event_type: str = "e") -> None:
         self._envelope = EventEnvelope.create(
-            event_id=event_id, tenant_id="t", event_type="e", payload={"fail": should_fail}
+            event_id=event_id,
+            tenant_id="t",
+            event_type=event_type,
+            payload={"fail": should_fail},
         )
         self.body = self._envelope.body_bytes()
         self.message_id = f"mid-{event_id}"
@@ -351,3 +387,143 @@ def test_pull_consumer_rejects_too_small_invisible_time() -> None:
             consumer=FakeSdkConsumer([]),
             invisible_seconds=5,
         )
+
+
+class FakeDedup:
+    def __init__(self) -> None:
+        self.claimed: list[str] = []
+
+    def claim(self, event_id: str) -> bool:
+        self.claimed.append(event_id)
+        return True
+
+    def release(self, event_id: str) -> None:
+        self.claimed.remove(event_id)
+
+
+def test_pull_consumer_drops_canary_before_dedupe_and_handler() -> None:
+    sdk = FakeSdkConsumer(
+        [FakeSdkMessage("canary-1", event_type=CANARY_EVENT_TYPE), FakeSdkMessage("business-1")]
+    )
+    dedup: Any = FakeDedup()
+    handled: list[str] = []
+    canaries: list[str] = []
+
+    consumer = PullEventConsumer(
+        MqClientConfig(),
+        "group",
+        "topic",
+        lambda envelope: handled.append(envelope.event_id),
+        dedup=dedup,
+        on_canary=lambda envelope: canaries.append(envelope.event_id),
+        consumer=sdk,
+        settings_wait_seconds=0,
+    )
+    consumer.start()
+    assert consumer.receive_batch() == 2
+
+    assert canaries == ["canary-1"]
+    assert handled == ["business-1"]
+    # The canary is whitelisted out of dedupe; only the business event claims.
+    assert dedup.claimed == ["business-1"]
+    assert sdk.acked == ["mid-canary-1", "mid-business-1"]
+
+
+def test_canary_silence_marks_silent_stall_and_rebuilds_once() -> None:
+    clock = FakeClock()
+    created: list[FakeConsumer] = []
+
+    def factory() -> FakeConsumer:
+        consumer = FakeConsumer(f"c{len(created)}")
+        created.append(consumer)
+        return consumer
+
+    tracker = CanaryTracker(clock=clock)
+    watchdog = ConsumerWatchdog(
+        factory,
+        config=_config(canary_timeout_seconds=180),
+        clock=clock,
+        wall_clock=clock,
+        backlog_probe=None,
+        canary_tracker=tracker,
+    )
+    watchdog.start()
+
+    # Heartbeat keeps sending every minute but the consumer never sees one.
+    for _ in range(4):
+        tracker.mark_sent(None)
+        clock.advance(60)
+    watchdog.run_once()
+
+    snapshot = watchdog.snapshot()
+    assert len(created) == 2
+    assert snapshot["rebuilds"] == 1
+    assert snapshot["stall_reason"] is None  # cleared by the rebuild
+    assert snapshot["last_stall_reason"] == "silent"
+    assert snapshot["canary_enabled"] is True
+    assert snapshot["canary"] is not None
+    assert snapshot["counters"]['mq_consumer_stalled_total{reason="silent"}'] == 1
+    assert snapshot["counters"]['mq_consumer_rebuild_total{reason="silent"}'] == 1
+
+    # The rebuild restarts the silence window: no immediate rebuild storm.
+    tracker.mark_sent(None)
+    watchdog.run_once()
+    assert watchdog.snapshot()["rebuilds"] == 1
+
+
+def test_canary_receipt_prevents_silent_stall() -> None:
+    clock = FakeClock()
+    created: list[FakeConsumer] = []
+
+    def factory() -> FakeConsumer:
+        consumer = FakeConsumer(f"c{len(created)}")
+        created.append(consumer)
+        return consumer
+
+    tracker = CanaryTracker(clock=clock)
+    watchdog = ConsumerWatchdog(
+        factory,
+        config=_config(canary_timeout_seconds=180),
+        clock=clock,
+        wall_clock=clock,
+        canary_tracker=tracker,
+    )
+    watchdog.start()
+
+    for _ in range(4):
+        tracker.mark_sent(None)
+        clock.advance(30)
+        tracker.mark_received()
+        clock.advance(30)
+    tracker.mark_sent(None)
+    clock.advance(10)
+    watchdog.run_once()
+
+    assert len(created) == 1
+    assert watchdog.liveness_ok is True
+
+
+def test_stale_canary_sender_does_not_trigger_a_rebuild() -> None:
+    clock = FakeClock()
+    created: list[FakeConsumer] = []
+
+    def factory() -> FakeConsumer:
+        consumer = FakeConsumer(f"c{len(created)}")
+        created.append(consumer)
+        return consumer
+
+    tracker = CanaryTracker(clock=clock)
+    watchdog = ConsumerWatchdog(
+        factory,
+        config=_config(canary_timeout_seconds=180),
+        clock=clock,
+        wall_clock=clock,
+        canary_tracker=tracker,
+    )
+    watchdog.start()
+    tracker.mark_sent(None)
+    clock.advance(600)  # sender sent once then died; canaries prove nothing
+
+    watchdog.run_once()
+    assert len(created) == 1
+    assert watchdog.snapshot()["canary"]["sender_stalled"] is True

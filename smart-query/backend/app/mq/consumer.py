@@ -10,10 +10,12 @@ client instance stops receiving settings (40015/50001), while rebuilding a
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from typing import Any
 
 import structlog
 
+from app.mq.canary import CANARY_EVENT_TYPE
 from app.mq.config import MqClientConfig
 from app.mq.dedup import RedisDedupStore
 from app.mq.envelope import EventEnvelope, InvalidEnvelopeError
@@ -27,15 +29,23 @@ class IdempotentHandler:
     Return ``ConsumeResult.SUCCESS`` when the event is processed **or** is a
     duplicate; return ``ConsumeResult.FAILURE`` when processing raised, so the
     broker retries (and eventually dead-letters) the message.
+
+    Canary events (``event_type=canary``) are transport probes: they are
+    acked, reported to ``on_canary`` and dropped **before** dedupe and before
+    the business handler. They must not consume a dedupe key (that would add a
+    24 h Redis key per minute) and must never reach ``dp_audit_query_log``.
     """
 
     def __init__(
         self,
         handler: Any,
         dedup: RedisDedupStore | None = None,
+        *,
+        on_canary: Callable[[EventEnvelope], None] | None = None,
     ) -> None:
         self._handler = handler
         self._dedup = dedup
+        self._on_canary = on_canary
 
     def handle(self, message: Any) -> bool:
         """Process one SDK message; ``True`` means ack, ``False`` means retry."""
@@ -49,6 +59,16 @@ class IdempotentHandler:
             # Malformed events are not retryable; returning False lets the
             # broker exhaust retries and move the message to the DLQ.
             return False
+
+        if envelope.event_type == CANARY_EVENT_TYPE:
+            if self._on_canary is not None:
+                self._on_canary(envelope)
+            logger.debug(
+                "mq.consume.canary",
+                event_id=envelope.event_id,
+                message_id=getattr(message, "message_id", None),
+            )
+            return True
 
         claimed = True
         if self._dedup is not None:
@@ -86,12 +106,13 @@ class PushEventConsumer:
         handler: Any,
         *,
         dedup: RedisDedupStore | None = None,
+        on_canary: Callable[[EventEnvelope], None] | None = None,
         consumer: Any | None = None,
     ) -> None:
         self._config = config
         self._group = group
         self._topic = topic
-        self._bridge = IdempotentHandler(handler, dedup)
+        self._bridge = IdempotentHandler(handler, dedup, on_canary=on_canary)
         self._consumer = consumer
         self._started = False
 
@@ -171,6 +192,7 @@ class PullEventConsumer:
         handler: Any,
         *,
         dedup: RedisDedupStore | None = None,
+        on_canary: Callable[[EventEnvelope], None] | None = None,
         max_messages: int = 32,
         invisible_seconds: int = 30,
         settings_wait_seconds: float = 5.0,
@@ -181,7 +203,7 @@ class PullEventConsumer:
         self._config = config
         self._group = group
         self._topic = topic
-        self._bridge = IdempotentHandler(handler, dedup)
+        self._bridge = IdempotentHandler(handler, dedup, on_canary=on_canary)
         self._max_messages = max_messages
         self._invisible_seconds = invisible_seconds
         self._settings_wait_seconds = settings_wait_seconds
