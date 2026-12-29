@@ -8,16 +8,29 @@ rows ``sent``.
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.outbox import OutboxEvent
-from app.models.semantic import Release, ReleaseActivation
+from app.models.semantic import AgentConfig, Release, ReleaseActivation
+from app.mq.events import (
+    RELEASE_PUBLISHED,
+    SEMANTIC_CHANGED,
+    assert_outbox_event_type,
+)
 
-RELEASE_PUBLISHED = "cp.release.published"
-SEMANTIC_CHANGED = "cp.semantic.changed"
+__all__ = [
+    "EVENT_VERSION",
+    "RELEASE_PUBLISHED",
+    "SEMANTIC_CHANGED",
+    "enqueue",
+    "enqueue_agent_published",
+    "enqueue_release_published",
+    "enqueue_semantic_changed",
+]
 
 EVENT_VERSION = "1"
 
@@ -36,6 +49,7 @@ async def enqueue(
     Re-enqueuing the same ``event_id`` returns the existing row instead of
     raising a unique violation, so callers can retry a transaction safely.
     """
+    assert_outbox_event_type(event_type)
     if event_id is not None:
         existing = await session.scalar(select(OutboxEvent).where(OutboxEvent.event_id == event_id))
         if existing is not None:
@@ -59,14 +73,26 @@ async def enqueue_release_published(
     release: Release,
     activation: ReleaseActivation,
 ) -> OutboxEvent:
-    """Tier A: a release was published and activated."""
+    """Tier A: a release was published and activated.
+
+    The payload is self-describing (the envelope's ``occurred_at`` also survives
+    in the row's ``created_at``) so a consumer can rebuild the envelope without
+    reading control-plane tables.
+    """
+    occurred_at = datetime.now(UTC)
     return await enqueue(
         session,
         tenant_id=tenant_id,
         event_type=RELEASE_PUBLISHED,
         payload={
             "release_id": str(release.release_id),
+            "tenant_id": str(tenant_id),
             "version": release.version,
+            "occurred_at": occurred_at.isoformat(),
+            "target_summary": {
+                "target_type": activation.target_type,
+                "target_key": activation.target_key,
+            },
             "semantic_version": release.semantic_version,
             "agent_version": release.agent_version,
             "prompt_version": release.prompt_version,
@@ -74,6 +100,39 @@ async def enqueue_release_published(
             "target_type": activation.target_type,
             "target_key": activation.target_key,
             "activation_id": str(activation.id),
+        },
+    )
+
+
+async def enqueue_agent_published(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent: AgentConfig,
+) -> OutboxEvent:
+    """Tier A: an agent config version became active.
+
+    The data plane reloads the same way it does for a release, so this uses the
+    ``cp.release.published`` event type. ``release_id`` is ``None`` because an
+    agent publish is not a snapshot release; consumers key off
+    ``tenant_id``/``version``.
+    """
+    occurred_at = datetime.now(UTC)
+    return await enqueue(
+        session,
+        tenant_id=tenant_id,
+        event_type=RELEASE_PUBLISHED,
+        payload={
+            "release_id": None,
+            "tenant_id": str(tenant_id),
+            "version": agent.version,
+            "occurred_at": occurred_at.isoformat(),
+            "target_summary": {
+                "target_type": "agent",
+                "target_key": agent.name,
+            },
+            "agent_id": str(agent.id),
+            "agent_name": agent.name,
         },
     )
 
@@ -87,13 +146,23 @@ async def enqueue_semantic_changed(
     resource: str,
     resource_id: uuid.UUID | str | None,
     details: dict[str, Any] | None = None,
+    release_id: uuid.UUID | None = None,
 ) -> OutboxEvent:
     """Tier A: the semantic layer changed; consumers should re-read it."""
+    affected: list[str] = []
+    if model_id is not None:
+        affected.append(str(model_id))
+    if resource_id is not None and str(resource_id) not in affected:
+        affected.append(str(resource_id))
     payload: dict[str, Any] = {
         "model_id": str(model_id) if model_id is not None else None,
+        "affected_ids": affected,
+        "release_id": str(release_id) if release_id is not None else None,
         "action": action,
         "resource": resource,
         "resource_id": str(resource_id) if resource_id is not None else None,
+        "tenant_id": str(tenant_id),
+        "occurred_at": datetime.now(UTC).isoformat(),
     }
     if details:
         payload.update(details)
