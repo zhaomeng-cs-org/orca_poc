@@ -7,7 +7,7 @@ SHELL := /bin/sh
 ADMIN_PORT ?= 8001
 QUERY_PORT ?= 8002
 
-.PHONY: help install lint typecheck test migrate migrate-down migrate-check \
+.PHONY: help install lint typecheck test test-serial migrate migrate-down migrate-check \
 	dev-admin dev-query compose-up compose-down mq-up mq-down mq-test \
 	export-up export-down export-worker openapi gen-api
 
@@ -15,7 +15,8 @@ help: ## Show available targets
 	@echo "make install       install backend (uv) + frontend (npm) dependencies"
 	@echo "make lint          ruff (+format check) and eslint/prettier"
 	@echo "make typecheck     mypy + vue-tsc --noEmit"
-	@echo "make test          pytest (needs PostgreSQL + Redis from deploy/)"
+	@echo "make test          pytest -n 4 (primary; needs PostgreSQL + Redis from deploy/)"
+	@echo "make test-serial   pytest without xdist (debugging only, not isolation evidence)"
 	@echo "make migrate       alembic upgrade head"
 	@echo "make migrate-down  alembic downgrade base"
 	@echo "make migrate-check alembic check (models == migrations)"
@@ -46,6 +47,10 @@ typecheck:
 	cd frontend && npm run typecheck
 
 test:
+	cd backend && uv run pytest -n 4
+
+# Debugging only: a green serial run is not evidence of test isolation.
+test-serial:
 	cd backend && uv run pytest
 
 migrate:

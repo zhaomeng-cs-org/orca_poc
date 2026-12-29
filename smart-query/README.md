@@ -771,12 +771,19 @@ cd frontend && npm run dev    # 打开 http://127.0.0.1:5173/login，用 bootstr
 ## 9. 测试
 
 ```bash
-make test
+make test          # uv run pytest -n 4 —— CI 与本地主跑法
+make test-serial   # uv run pytest —— 仅排查用
 ```
 
-- `pytest` + `pytest-asyncio` + `httpx.AsyncClient` + `asgi-lifespan`，真实走 ASGI 与 PostgreSQL/Redis；当前共 **406 passed, 9 skipped**（含导出 13 条、`/healthz.outbox` 4 条、OpenAPI 漂移 4 条、SSE 契约 13 条）。
-- `pytest -n 4`（pytest-xdist）可用：每个 worker 使用独立测试库 `smq_test_gwN` 与 Redis 逻辑 DB（从配置的 15 向下分配），互不 DROP/flush 干扰；本块连跑 3 次均为 `377 passed, 9 skipped`（xdist 每 worker 独立库/Redis DB）。
+- **CI 与本地的主跑法都是 `pytest -n 4`（`make test`）**。串行（`make test-serial`）
+  只用于定位单个失败，**串行绿不能作为测试隔离性的证据**：顺序依赖、共享状态、
+  未隔离的 fixture 只有在并行/打乱顺序时才会暴露。
+- `pytest` + `pytest-asyncio` + `httpx.AsyncClient` + `asgi-lifespan`，真实走 ASGI 与 PostgreSQL/Redis；当前全量 `-n 4` 为 **410 passed, 9 skipped**（含导出 13 条、`/healthz.outbox` 4 条、OpenAPI 漂移 4 条、SSE 契约 13 条）。
+- `pytest -n 4`（pytest-xdist）：每个 worker 使用独立测试库 `smq_test_gwN` 与 Redis 逻辑 DB（xdist 下固定为 1..N），互不 DROP/flush 干扰。
 - 会话开始时 DROP/CREATE 独立测试库 `smq_test`，执行 `alembic upgrade head`，并 flush Redis DB 15 —— 可重复运行。`tests/test_migration_0004.py` 另建临时库，在 0003 上灌入旧权限/角色/用户数据后升级到 head，断言旧授权直接映射为新码、无重复 link、孤立码被删。
+- **并行 worktree 必须换独立测试库**：默认测试库 `smq_test`（以及 xdist 的 `smq_test_gwN`）是**整机共享**的；两个 worktree 同时跑 pytest 时，会话开始的 `DROP DATABASE ... WITH (FORCE)` 会互相打断（表现为迁移版本错乱、表突然消失）。并行工作区请各自指定独立库名，例如
+  `SMQ_TEST_DATABASE_URL=postgresql+asyncpg://smq:smq@localhost:5433/smq_test_m3 make test`。
+  同理 Redis 逻辑 DB 在 xdist 下固定占用 1..N，多个 worktree 同时跑会互相 `flushdb`，需要各自的 Redis 实例或端口。
 - 验证环境：Podman（`postgres:16-alpine`、`redis:7`），与 compose 文件、`.env.example` 的端口/账号一致。
 - 覆盖（共 299 条）：
   - 登录成功（字段集合/1800 秒/用户与租户）、密码错误、未知租户、显式/默认 tenant_code；
@@ -905,7 +912,7 @@ M3 收尾有两项 release blocker：**真实 RocketMQ 主链路**与 **MinIO �
 
 | Blocker | 当前状态 | 证据 / 下一步 |
 | --- | --- | --- |
-| **真实 RocketMQ 主链路** | **已验证（2026-12-29，可放行）** | 生产 activation→`cp_outbox` 同事务、relay→真实 broker、消费→Redis 去重与 `release_sync`、同 `event_id` 幂等、broker 停机 30–60s 时 30s 轮询兜底（实测 17.4s）、canary 恢复（51.8s）、`outbox.pending_stuck_over_2m` 2 分钟后 0→3、Tier B 断链不阻塞 SSE。逐条命令、输出与耗时见 [`docs/verification-m3-brokers.md`](docs/verification-m3-brokers.md)；`/healthz` 完整快照见 [`docs/verification-m3-brokers/healthz-query-svc.json`](docs/verification-m3-brokers/healthz-query-svc.json)。现场发现并修复了 Python 3.12 下双线程懒加载 `rocketmq` 的 `_DeadlockError`（`app/mq/runtime.py` 预加载 + 回归测试）。未单独验证项（agent activate、Doris）在文档 §10 列明。 |
+| **真实 RocketMQ 主链路** | **已验证（2026-12-29，可放行）** | 生产 activation→`cp_outbox` 同事务、relay→真实 broker、消费→Redis 去重与 `release_sync`、同 `event_id` 幂等、broker 停机 30–60s 时 30s 轮询兜底（实测 17.4s）、canary 恢复（51.8s）、`outbox.pending_stuck_over_2m` 2 分钟后 0→3、Tier B 断链不阻塞 SSE。逐条命令、输出与耗时见 [`docs/verification-m3-brokers.md`](docs/verification-m3-brokers.md)；`/healthz` 完整快照见 [`docs/verification-m3-brokers/healthz-query-svc.json`](docs/verification-m3-brokers/healthz-query-svc.json)。现场发现并修复了 Python 3.12 下后台线程竞争首次 import 的 `_DeadlockError`（统一启动预热 `app/core/preload.py` + [ADR-0007](docs/adr/ADR-0007-background-thread-import-preload.md) + 回归测试）。未单独验证项（agent activate、Doris）在文档 §10 列明。 |
 | **MinIO 对象存储** | **仍未验证（阻塞）** | 本环境无法匿名拉取 `minio/minio` / `minio/mc`（Docker Hub 与 Quay 均 `access denied`），导出链路实测用的是 moto S3 兼容服务。放行前必须：可拉取 MinIO 镜像 → `make export-up` → 用真实 MinIO 重跑导出并检查控制台与 presigned 下载，详见 §8.13。 |
 
 可复用的连续主链路验证脚本：[`scripts/verify-mq-mainlink.sh`](scripts/verify-mq-mainlink.sh)（不要求 CI 运行）。
