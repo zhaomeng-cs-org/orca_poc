@@ -367,11 +367,12 @@ class AgentTurnGenerator:
             try:
                 executor = await self.executor_provider.open(snapshot)
                 execution = await execute_guarded_sql(
-                    candidate.sql,
-                    dialect,
                     snapshot,
                     _GuardPrincipal(ctx.tenant_id),
-                    executor,
+                    candidate.sql,
+                    dialect,
+                    executor=executor,
+                    statement_timeout_seconds=self.settings.datasource_command_timeout_seconds,
                 )
             except AppError as exc:
                 last_error = exc

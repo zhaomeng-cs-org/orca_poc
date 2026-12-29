@@ -38,6 +38,10 @@ def guard_sql(
     dialect: Dialect,
     snapshot: Snapshot | dict[str, Any],
     principal: GuardPrincipal,
+    *,
+    row_limit: int | None = None,
+    offset: int | None = None,
+    allow_parameters: bool = False,
 ) -> GuardResult:
     """Validate and rewrite one SELECT, or raise a structured SMQ-DP error."""
     view = snapshot if isinstance(snapshot, Snapshot) else Snapshot.from_dict(snapshot)
@@ -45,14 +49,22 @@ def guard_sql(
     try:
         query = parser.parse(sql)
         warnings: list[str] = []
-        validate_query(query, view, warnings=warnings, allow_parameters=False)
+        validate_query(query, view, warnings=warnings, allow_parameters=allow_parameters)
 
         policies: list[dict[str, Any]] = []
         policies.extend(
             item.as_dict() for item in apply_column_masks(query, view, warnings=warnings)
         )
         policies.extend(item.as_dict() for item in apply_row_filters(query, view, principal))
-        policies.extend(item.as_dict() for item in apply_limit(query, warnings=warnings))
+        policies.extend(
+            item.as_dict()
+            for item in apply_limit(
+                query,
+                warnings=warnings,
+                row_limit=row_limit,
+                offset=offset,
+            )
+        )
 
         # Layer 1 runs again so the rewritten tree cannot introduce a new hole.
         validate_query(query, view, warnings=warnings, allow_parameters=True)
