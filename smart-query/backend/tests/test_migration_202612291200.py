@@ -18,7 +18,7 @@ MIGRATION_DB_NAME = f"{TEST_DB_NAME}_mig202612291200"
 _migration_url = make_url(TEST_DB_URL).set(database=MIGRATION_DB_NAME)
 MIGRATION_DB_URL = _migration_url.render_as_string(hide_password=False)
 MIGRATION_DSN = MIGRATION_DB_URL.replace("postgresql+asyncpg://", "postgresql://", 1)
-PREVIOUS_REVISION = "0009"
+PREVIOUS_REVISION = "202612291100"
 
 
 def _run_alembic(*args: str) -> subprocess.CompletedProcess[str]:

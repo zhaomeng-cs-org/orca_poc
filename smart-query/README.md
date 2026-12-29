@@ -572,7 +572,7 @@ guard_sql(sql: str, dialect: Literal["pg", "doris"], snapshot, principal)
 | `POST` | `/api/v1/query/sessions/{sid}/turns` | `query:run` | `{question, clarification?}`，返回 `text/event-stream` |
 
 - 租户/用户来自 Principal，不接受请求体或 header 覆盖；他人会话对 `session:read:self` 用户表现为 404（不泄露存在性），`session:read:all` 可读他人会话与历史。
-- 会话/轮次只写数据面表 `dp_query_session` / `dp_query_turn`，不改 `cp_*`；`0009` 增加 `dp_query_turn.clarification` 与 `(tenant_id, created_at)` 索引（配额扫描 + 历史排序）。
+- 会话/轮次只写数据面表 `dp_query_session` / `dp_query_turn`，不改 `cp_*`；`202612291100` 增加 `dp_query_turn.clarification` 与 `(tenant_id, created_at)` 索引（配额扫描 + 历史排序）。
 - 多轮上下文只取当前会话最近 **3 个已完成轮次**，加上本轮命中的语义层快照；完整历史只用于展示。
 - 配额只做**预检**：按天/月调用 M1 的生效配额解析，统计当前用户自周期起点以来的非取消轮次；超限直接 `429 SMQ-DP-007`，不创建轮次、不写计量（`dp_quota_usage` 计量在 M3）。
 
@@ -725,9 +725,9 @@ make test
   - 0008 带旧数据迁移：release content/checksum/created_by 重命名并保留快照、quota 旧列映射到 subject/caps（tenant/user 存 `scope_id` uuid）、agent 补 version、audit 补 status、activation 部分唯一索引；同 agent 多版本降级 0007 保留最新版本且再次升级后版本号不重置；存在 role 配额时降级报错拒绝（不静默删行），清理后降级成功并再次升级，`alembic check` 通过。
   - SQL 安全层（114 条，PG/Doris 双方言参数化）：43 类恶意 SQL（DDL/DML/多语句/注释分隔/写 CTE/跨 schema/隐藏/未知表/未知列/FROM/JOIN/子查询/EXISTS/标量子查询/UNION/注释藏表名/UDF/文件与系统函数/非法 EXTRACT 片段/FOR UPDATE）逐条断言错误码与 `rule/location/snippet`；LIMIT 缺省/上限/非法；行过滤绑定参数与 OR 优先级；PII 脱敏（含函数包裹、CTE、UNION）；`SELECT *` 展开与重名别名；PG/Doris IR 等价；回写 round-trip；快照可见性边界；唯一执行入口（校验先于 `run_select`、拒绝时零执行、LIMIT/参数透传）与源码扫描断言无第二条执行路径。
   - 会话与 SSE（12 条）：正常脚本完整事件序 / `seq` 0..n / 全帧带 `turn_id` / 恰好一个终态且最后；`clarify` 终态非错误、下一轮带 `clarification` 继续并落库；`error` 字段与终态后无后续帧；心跳 `ping` 插入数据帧之间且不改变 `seq`（通过 settings 缩短间隔）；真实增量 ASGI 流中断连 → 生成器 `finally` 执行、无 `done`、轮次 `cancelled`；终态后继续产出 → 日志 + `SseProtocolError`（传输层直测）；超时脚本返回 `SMQ-DP-008`；权限（无 `query:run` 403、他人会话 404、`session:read:all` 可读、无读权限 403、缺失会话 404）；配额超限 429 `SMQ-DP-007` 且不创建轮次；轮次状态与 `turn_count` 持久化。
-  - 0009 迁移：0008 上无 `clarification`/索引，升级后存在；降级删除后再次升级，`alembic check` 通过。
+  - `202612291100` 迁移：`0009` 上无 `clarification`/索引，升级后存在；降级删除后再次升级，`alembic check` 通过。
   - AgentScope 编排（53 条，含 3 条默认跳过的 live smoke）：30 条中文 golden question 以假模型替换 SQL 文本，真实走快照/工具/提示词/IR 校验/`execute_guarded_sql`，按 AST 断言表、聚合、时间过滤与维度，并断言事件序；6 条未登记指标/字段走 `clarify` 且零模型调用；自纠 1→2 次成功、3 次非法 SQL `SMQ-DP-003` 且零执行、执行错误重试后成功/耗尽 `SMQ-DP-005`、调用预算 `SMQ-DP-004`、慢模型超时 `SMQ-DP-004`；提示词缺失零调用、模板来自快照而非内联；工具过滤隐藏表/列/指标、模型请求隐藏列在执行层 `SMQ-DP-006`；`usage` 按角色写入 `dp_query_turn`；源码扫描无厂商 SDK 导入/具体模型 id。`@pytest.mark.llm` 3 条真实网关 smoke 默认跳过（`SMQ_RUN_LLM_TESTS=1` + `SMQ_LITELLM_API_BASE/API_KEY`）。
-  - `202612291200` 迁移：空库/0009 上 `usage` 列升级、降级删除、再次升级，`alembic check` 通过。
+  - `202612291200` 迁移：空库/`202612291100` 上 `usage` 列升级、降级删除、再次升级，`alembic check` 通过。
   - 结果格式化与图表（13 条）：250 行结果截断为 200 行且 `row_count=250`/`truncated=true`、执行器截断标记、Decimal 保留标度字符串（`"123.4500"`/`"100"`）、naive 时间补 UTC、带偏移时间保留偏移、NULL 保持 `null`；单维度+单度量 `bar`、时间维度 `line`、双维度 `table`、占比且 ≤8 类 `pie`、>8 类不用 `pie`；LLM 建议在 `table` 规则下被采纳、非法建议回退 `table` 且 `reason` 含拒绝原因、非 `table` 规则忽略建议。
   - 容量与闸门（3 条）：池设为 1 并占满后请求 `503 SMQ-SYS-001`（`retryable`）；同一 model 两个并发导入一个成功、一个 `409 SMQ-SEM-002`（带 `model_id`）；占满唯一全局槽后另一 model 导入 `429 SMQ-SYS-002`。`/healthz.database_pool` 断言大小/借出/等待/利用率字段与 `capacity = size + max_overflow`。
 - 依赖 compose 中的 PostgreSQL（5433）与 Redis（6380）；默认使用测试库 `smq_test` 与 Redis DB 15，可用 `SMQ_TEST_DATABASE_URL` / `SMQ_TEST_REDIS_URL` 覆盖（会话开始会 DROP/CREATE 测试库，切勿指向真实库）。
@@ -777,7 +777,7 @@ make typecheck   # mypy(strict, app/tests/alembic env) + vue-tsc --noEmit
 - Doris 仅 mock 验证，目标版本 2.1；M3 部署前必须完成 §7.3 的五项真实实例 smoke，通过前 `verification_status` 保持 `unverified`。
 - 用户禁用 / 角色变更目前没有管理接口（M1），失效依赖调用 `invalidate_permissions()`；access token 30 分钟内仍可能命中缓存，显式失效后立即生效。
 - LiteLLM / AgentScope 已接入且业务代码禁止任何厂商 SDK；Temporal / RocketMQ 尚未接入。`app/` 中不出现具体模型 id，角色别名到模型组的映射只在 `deploy/litellm-config.yaml`。
-- **迁移编号冲突（待 M1 合并后处理）**：M1 分支的 `0009_agent_active_unique` 与本分支 `0009_query_turn_clarification` 冲突；本块新增 `202612291200_query_turn_usage` 仍以本分支 `0009` 为前驱。M1 合并/变基时必须先把 `0009_query_turn_clarification` 重编号到 `0010` 系列，再把 `202612291200_query_turn_usage.down_revision` 指向重编号后的 revision id；本块不提前修改。
+- **迁移编号冲突（M1 变基后已解决）**：M1 分支的 `0009_agent_active_unique` 保留 `0009`；原分支的 `0009_query_turn_clarification` 已重编号为 `202612291100_query_turn_clarification`（文件前缀与 revision 同为日期串），`down_revision` 指向 M1 的 `0009`；`202612291200_query_turn_usage` 的 `down_revision` 指向 `202612291100`。合并后迁移链为 `0008 → 0009 → 202612291100 → 202612291200`，`alembic heads` 只有一个 head（`202612291200`）。两个 M2 迁移的顺序按语义先后排列：先补 `clarification` 列与查询索引，再补按角色汇总的 `usage`。
 
 ## 13. 里程碑
 

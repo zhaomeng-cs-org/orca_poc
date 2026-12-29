@@ -1,7 +1,12 @@
-"""Revision 9 — data-plane clarification storage and quota scan index.
+"""Data-plane clarification storage and quota scan index.
 
-Revision ID: 0009
-Revises: 0008
+Renumbered from the branch-local ``0009`` to a UTC timestamp so the M2 chain
+can descend from M1's ``0009_agent_active_unique`` after the rebase. This
+migration is the first M2 migration on the merged chain; ``down_revision``
+points at M1's ``0009_agent_active_unique``.
+
+Revision ID: 202612291100
+Revises: 0009
 Create Date: 2026-12-28
 """
 
@@ -13,8 +18,8 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision: str = "0009"
-down_revision: str | None = "0008"
+revision: str = "202612291100"
+down_revision: str | None = "0009"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
