@@ -1,0 +1,87 @@
+# Non-secret configuration shared by every backend role.
+#
+# Names match deploy/docker-compose.full.yml exactly. Values here assume the
+# middleware lives in the same cluster under the service names below; replace
+# the hosts (or point them at managed endpoints) per environment. Everything
+# that is a credential belongs in the Secret, never here.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: smq-backend-config
+  namespace: smq
+  labels:
+    app.kubernetes.io/part-of: smart-query
+data:
+  # -- runtime -----------------------------------------------------------
+  SMQ_ENVIRONMENT: "production"
+  SMQ_DEBUG: "false"
+  SMQ_LOG_LEVEL: "INFO"
+  SMQ_LOG_JSON: "true"
+
+  # -- connection pools (see README §8.12) -------------------------------
+  SMQ_ADMIN_DB_POOL_SIZE: "10"
+  SMQ_ADMIN_DB_MAX_OVERFLOW: "5"
+  SMQ_QUERY_DB_POOL_SIZE: "25"
+  SMQ_QUERY_DB_MAX_OVERFLOW: "10"
+  SMQ_DB_POOL_TIMEOUT_SECONDS: "5"
+  SMQ_DB_HEALTH_TIMEOUT_SECONDS: "1.5"
+  SMQ_RBAC_FINGERPRINT_MODE: "strict"
+  SMQ_REDIS_PERM_TTL_SECONDS: "300"
+
+  # -- Redis / PostgreSQL hosts (credentials are in the Secret) ----------
+  # SMQ_DATABASE_URL and SMQ_REDIS_URL are in smq-backend-secret because both
+  # carry credentials; these hosts are shown here only as documentation.
+  # SMQ_DATABASE_URL: postgresql+asyncpg://...@smq-postgres.smq.svc:5432/smq
+  # SMQ_REDIS_URL: redis://:...@smq-redis.smq.svc:6379/0
+
+  # -- bootstrap seed (admin-svc only; password is in the Secret) --------
+  SMQ_BOOTSTRAP_ON_STARTUP: "true"
+  SMQ_BOOTSTRAP_TENANT_CODE: "default"
+  SMQ_BOOTSTRAP_ADMIN_EMAIL: "admin@smq.io"
+  SMQ_BOOTSTRAP_ADMIN_DISPLAY_NAME: "Super Admin"
+
+  # -- event bus (RocketMQ 5.x gRPC proxy) -------------------------------
+  SMQ_MQ_ENDPOINTS: "smq-rocketmq-proxy.smq.svc:8081"
+  SMQ_MQ_NAMESPACE: ""
+  SMQ_MQ_REQUEST_TIMEOUT_SECONDS: "3"
+  SMQ_MQ_EVENT_TOPIC: "smq-events"
+  SMQ_MQ_CONSUMER_GROUP: "smq-event-consumer"
+  SMQ_MQ_CONSUMER_TOPIC: "smq-events"
+  SMQ_MQ_BUSINESS_EVENTS_ENABLED: "true"
+  SMQ_MQ_BACKLOG_NAMESRV: "smq-rocketmq-namesrv.smq.svc:9876"
+  SMQ_MQ_BACKLOG_COMMAND: ""
+  SMQ_MQ_WATCHDOG_IDLE_SECONDS: "300"
+  SMQ_MQ_WATCHDOG_POLL_SECONDS: "5"
+  SMQ_MQ_CANARY_INTERVAL_SECONDS: "60"
+  SMQ_MQ_CANARY_TIMEOUT_SECONDS: "180"
+
+  # -- Temporal ----------------------------------------------------------
+  SMQ_TEMPORAL_HOST: "smq-temporal.smq.svc:7233"
+  SMQ_TEMPORAL_NAMESPACE: "smart-query"
+  SMQ_TEMPORAL_TASK_QUEUE: "smq-export"
+  SMQ_TEMPORAL_CONNECT_TIMEOUT_SECONDS: "2"
+
+  # -- object storage (MinIO/S3) — credentials via secret_ref ------------
+  SMQ_STORAGE_ENDPOINT_URL: "http://smq-minio.smq.svc:9000"
+  SMQ_STORAGE_BUCKET: "smq-exports"
+  SMQ_STORAGE_REGION: "us-east-1"
+  # Resolved at runtime from the Secret key below. Never inline the JSON.
+  SMQ_STORAGE_SECRET_REF: "env:SMQ_STORAGE_SECRET"
+  SMQ_STORAGE_PRESIGN_TTL_SECONDS: "900"
+  SMQ_EXPORT_PAGE_SIZE_DEFAULT: "1000"
+  SMQ_EXPORT_PAGE_SIZE_MAX: "5000"
+  SMQ_EXPORT_MAX_ROWS: "1000000"
+
+  # -- LiteLLM gateway ---------------------------------------------------
+  SMQ_LITELLM_API_BASE: "http://smq-litellm.smq.svc:4000"
+  SMQ_TURN_GENERATOR: "agentscope"
+  SMQ_TURN_LLM_MAX_CALLS: "3"
+  SMQ_TURN_LLM_TIMEOUT_SECONDS: "25"
+  SMQ_TURN_CHART_LLM_SUGGESTION: "true"
+  SMQ_TURN_MAX_TOOL_CALLS: "20"
+  SMQ_SSE_HEARTBEAT_SECONDS: "15"
+  SMQ_SSE_TURN_TIMEOUT_SECONDS: "300"
+
+  # -- uploaded import ceiling (must match Nginx client_max_body_size) ---
+  SMQ_IMPORT_MAX_CONCURRENCY: "4"
+  SMQ_IMPORT_LOCK_TTL_SECONDS: "300"

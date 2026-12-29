@@ -1,0 +1,7 @@
+# Dedicated namespace keeps the four roles and their config together.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: smq
+  labels:
+    app.kubernetes.io/part-of: smart-query

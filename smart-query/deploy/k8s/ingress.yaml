@@ -1,0 +1,44 @@
+# Ingress — points at Nginx (the `frontend` Service), never directly at the
+# FastAPI Services. Nginx owns the SSE rules, body-size limit and the
+# /api/v1/{auth,admin,query} split; bypassing it produces subtly broken streams.
+#
+# Annotations below are for ingress-nginx. If the platform uses another
+# controller, keep the path rules and move the timeout/buffering settings to
+# that controller's equivalent — the application-level limits are unchanged.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: smq
+  namespace: smq
+  labels:
+    app.kubernetes.io/part-of: smart-query
+  annotations:
+    # SSE turns can stay open up to SMQ_SSE_TURN_TIMEOUT_SECONDS (300s). The
+    # controller must not cut the connection before the backend does. Nginx
+    # inside the pod uses 60s read timeout for the synchronous export cap; this
+    # outer timeout only needs to exceed the longest permitted turn.
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    # Do not buffer event streams at the controller either.
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    # Match the frontend image's 5 MiB import ceiling.
+    nginx.ingress.kubernetes.io/proxy-body-size: "5m"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - smq.example.com
+      # Create this secret outside git (cert-manager or your PKI).
+      secretName: smq-tls
+  rules:
+    - host: smq.example.com
+      http:
+        paths:
+          # Everything (static + /api/v1/*) enters through Nginx.
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: frontend
+                port:
+                  number: 8080

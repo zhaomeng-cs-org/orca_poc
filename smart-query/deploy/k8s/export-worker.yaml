@@ -1,0 +1,62 @@
+# export-worker — Temporal worker for the CSV export workflow.
+#
+# No HTTP server, so liveness is an exec process check against the module name
+# that is actually running as PID 1's child. (If PID 1 exits, Kubernetes
+# restarts the container anyway; the probe catches a hung but alive process.)
+#
+# Scale with care: each replica polls the same task queue, which is exactly what
+# Temporal expects, but every export runs one workflow/activity at a time per
+# worker thread slot. Start at 1 and scale after measuring DB/storage load.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: smq-export-worker
+  namespace: smq
+  labels:
+    app.kubernetes.io/name: smq-export-worker
+    app.kubernetes.io/part-of: smart-query
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: smq-export-worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: smq-export-worker
+        app.kubernetes.io/part-of: smart-query
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: export-worker
+          image: smq/backend:1.0.0
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-m", "app.export.worker"]
+          envFrom:
+            - configMapRef:
+                name: smq-backend-config
+            - secretRef:
+                name: smq-backend-secret
+          livenessProbe:
+            exec:
+              command: ["sh", "-c", "pgrep -f 'app.export.worker' >/dev/null"]
+            initialDelaySeconds: 20
+            periodSeconds: 30
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1024Mi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+            capabilities:
+              drop: ["ALL"]
