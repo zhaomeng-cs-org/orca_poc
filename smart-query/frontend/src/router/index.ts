@@ -1,7 +1,7 @@
 import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router'
 
 import type { PermissionCode } from '@/api/generated/permissions'
-import { QUERY_RUN } from '@/constants/permissions'
+import { DATASOURCE_READ, QUERY_RUN, RELEASE_READ, SEMANTIC_READ } from '@/constants/permissions'
 import { useAuthStore } from '@/stores/auth'
 import { usePermissionStore } from '@/stores/permission'
 
@@ -27,6 +27,30 @@ const routes: RouteRecordRaw[] = [
     name: 'query',
     component: () => import('@/views/QueryView.vue'),
     meta: { requiresPermission: QUERY_RUN },
+  },
+  {
+    path: '/admin/datasources',
+    name: 'admin-datasources',
+    component: () => import('@/views/admin/DatasourcesView.vue'),
+    meta: { requiresPermission: DATASOURCE_READ },
+  },
+  {
+    path: '/admin/semantic',
+    name: 'admin-semantic',
+    component: () => import('@/views/admin/SemanticModelsView.vue'),
+    meta: { requiresPermission: SEMANTIC_READ },
+  },
+  {
+    path: '/admin/semantic/:modelId',
+    name: 'admin-semantic-detail',
+    component: () => import('@/views/admin/SemanticModelDetailView.vue'),
+    meta: { requiresPermission: SEMANTIC_READ },
+  },
+  {
+    path: '/admin/releases',
+    name: 'admin-releases',
+    component: () => import('@/views/admin/ReleasesView.vue'),
+    meta: { requiresPermission: RELEASE_READ },
   },
   {
     path: '/forbidden',

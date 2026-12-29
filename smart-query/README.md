@@ -776,6 +776,24 @@ cd frontend && npm run dev    # 打开 http://127.0.0.1:5173/login，用 bootstr
 登录后 `/query` 会自动建会话并可用 `POST /api/v1/query/sessions/{id}/turns` 的完整事件流；也可用 `scripts/demo_query.py --question '最近7天订单量'` 逐帧核对 SSE 输出。截图未入库，按上述步骤可复现同一页面。
 
 
+### 8.15 管理面页面：数据源、语义层、发布与门禁（M3 第五块）
+
+| 路由 | 页面 | 路由守卫 | 按钮级权限 |
+| --- | --- | --- | --- |
+| `/admin/datasources` | 数据源列表/新建/编辑/删除、只读探测 | `datasource:read` | `datasource:write`（增改删）、`datasource:test`（探测） |
+| `/admin/semantic` | 语义模型列表/新建/编辑 | `semantic:read` | `semantic:write` |
+| `/admin/semantic/:modelId` | 表列表、指标列表/新建/编辑、YAML/CSV 导入、validate、关系图 | `semantic:read` | 指标写 `metric:write`；导入 `semantic:write` |
+| `/admin/releases` | 发布草稿列表、创建快照、发布并激活、回滚、当前激活查询 | `release:read` | `release:publish`、`release:rollback` |
+
+- **权限来源**：全部权限码来自 `src/api/generated/permissions.ts`（由后端 26 个码生成），`src/constants/permissions.ts` 只做命名常量；导航由 `ADMIN_NAV` 按权限过滤，路由守卫与按钮使用同一 `has(code)`，不会先渲染再 403。
+- **统一错误渲染**：`ApiErrorAlert` 展示 `code / message / trace_id / field_errors`；断网、超时、429、503 显示“重试”，`trace_id` 即使响应缺失也保留占位。`apiRequest` 默认 20 s 超时，网络/超时归一为 `SMQ-CLIENT-NETWORK`（status 0）。
+- **数据源 secret 红线**：表单只收 `secret_ref`（env:/k8s-file:），列表与编辑页只显示“已配置”+ ref，编辑留空表示保持原引用；接口返回体本身无密码字段。探测结果完整展示 `ok / latency_ms / server_version / probe{select_ok,write_rejected,tx_readonly}`。
+- **导入传输与错误分级**：multipart（单个 `file` 分片 + `dry_run`）与 JSON（`ImportRequest`：`format/content` 或 `tables/columns/metrics`）打到同一 URL。413 提示大小上限与 `max_bytes/size`，415 提示支持的 Content-Type，422 同时渲染 `details.field_errors` 与 `details.errors[]`（路径按 `tables.csv[n].field` 定位到“第 n+1 行 · 字段”）。
+- **门禁全量展示**：`GateReport` 固定渲染 gate_1…gate_5 五类汇总，并按 rule 分组列出全部 `resource_type / identifier / rule / message` 与 warnings，不只显示第一条；`SMQ-REL-003`（422）与 `SMQ-REL-004`（409）分别处理。409 冲突展示 `conflict_on{target_type,target_key,attempted,current_release_id}` 与“重新加载后再试”；后端字段名为 `release_id`（前端将其显示为 attempted）。
+- **发布快照展示**：版本号、`semantic_version/agent_version/prompt_version`、`snapshot_hash`（canonical hash，悬停看全文）。
+- **已知契约缺口（未改后端）**：`ImportRequest` 是路由内手工解析，未出现在 `docs/openapi/admin.json`，因此前端 `ImportJsonBody` 是对该私有请求体的最小镜像；`conflict_on` 使用 `release_id` 而非文档口径的 `attempted`。生成类型缺失的 `SemanticModelRead.display_name` 等字段以实际生成契约为准（模型显示 `name`，表显示 `grain`）。
+
+
 ## 9. 测试
 
 ```bash
