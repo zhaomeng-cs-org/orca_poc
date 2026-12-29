@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 from app.models.outbox import OutboxEvent
 from app.models.rbac import Tenant
-from app.models.semantic import Release
+from app.models.semantic import Release, ReleaseActivation
 from app.mq.business_events import (
     ERROR_MESSAGE_MAX_LENGTH,
     build_terminal_events,
@@ -40,6 +40,7 @@ from app.query.sse import SseTurnStream
 from fastapi import FastAPI
 from httpx import AsyncClient
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 
 from tests.conftest import REDIS_URL, auth_header, create_datasource
 from tests.test_release import _create_release, _valid_model
@@ -55,8 +56,28 @@ class _FakeMessage:
 
 
 async def _tenant(app: FastAPI) -> uuid.UUID:
-    async with app.state.session_factory() as session:
+    """Return the default tenant, creating it when this worker's DB lacks it.
+
+    Only admin-svc seeds on startup; query-svc does not. Under ``pytest -n``
+    a worker that receives only query-svc tests therefore has an empty
+    ``cp_tenant`` table, so the previous "an earlier test already seeded it"
+    assumption made this file order-dependent. Ensure it here instead; the
+    insert is idempotent (``cp_tenant.code`` is unique) and matches the
+    bootstrap seed's fields.
+    """
+    factory = app.state.session_factory
+    async with factory() as session:
         tenant_id = await session.scalar(select(Tenant.id).where(Tenant.code == "default"))
+        if tenant_id is None:
+            tenant = Tenant(code="default", name="Default Tenant")
+            session.add(tenant)
+            try:
+                await session.commit()
+                tenant_id = tenant.id
+            except IntegrityError:
+                # Another process seeded it first; re-read instead of failing.
+                await session.rollback()
+                tenant_id = await session.scalar(select(Tenant.id).where(Tenant.code == "default"))
     assert tenant_id is not None
     return tenant_id
 
@@ -221,25 +242,59 @@ async def test_tier_a_consumer_updates_semantic_changed_cache(query_app: FastAPI
 
 
 async def test_poll_fallback_detects_db_version_change(query_app: FastAPI) -> None:
+    """The poller picks up a DB release-version change without any event.
+
+    Create our own release + current activation at the tenant's next version
+    instead of mutating "whatever release an earlier test published". The old
+    shape assumed a published release/activation already existed in this
+    worker's database, which is false under xdist.
+    """
     tenant_id = await _tenant(query_app)
     async with query_app.state.session_factory() as session:
         current = await session.scalar(
             select(func.max(Release.version)).where(Release.tenant_id == tenant_id)
         )
-        release = await session.scalar(
-            select(Release)
-            .where(Release.tenant_id == tenant_id)
-            .order_by(Release.version.desc())
-            .limit(1)
+        initial_version = int(current or 0) + 1
+        release = Release(
+            tenant_id=tenant_id,
+            version=initial_version,
+            snapshot={},
+            snapshot_hash="0" * 64,
+            status="published",
+            published_at=datetime.now(UTC),
         )
-        assert release is not None
-        new_version = int(current or 0) + 1
-        release.version = new_version
+        session.add(release)
+        await session.flush()
+        session.add(
+            ReleaseActivation(
+                tenant_id=tenant_id,
+                release_id=release.release_id,
+                target_type="user",
+                target_key=f"poll-{uuid.uuid4()}",
+                is_current=True,
+                activated_at=datetime.now(UTC),
+            )
+        )
         await session.commit()
+        release_pk = release.id
 
     sync = ReleaseSyncService(query_app.state.session_factory, poll_interval_seconds=0.02)
     sync.start()
     try:
+        deadline = asyncio.get_running_loop().time() + 3.0
+        while sync.cache.current_version(tenant_id) != initial_version:
+            if asyncio.get_running_loop().time() > deadline:
+                raise AssertionError("poller never observed the initial release version")
+            await asyncio.sleep(0.02)
+
+        # Now change the version directly in the database: no event is emitted.
+        new_version = initial_version + 1
+        async with query_app.state.session_factory() as session:
+            release = await session.get(Release, release_pk)
+            assert release is not None
+            release.version = new_version
+            await session.commit()
+
         deadline = asyncio.get_running_loop().time() + 3.0
         while sync.cache.current_version(tenant_id) != new_version:
             if asyncio.get_running_loop().time() > deadline:
