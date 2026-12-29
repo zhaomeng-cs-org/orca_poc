@@ -1,0 +1,273 @@
+"""Export request validation, task persistence and the 20-second sync path."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import uuid
+from dataclasses import dataclass
+from typing import Any
+
+from fastapi import status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from temporalio.exceptions import ApplicationError
+
+from app.core.errors import AppError, ErrorCode, NotFoundError, SqlValidationError
+from app.core.logging import get_logger
+from app.core.rbac import Principal
+from app.export import activities
+from app.export.activities import ExportDependencies, ExportPrincipal, guarded_identity
+from app.models.query import ExportTask, QuerySession, QueryTurn
+from app.models.semantic import Release
+from app.schemas.export import ExportCreate
+from app.services.audit import record_audit
+from app.sqlguard.guard import Dialect
+
+logger = get_logger(__name__)
+
+# Hard ceiling for the synchronous HTTP path. Deliberately a module constant,
+# not a Settings field: it must stay below the gateway's proxy_read_timeout
+# (Nginx 60s), and an operator must not be able to raise it into SSE-hang
+# territory by editing env/config. Everything slower becomes a workflow.
+SYNC_EXECUTION_HARD_TIMEOUT_SECONDS = 20
+
+
+def dialect_from_snapshot(snapshot: dict[str, Any]) -> Dialect:
+    values = {
+        str(item.get("dialect"))
+        for item in snapshot.get("datasources") or []
+        if item.get("dialect")
+    }
+    if values and values <= {"pg", "doris"}:
+        return "doris" if "doris" in values else "pg"
+    return "pg"
+
+
+@dataclass(slots=True)
+class PreparedExport:
+    turn: QueryTurn
+    query_session: QuerySession
+    release_snapshot: dict[str, Any]
+    dialect: Dialect
+    sql_ir_hash: str
+
+
+async def _load_own_turn(
+    session: AsyncSession, principal: Principal, turn_id: uuid.UUID
+) -> tuple[QueryTurn, QuerySession]:
+    row = await session.execute(
+        select(QueryTurn, QuerySession)
+        .join(QuerySession, QuerySession.id == QueryTurn.session_id)
+        .where(
+            QueryTurn.id == turn_id,
+            QueryTurn.tenant_id == principal.tenant_id,
+            QuerySession.user_id == principal.user_id,
+        )
+    )
+    found = row.first()
+    if found is None:
+        # Another user's turn is indistinguishable from a missing one.
+        raise NotFoundError("Turn not found", details={"reason": "turn_not_found"})
+    turn, query_session = found
+    return turn, query_session
+
+
+async def prepare_export(
+    session: AsyncSession, principal: Principal, payload: ExportCreate
+) -> PreparedExport:
+    """Validate SQL through the safety layer before any task row exists."""
+    turn, query_session = await _load_own_turn(session, principal, payload.turn_id)
+    release_snapshot: dict[str, Any] = {}
+    if query_session.release_id is not None:
+        snapshot = await session.scalar(
+            select(Release.snapshot).where(
+                Release.tenant_id == principal.tenant_id,
+                Release.release_id == query_session.release_id,
+            )
+        )
+        release_snapshot = dict(snapshot or {})
+    dialect = dialect_from_snapshot(release_snapshot)
+    try:
+        _, _, digest = guarded_identity(
+            payload.sql_text,
+            dialect,
+            release_snapshot,
+            ExportPrincipal(tenant_id=principal.tenant_id),
+        )
+    except AppError:
+        raise
+    if payload.sql_ir_hash is not None and payload.sql_ir_hash != digest:
+        raise SqlValidationError(
+            "Export SQL does not match the approved statement",
+            details={"reason": "sql_ir_hash_mismatch"},
+        )
+    return PreparedExport(
+        turn=turn,
+        query_session=query_session,
+        release_snapshot=release_snapshot,
+        dialect=dialect,
+        sql_ir_hash=digest,
+    )
+
+
+async def create_task(
+    session: AsyncSession,
+    principal: Principal,
+    payload: ExportCreate,
+    prepared: PreparedExport,
+) -> ExportTask:
+    task = ExportTask(
+        tenant_id=principal.tenant_id,
+        user_id=principal.user_id,
+        session_id=prepared.query_session.id,
+        turn_id=prepared.turn.id,
+        release_id=prepared.query_session.release_id,
+        status="pending",
+        format=payload.format,
+        page_size=payload.page_size,
+        sql_text=payload.sql_text,
+        sql_ir_hash=prepared.sql_ir_hash,
+        dialect=prepared.dialect,
+    )
+    session.add(task)
+    # Audit shares the business transaction (never via MQ).
+    record_audit(
+        session,
+        tenant_id=principal.tenant_id,
+        user_id=principal.user_id,
+        session_id=prepared.query_session.id,
+        turn_id=prepared.turn.id,
+        action="query.export.requested",
+        resource_type="export",
+        resource_id=str(task.id),
+        detail={"format": payload.format, "page_size": payload.page_size},
+    )
+    await session.commit()
+    await session.refresh(task)
+    return task
+
+
+async def get_task(session: AsyncSession, principal: Principal, task_id: uuid.UUID) -> ExportTask:
+    task = await session.scalar(
+        select(ExportTask).where(
+            ExportTask.id == task_id,
+            ExportTask.tenant_id == principal.tenant_id,
+            ExportTask.user_id == principal.user_id,
+        )
+    )
+    if task is None:
+        # Someone else's task is a 404, never a 403 (no existence leak).
+        raise NotFoundError("Export task not found", details={"reason": "export_not_found"})
+    return task
+
+
+@dataclass(slots=True)
+class InlineOutcome:
+    completed: bool
+    result: dict[str, Any] | None = None
+    error: Exception | None = None
+
+
+async def run_export_inline(
+    deps: ExportDependencies,
+    *,
+    task_id: uuid.UUID,
+    page_size: int,
+    timeout_seconds: float | None = None,
+) -> InlineOutcome:
+    """Run the workflow's activities in-process under a hard 20s ceiling.
+
+    Returns ``completed`` with the finalize result, ``error`` when a
+    non-retryable activity failed (already marked failed), or neither when the
+    caller must hand the job to Temporal (timeout or a transient error).
+    """
+    activities.configure(deps)
+    payload: dict[str, Any] = {"task_id": str(task_id)}
+
+    async def _run() -> dict[str, Any]:
+        plan = await activities.plan_pages(payload)
+        pages_total = int(plan.get("pages_total") or 0)
+        for page_no in range(1, pages_total + 1):
+            page = await activities.fetch_page(
+                {**payload, "page_no": page_no, "page_size": page_size}
+            )
+            await activities.write_csv_chunk(
+                {
+                    **payload,
+                    "page_no": page_no,
+                    "columns": page.get("columns") or [],
+                    "rows": page.get("rows") or [],
+                }
+            )
+        return await activities.finalize(payload)
+
+    timeout = SYNC_EXECUTION_HARD_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
+    runner = asyncio.create_task(_run())
+    try:
+        async with asyncio.timeout(timeout):
+            result = await runner
+        return InlineOutcome(completed=True, result=result)
+    except TimeoutError:
+        runner.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await runner
+        logger.info("export_sync_timeout_handoff", task_id=str(task_id))
+        return InlineOutcome(completed=False)
+    except ApplicationError as exc:
+        if exc.non_retryable:
+            await activities.mark_failed(
+                {
+                    "task_id": str(task_id),
+                    "error_code": str(exc.type or ErrorCode.INTERNAL_ERROR),
+                    "error_message": exc.message,
+                }
+            )
+            return InlineOutcome(completed=False, error=exc)
+        logger.warning(
+            "export_sync_transient_failure_handoff",
+            task_id=str(task_id),
+            error_type=str(exc.type),
+        )
+        return InlineOutcome(completed=False)
+
+
+_HTTP_STATUS: dict[ErrorCode, int] = {
+    ErrorCode.PERMISSIONS_CHANGED: status.HTTP_401_UNAUTHORIZED,
+    ErrorCode.PERMISSION_DENIED: status.HTTP_403_FORBIDDEN,
+    ErrorCode.SQL_VALIDATION_FAILED: status.HTTP_400_BAD_REQUEST,
+    ErrorCode.SQL_FORBIDDEN: status.HTTP_403_FORBIDDEN,
+    ErrorCode.VALIDATION_FAILED: status.HTTP_422_UNPROCESSABLE_CONTENT,
+    ErrorCode.NOT_FOUND: status.HTTP_404_NOT_FOUND,
+    ErrorCode.RELEASE_NOT_FOUND: status.HTTP_404_NOT_FOUND,
+    ErrorCode.SQL_EXECUTION_FAILED: status.HTTP_500_INTERNAL_SERVER_ERROR,
+}
+
+
+def to_app_error(exc: BaseException) -> AppError:
+    """Map a Temporal ApplicationError back onto the API envelope."""
+    code_text = str(getattr(exc, "type", "") or "")
+    try:
+        code = ErrorCode(code_text)
+    except ValueError:
+        code = ErrorCode.SQL_EXECUTION_FAILED
+    message = str(getattr(exc, "message", None) or exc)
+    return AppError(
+        message,
+        code=code,
+        details={"reason": "export_failed"},
+        http_status=_HTTP_STATUS.get(code, status.HTTP_500_INTERNAL_SERVER_ERROR),
+    )
+
+
+__all__ = [
+    "SYNC_EXECUTION_HARD_TIMEOUT_SECONDS",
+    "InlineOutcome",
+    "PreparedExport",
+    "create_task",
+    "dialect_from_snapshot",
+    "get_task",
+    "prepare_export",
+    "run_export_inline",
+    "to_app_error",
+]

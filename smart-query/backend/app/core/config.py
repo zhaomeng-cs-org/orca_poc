@@ -128,6 +128,38 @@ class Settings(BaseSettings):
     # SDK-only and always available (unlike the mqadmin backlog probe).
     mq_canary_interval_seconds: float = 60.0
     mq_canary_timeout_seconds: float = 180.0
+    # /healthz.outbox: pending outbox rows older than 2 minutes above this
+    # count mark the fragment `degraded` (never a non-200 healthz).
+    outbox_alert_threshold: int = 100
+
+    # -- export workflow (M3) --------------------------------------------
+    # Temporal runs against the same PostgreSQL instance in its own database
+    # (``temporal``), created by deploy/postgres/init-temporal.sql. The client
+    # connects lazily; an unreachable cluster surfaces as 503, never a hang.
+    temporal_host: str = "127.0.0.1:7233"
+    temporal_namespace: str = "smart-query"
+    temporal_task_queue: str = "smq-export"
+    temporal_connect_timeout_seconds: float = 2.0
+    # Page size is a *request ceiling*: the safety layer still clamps every
+    # page query to its own MAX_LIMIT (5000), so 50000 is never exceeded.
+    export_page_size_default: int = 1000
+    export_page_size_max: int = 5000
+    # Whole-job ceiling: refuse absurd exports before starting a workflow.
+    export_max_rows: int = 1_000_000
+    # The synchronous path's 20s cap is deliberately NOT a settings field; see
+    # app/export/service.py (SYNC_EXECUTION_HARD_TIMEOUT_SECONDS).
+
+    # -- object storage (M3) ---------------------------------------------
+    # Default is MinIO/S3. Credentials come from ``secret_ref`` (same resolver
+    # as datasources: env:VAR / k8s-file: with JSON access/secret keys) and are
+    # never logged or returned.
+    storage_endpoint_url: str | None = None
+    storage_bucket: str = "smq-exports"
+    storage_region: str = "us-east-1"
+    storage_secret_ref: str | None = None
+    # Presigned download URLs live 15 minutes; the progress endpoint re-signs
+    # on every read, so a client holding an expired URL just polls again.
+    storage_presign_ttl_seconds: int = 900
 
     # -- bootstrap seed --------------------------------------------------
     bootstrap_tenant_code: str = "default"

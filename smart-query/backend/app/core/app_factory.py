@@ -23,8 +23,12 @@ from app.core.db import create_engine, create_session_factory, ping_database, po
 from app.core.errors import install_exception_handlers
 from app.core.logging import bind_request_id, clear_request_context, configure_logging, get_logger
 from app.core.redis import PermissionCache, RefreshTokenStore, create_redis, ping_redis
+from app.export.activities import ExportDependencies
+from app.export.gateway import TemporalGateway
+from app.export.storage import build_storage
 from app.mq.metrics import MQ_METRICS
 from app.mq.runtime import ConsumerRuntime, start_consumer_watchdog
+from app.outbox.metrics import outbox_health
 
 logger = get_logger(__name__)
 
@@ -88,6 +92,10 @@ def build_health_router(service_name: str) -> APIRouter:
             if runtime is not None
             else {"status": "disabled", "live": True}
         )
+        outbox = await outbox_health(
+            request.app.state.session_factory,
+            alert_threshold=settings.outbox_alert_threshold,
+        )
         return {
             "status": "ok" if db_ok else "degraded",
             "service": service_name,
@@ -96,6 +104,7 @@ def build_health_router(service_name: str) -> APIRouter:
             "database_pool": pool_usage(request.app.state.engine, settings, service_name),
             "mq_consumer": mq_consumer,
             "mq_metrics": MQ_METRICS.snapshot(),
+            "outbox": outbox,
             "checks": {
                 "database": "ok" if db_ok else "unavailable",
                 "redis": "ok" if redis_ok else "unavailable",
@@ -168,6 +177,22 @@ def create_service_app(
         # SMQ_MQ_CONSUMER_TOPIC. The watchdog exposes liveness via /healthz.
         mq_runtime = start_consumer_watchdog(settings) if service_name == "query-svc" else None
         app.state.mq_runtime = mq_runtime
+        # Export needs object storage; without a secret_ref the endpoints
+        # answer 503 instead of failing at request time. Temporal connects
+        # lazily on the first handoff, so query-svc never blocks on it at boot.
+        export_deps: ExportDependencies | None = None
+        if service_name == "query-svc" and settings.storage_secret_ref:
+            try:
+                export_deps = ExportDependencies(
+                    settings=settings,
+                    session_factory=session_factory,
+                    storage=build_storage(settings),
+                )
+            except Exception:
+                logger.exception("export_storage_not_configured")
+        app.state.export_deps = export_deps
+        temporal_gateway = TemporalGateway(settings) if service_name == "query-svc" else None
+        app.state.temporal_gateway = temporal_gateway
 
         if seed_on_startup and settings.bootstrap_on_startup:
             try:
@@ -182,6 +207,8 @@ def create_service_app(
         finally:
             if mq_runtime is not None:
                 mq_runtime.stop()
+            if temporal_gateway is not None:
+                await temporal_gateway.close()
             await redis.aclose()
             await engine.dispose()
             logger.info("service_stopped", service=service_name)

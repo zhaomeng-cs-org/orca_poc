@@ -178,6 +178,21 @@ class DbPoolTimeoutError(ServiceUnavailableError):
     }
 
 
+class DependencyUnavailableError(ServiceUnavailableError):
+    """A required system dependency (Temporal, storage) is unreachable.
+
+    Uses the system-capacity code ``SMQ-SYS-001`` (HTTP 503): the request was
+    valid, capacity/dependency is the problem, and the client may retry.
+    """
+
+    code = ErrorCode.DB_POOL_TIMEOUT
+    default_message = "A required system dependency is unavailable"
+    default_details: ClassVar[dict[str, Any]] = {
+        "reason": "dependency_unavailable",
+        "retryable": True,
+    }
+
+
 class ImportConcurrencyLimitError(AppError):
     code = ErrorCode.IMPORT_CONCURRENCY_LIMIT
     http_status = status.HTTP_429_TOO_MANY_REQUESTS
