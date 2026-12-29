@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
+import pytest
 from app.core.config import Settings
 from app.datasources.base import SelectResult
 from app.models.query import QuerySession, QuerySql, QueryTurn
@@ -14,6 +15,7 @@ from app.models.rbac import Tenant
 from app.models.semantic import Datasource, Release
 from app.query.orchestrator import AgentTurnGenerator
 from app.schemas.query import ClarifyEvent, DoneEvent, ErrorEvent, SqlCheckedEvent
+from app.services.query import finish_turn
 from app.services.query_audit import SqlTurnRecorder
 from sqlalchemy import func, select
 
@@ -290,3 +292,115 @@ async def test_malicious_sql_in_details_is_stored_verbatim(admin_app: Any) -> No
     assert row.status == "blocked"
     assert row.draft_sql == sql
     assert row.details["rule"]
+
+
+async def _deleted_datasource(app: Any, tenant_id: uuid.UUID) -> uuid.UUID:
+    """Create and delete a datasource, returning the now-dangling id."""
+    async with app.state.session_factory() as session:
+        datasource = Datasource(
+            tenant_id=tenant_id,
+            code=f"stale-{uuid.uuid4().hex[:10]}",
+            name="deleted after publish",
+            dialect="pg",
+            host="localhost",
+            port=5433,
+            database_name="smq",
+            username="smq",
+            secret_ref="env:SMQ_TEST_AUDIT_SECRET",
+        )
+        session.add(datasource)
+        await session.flush()
+        datasource_id = datasource.id
+        await session.delete(datasource)
+        await session.commit()
+    return datasource_id
+
+
+@pytest.mark.parametrize(
+    ("audit_status", "turn_status", "error_code"),
+    [
+        ("blocked", "error", "SMQ-DP-006"),
+        ("ok", "done", None),
+        ("failed", "error", "SMQ-DP-005"),
+    ],
+)
+async def test_terminal_audit_nulls_deleted_refs_instead_of_rolling_back(
+    admin_app: Any,
+    audit_status: str,
+    turn_status: str,
+    error_code: str | None,
+) -> None:
+    """A snapshot reference deleted after publish must not abort the turn.
+
+    Reproduces QA's probe: the generator captured the datasource id before the
+    datasource was deleted, the terminal transaction then wrote that stale id
+    and hit ``fk_dp_query_sql_datasource_id_cp_datasource``. The turn rolled
+    back to ``pending`` with no audit row. The terminal writer must null the
+    reference, annotate ``details.stale_refs`` and commit.
+    """
+    tenant_id, _session_id, turn_id, _release_id = await _seed_turn(admin_app)
+    stale_datasource_id = await _deleted_datasource(admin_app, tenant_id)
+    stale_release_id = uuid.uuid4()  # never existed (cp_release deleted/missing)
+
+    recorder = SqlTurnRecorder(
+        admin_app.state.session_factory,
+        turn_id=turn_id,
+        tenant_id=tenant_id,
+        release_id=stale_release_id,
+        perm_fp="fp-snapshot-1",
+        roles=("analyst",),
+        persist_now=False,
+    )
+    await recorder.finish(
+        status=audit_status,
+        draft_sql="SELECT count(*) AS v FROM orders",
+        rewritten_sql=None if audit_status == "blocked" else "SELECT count(*) FROM orders",
+        datasource_id=stale_datasource_id,
+        error_code=error_code,
+        details={"reason": f"{audit_status}_path"},
+    )
+
+    await finish_turn(
+        admin_app.state.session_factory,
+        turn_id,
+        status=turn_status,
+        error_code=error_code,
+        event_names=[],
+        sql_record=recorder.snapshot(),
+    )
+
+    row = await _row(admin_app, turn_id)
+    assert row.status == audit_status
+    assert row.datasource_id is None
+    assert row.release_id is None
+    assert row.details["reason"] == f"{audit_status}_path"
+    assert row.details["stale_refs"] == {
+        "datasource_id": str(stale_datasource_id),
+        "release_id": str(stale_release_id),
+    }
+
+    async with admin_app.state.session_factory() as session:
+        turn = await session.get(QueryTurn, turn_id)
+    assert turn is not None and turn.status == turn_status
+
+
+async def test_done_turn_without_generator_record_still_gets_audit_row(admin_app: Any) -> None:
+    """Defensive fallback: a done turn may never have zero audit rows."""
+    _tenant_id, _session_id, turn_id, _release_id = await _seed_turn(admin_app)
+
+    await finish_turn(
+        admin_app.state.session_factory,
+        turn_id,
+        status="done",
+        event_names=[],
+        sql_record=None,
+    )
+
+    row = await _row(admin_app, turn_id)
+    assert row.status == "ok"
+    assert row.details["reason"] == "missing_generator_record"
+    assert row.details["turn_status"] == "done"
+
+    async with admin_app.state.session_factory() as session:
+        turn = await session.get(QueryTurn, turn_id)
+    assert turn is not None and turn.status == "done"

@@ -113,7 +113,9 @@ class QuerySql(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
 
     ``status`` is ``ok`` / ``blocked`` / ``failed`` / ``clarify`` (an in-flight
     statement is inserted as ``running`` before execution and finalised in the
-    turn's terminal transaction). ``draft_sql`` is exactly what the model
+    turn's terminal transaction). ``unknown`` is only a defensive fallback when
+    a terminal turn reaches persistence without a generator record.
+    ``draft_sql`` is exactly what the model
     produced; ``rewritten_sql`` is the safety layer output that actually ran.
     A blocked statement keeps its draft for audit but is never executed.
 

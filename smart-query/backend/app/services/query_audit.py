@@ -32,6 +32,45 @@ def sql_fingerprint(sql: str | None) -> str | None:
     return hashlib.sha256(sql.encode("utf-8")).hexdigest()
 
 
+async def drop_unknown_refs(
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    record: SqlAuditRecord,
+) -> dict[str, str]:
+    """Null references that no longer exist and record them in ``details``.
+
+    Audit is informational: a snapshot can reference a datasource or release
+    that was deleted before the turn finished. Writing that id would trip the
+    ``dp_query_sql`` foreign keys, roll back the terminal transaction and leave
+    the turn running with no audit row. Callers must run this before every
+    ``dp_query_sql`` write (enforced by ``tests/test_query_sql_write_guard.py``).
+    """
+    stale: dict[str, str] = {}
+    if record.datasource_id is not None:
+        datasource = await session.get(Datasource, record.datasource_id)
+        if datasource is None or datasource.tenant_id != tenant_id:
+            stale["datasource_id"] = str(record.datasource_id)
+            record.datasource_id = None
+    if record.release_id is not None:
+        release = await session.scalar(
+            select(Release).where(
+                Release.release_id == record.release_id,
+                Release.tenant_id == tenant_id,
+            )
+        )
+        if release is None:
+            stale["release_id"] = str(record.release_id)
+            record.release_id = None
+    if stale:
+        details = dict(record.details or {})
+        previous = details.get("stale_refs")
+        merged = dict(previous) if isinstance(previous, dict) else {}
+        merged.update(stale)
+        details["stale_refs"] = merged
+        record.details = details
+    return stale
+
+
 @dataclass(slots=True)
 class SqlAuditRecord:
     """All mutable fields of one ``dp_query_sql`` row."""
@@ -160,20 +199,8 @@ class SqlTurnRecorder:
             await session.commit()
 
     async def _drop_unknown_refs(self, session: AsyncSession, record: SqlAuditRecord) -> None:
-        """Audit is informational: a stale snapshot reference must not abort it."""
-        if record.datasource_id is not None:
-            datasource = await session.get(Datasource, record.datasource_id)
-            if datasource is None or datasource.tenant_id != self.tenant_id:
-                record.datasource_id = None
-        if record.release_id is not None:
-            release = await session.scalar(
-                select(Release).where(
-                    Release.release_id == record.release_id,
-                    Release.tenant_id == self.tenant_id,
-                )
-            )
-            if release is None:
-                record.release_id = None
+        """Backward-compatible wrapper around :func:`drop_unknown_refs`."""
+        await drop_unknown_refs(session, self.tenant_id, record)
 
     # -- terminal outcome -------------------------------------------------
     async def finish(
@@ -241,6 +268,7 @@ class SqlTurnRecorder:
 __all__ = [
     "SqlAuditRecord",
     "SqlTurnRecorder",
+    "drop_unknown_refs",
     "sql_fingerprint",
     "upsert_sql_record",
 ]

@@ -15,7 +15,7 @@ from app.models.query import QuerySession, QueryTurn
 from app.models.semantic import Release
 from app.query.generators import TurnHistory
 from app.schemas.query import TurnCreate
-from app.services.query_audit import SqlAuditRecord, upsert_sql_record
+from app.services.query_audit import SqlAuditRecord, drop_unknown_refs, upsert_sql_record
 from app.services.quota import effective_quota
 from app.services.release import active_activation
 
@@ -245,8 +245,26 @@ async def _apply_sql_audit(
                 "error_code": turn.error_code,
                 "details": {"reason": "terminal_error_without_generator_record"},
             }
+        elif turn.status == "done":
+            # A done turn must still own an audit row. This path is currently
+            # unreachable (a done turn always has a generator record) but the
+            # fallback keeps "terminal turn implies an audit row" true if a
+            # future generator forgets to call the recorder.
+            sql_record = {
+                "status": "ok",
+                "details": {
+                    "reason": "missing_generator_record",
+                    "turn_status": turn.status,
+                },
+            }
         else:
-            return
+            sql_record = {
+                "status": "unknown",
+                "details": {
+                    "reason": "missing_generator_record",
+                    "turn_status": turn.status,
+                },
+            }
     record = SqlAuditRecord(
         status=str(sql_record.get("status") or "failed"),
         draft_sql=sql_record.get("draft_sql"),
@@ -261,6 +279,10 @@ async def _apply_sql_audit(
         details=dict(sql_record.get("details") or {}),
         explain=dict(sql_record.get("explain") or {}),
     )
+    # The generator may have captured a datasource/release that was deleted
+    # before this terminal transaction. Never let a stale audit reference roll
+    # the turn back; null it and annotate details.stale_refs instead.
+    await drop_unknown_refs(session, turn.tenant_id, record)
     await upsert_sql_record(
         session,
         turn_id=turn.id,
