@@ -7,6 +7,7 @@ from app.admin.api.v1 import (
     audit,
     auth,
     datasources,
+    query_history,
     quota,
     rbac,
     release,
@@ -21,6 +22,7 @@ api_router.include_router(semantic.router)
 api_router.include_router(release.router)
 api_router.include_router(quota.router)
 api_router.include_router(audit.router)
+api_router.include_router(query_history.router)
 api_router.include_router(agents.router)
 
 __all__ = ["api_router"]

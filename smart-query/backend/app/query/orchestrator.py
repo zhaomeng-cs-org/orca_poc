@@ -584,6 +584,8 @@ class AgentTurnGenerator:
                         "reason": "executed",
                         "attempt": attempt + 1,
                         "applied_policies": effective.applied_policies,
+                        "metrics": [str(item.get("code")) for item in intent.metrics],
+                        "tables": [str(item.get("table_name")) for item in intent.tables],
                         "generator": "agentscope",
                     },
                 )
@@ -619,6 +621,8 @@ class AgentTurnGenerator:
                     "rule": last_error.details.get("rule"),
                     "location": last_error.details.get("location"),
                     "attempts": MAX_SQL_ATTEMPTS,
+                    "metrics": [str(item.get("code")) for item in intent.metrics],
+                    "tables": [str(item.get("table_name")) for item in intent.tables],
                     "generator": "agentscope",
                 },
             )
