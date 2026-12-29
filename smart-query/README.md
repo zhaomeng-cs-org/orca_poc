@@ -128,6 +128,12 @@ curl -s http://127.0.0.1:8001/api/v1/admin/auth/me/permissions \
 | `SMQ_TURN_MAX_TOOL_CALLS` | `20` | 单轮工具调用硬上限，由 toolkit 包装层强制执行；超限以既有 `SMQ-DP-004` 终态返回 |
 | `SMQ_LITELLM_API_BASE` | 空 | LiteLLM 网关地址 |
 | `SMQ_LITELLM_API_KEY` | 空 | LiteLLM 网关密钥（SecretStr） |
+| `SMQ_MQ_EVENT_TOPIC` | `smq-events` | Tier A outbox relay 投递主题 |
+| `SMQ_MQ_CONSUMER_TOPIC` | 空 | query-svc 拉取消费的主题；主链路需与 `SMQ_MQ_EVENT_TOPIC` 一致 |
+| `SMQ_MQ_BUSINESS_EVENTS_ENABLED` | `false` | Tier B（`query.completed/failed/slow`）直发开关 |
+
+事件主链路（生产者位置、消费注册点、30s 轮询常量、`/healthz.release_sync` 样例、
+测试名与真实 broker 手工验证状态）见 `docs/mq-mainlink.md`。
 
 后端从 `.env` 读取（在 `backend/` 下运行时也会尝试 `../.env`）。前端使用 `VITE_ADMIN_API_BASE` / `VITE_QUERY_API_BASE`，默认走相对路径由 Vite 代理。
 
