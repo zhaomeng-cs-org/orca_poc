@@ -1,0 +1,145 @@
+# Minimal CI: four jobs, each a thin wrapper around a Makefile target.
+#
+# The commands live in smart-query/Makefile (`ci-lint`, `ci-frontend`,
+# `ci-test`, `ci-contract`); this workflow only provisions the toolchain and the
+# PostgreSQL/Redis services. `make ci` runs the same targets locally, so there
+# is no second copy of the checks to drift.
+#
+# Deliberately out of scope: image builds, registry pushes and deployments.
+name: ci
+
+on:
+  push:
+    branches: [main, smq-m3]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    # The project (Makefile, backend/, frontend/) lives in smart-query/.
+    working-directory: smart-query
+
+jobs:
+  # ---------------------------------------------------------------------
+  # 1. Backend static analysis: ruff check + ruff format --check + mypy.
+  # ---------------------------------------------------------------------
+  lint:
+    name: ruff + mypy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.9.28"
+          python-version: "3.12"
+          enable-cache: true
+      - run: make ci-deps-backend
+      - run: make ci-lock
+      - run: make ci-lint
+
+  # ---------------------------------------------------------------------
+  # 2. Frontend: eslint + prettier, vue-tsc, vitest, production build.
+  # ---------------------------------------------------------------------
+  frontend:
+    name: frontend lint + vue-tsc + test + build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: smart-query/frontend/package-lock.json
+      - run: make ci-deps-frontend
+      - run: make ci-frontend
+
+  # ---------------------------------------------------------------------
+  # 3. Backend test suite on real PostgreSQL 16 + Redis 7.
+  # ---------------------------------------------------------------------
+  pytest:
+    name: pytest -n 4
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: smq
+          POSTGRES_PASSWORD: smq
+          POSTGRES_DB: smq
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U smq -d smq"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      # The suite drops and recreates this database on every run.
+      SMQ_TEST_DATABASE_URL: postgresql+asyncpg://smq:smq@localhost:5432/smq_test
+      SMQ_TEST_REDIS_URL: redis://localhost:6379/15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.9.28"
+          python-version: "3.12"
+          enable-cache: true
+      - run: make ci-deps-backend
+      - run: make ci-test
+
+  # ---------------------------------------------------------------------
+  # 4. Contract drift: docs/openapi/*.json vs live schemas, SSE artifact vs
+  #    app/core/contracts.py. Needs the same services because the test suite's
+  #    session fixture resets a database.
+  # ---------------------------------------------------------------------
+  contract:
+    name: OpenAPI + SSE drift
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: smq
+          POSTGRES_PASSWORD: smq
+          POSTGRES_DB: smq
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U smq -d smq"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      SMQ_TEST_DATABASE_URL: postgresql+asyncpg://smq:smq@localhost:5432/smq_test
+      SMQ_TEST_REDIS_URL: redis://localhost:6379/15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.9.28"
+          python-version: "3.12"
+          enable-cache: true
+      - run: make ci-deps-backend
+      - run: make ci-contract
