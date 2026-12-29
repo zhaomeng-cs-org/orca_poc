@@ -805,7 +805,7 @@ make test-serial   # uv run pytest —— 仅排查用
 - **CI 与本地的主跑法都是 `pytest -n 4`（`make test`）**。串行（`make test-serial`）
   只用于定位单个失败，**串行绿不能作为测试隔离性的证据**：顺序依赖、共享状态、
   未隔离的 fixture 只有在并行/打乱顺序时才会暴露。
-- `pytest` + `pytest-asyncio` + `httpx.AsyncClient` + `asgi-lifespan`，真实走 ASGI 与 PostgreSQL/Redis；当前全量 `-n 4` 为 **437 passed, 9 skipped**（含导出 17 条、SQL 留痕 12 条、写入点结构守卫 5 条、`/healthz.outbox` 4 条、OpenAPI 漂移 4 条、SSE 契约 13 条）。9 个 skip 为 6 条真实 MQ spike（未加 `--run-mq`）+ 3 条 LiteLLM live smoke；dpsql 分支报告的 4 skip 是其环境未安装 mq extra 时整个 `test_mq_spike` 模块只记 1 个 skip（+3 条 LLM），本环境装了 mq extra，故按 6 个用例分别 skip。
+- `pytest` + `pytest-asyncio` + `httpx.AsyncClient` + `asgi-lifespan`，真实走 ASGI 与 PostgreSQL/Redis；当前全量 `-n 4` 为 **438 passed, 9 skipped**（含导出 17 条、SQL 留痕 13 条、写入点结构守卫 5 条、`/healthz.outbox` 4 条、OpenAPI 漂移 4 条、SSE 契约 13 条）。9 个 skip 为 6 条真实 MQ spike（未加 `--run-mq`）+ 3 条 LiteLLM live smoke；dpsql 分支报告的 4 skip 是其环境未安装 mq extra 时整个 `test_mq_spike` 模块只记 1 个 skip（+3 条 LLM），本环境装了 mq extra，故按 6 个用例分别 skip。
 - `pytest -n 4`（pytest-xdist）：每个 worker 使用独立测试库 `smq_test_gwN` 与 Redis 逻辑 DB（xdist 下固定为 1..N），互不 DROP/flush 干扰。
 - 会话开始时 DROP/CREATE 独立测试库 `smq_test`，执行 `alembic upgrade head`，并 flush Redis DB 15 —— 可重复运行。`tests/test_migration_0004.py` 另建临时库，在 0003 上灌入旧权限/角色/用户数据后升级到 head，断言旧授权直接映射为新码、无重复 link、孤立码被删。
 - **并行 worktree 必须换独立测试库**：默认测试库 `smq_test`（以及 xdist 的 `smq_test_gwN`）是**整机共享**的；两个 worktree 同时跑 pytest 时，会话开始的 `DROP DATABASE ... WITH (FORCE)` 会互相打断（表现为迁移版本错乱、表突然消失）。并行工作区请各自指定独立库名，例如
@@ -842,7 +842,7 @@ make test-serial   # uv run pytest —— 仅排查用
   - `202612291300` 迁移：空库升级建 `cp_outbox`（JSONB/状态/唯一 event_id/索引）、降级删除、再次升级，`alembic check` 通过。
   - `202612291400` 迁移：空库升级建 `dp_export_task`（状态/格式 CHECK、外键、租户+创建时间索引）、`downgrade base` 后再次升级，`alembic check` 通过。
   - CSV 导出（17 条）：3 页导出 BOM/表头/5 行、同页重试不重复计数、整单重跑复用最终对象；每页 `LIMIT/OFFSET` 由安全层产生；起始无 `query:export` 直接失败且零分片；第 3 页前撤销权限 → 1–2 页分片保留、第 3 页不写、`failed` 且错误信息无凭据；`monkeypatch` 在第 3 页翻转权限判定（断言每页各一次 RBAC 查询）；20 s 上限是模块常量且 `Settings` 无对应字段、超时转工作流而非抛错；presign TTL/重复签名；同步完成 202 + 进度接口每次重签且他人任务 404/无权限 403、Temporal 不可用 503 `SMQ-SYS-001`；新契约：只传 `turn_id` 成功、携带 `sql_text`/`sql_ir_hash` → 422 `field_errors`、他人 turn 404、`blocked` turn 422 且零执行、执行 SQL 来自 turn 记录（任务行 `guarded_sql`/`source_sql` 与 turn 行一致）、导出前撤销权限 → 失败且零执行。
-  - SQL 留痕（12 条）：成功 turn 落 `status=ok` 且 `rewritten_sql` 等于 `sql_checked`、`row_count`/`duration_ms`/release/perm_fp/role 快照齐全；执行器执行瞬间库内已是 `running` 行（证明先落库再执行）；恶意 SQL → `blocked` + `details.rule` 且适配器零调用；执行失败 → `failed` + `SMQ-DP-005`；clarify → `clarify` 且 SQL 列为空、`details` 含意图/澄清问题/字段；`DROP TABLE` 原文入库但零执行；blocked/ok/failed 终态在数据源与 release 已被删除时不再触发外键回滚，引用置 NULL 并在 `details.stale_refs` 留证；ok/failed 路径 `finish` 合并而非重建 details，`prepare` 阶段记下的 stale 注解会保留；done 但无生成器记录时兜底写 `status=ok` + `missing_generator_record`。
+  - SQL 留痕（13 条）：成功 turn 落 `status=ok` 且 `rewritten_sql` 等于 `sql_checked`、`row_count`/`duration_ms`/release/perm_fp/role 快照齐全；执行器执行瞬间库内已是 `running` 行（证明先落库再执行）；恶意 SQL → `blocked` + `details.rule` 且适配器零调用；执行失败 → `failed` + `SMQ-DP-005`；clarify → `clarify` 且 SQL 列为空、`details` 含意图/澄清问题/字段；`DROP TABLE` 原文入库但零执行；blocked/ok/failed 终态在数据源与 release 已被删除时不再触发外键回滚，引用置 NULL 并在 `details.stale_refs` 留证；ok/failed 路径 `finish` 合并而非重建 details，`prepare` 阶段记下的 stale 注解会保留；`upsert_sql_record` 更新时同样合并 details（旧键不丢、同键新值覆盖，见 §16.1）；done 但无生成器记录时兜底写 `status=ok` + `missing_generator_record`。
   - SQL 写入点结构守卫（5 条）：AST 扫描 `app/`，所有 `upsert_sql_record` 调用点必须先调用 `drop_unknown_refs`（含 import 别名解析），且 `dp_query_sql` 只能由该 helper 构造/更新；另扫描 `text()` 里出现 `dp_query_sql` 的 INSERT/UPDATE/DELETE 原生写入并直接判红。**能力边界（防回退启发式，不是结构保证）**：它只证明“同一函数内更早行号存在净化调用”，无法识别 `if False` 死分支、对另一个 record 净化、`getattr`/局部函数别名间接调用、非 `text()` 包裹的原生 SQL（如 `conn.execute("INSERT ...")`）、`QuerySql.__table__`/`bulk_insert_mappings` 等写法；当前生产代码没有这些用法，新增终态写入路径仍需人工评审。
   - `202612291500` 迁移：空库 `upgrade head` 单一 head、`dp_query_sql` 新列/唯一 `turn_id`、`dp_export_task` 改为 `guarded_sql|source_sql`、降级回 `202612291400` 恢复旧列名后再次升级，`alembic check` 通过。
   - `/healthz.outbox`（4 条）：3 条 2 分钟前 + 2 条新 pending → `pending_total/+5`、`pending_stuck_over_2m/+3`；超过 100 条旧 pending → `degraded=true` 但 HTTP 200 且其它字段正常；admin/query 两个服务都有该片段；查询失败只把 outbox 片段变成 `{error}`，不影响 `checks.database`。
@@ -946,3 +946,15 @@ M3 收尾有两项 release blocker：**真实 RocketMQ 主链路**与 **MinIO �
 | **MinIO 对象存储** | **仍未验证（阻塞）** | 本环境无法匿名拉取 `minio/minio` / `minio/mc`（Docker Hub 与 Quay 均 `access denied`），导出链路实测用的是 moto S3 兼容服务。放行前必须：可拉取 MinIO 镜像 → `make export-up` → 用真实 MinIO 重跑导出并检查控制台与 presigned 下载，详见 §8.13。 |
 
 可复用的连续主链路验证脚本：[`scripts/verify-mq-mainlink.sh`](scripts/verify-mq-mainlink.sh)（不要求 CI 运行）。
+
+
+## 16. 代码规约
+
+### 16.1 审计与详情类 JSON 一律合并写入（项目规约）
+
+**审计与详情类 JSON 字段一律合并写入，禁止整体重建。** 适用于 `details` / `detail` / `trace` / 事件 payload 等会被多次写入的 JSON 列：更新已有行时不得写 `details=details or {}`、`row.details = new_dict` 这类整体替换，必须用 `{**old, **new}` 或按字段合并，同键以较新的值为准。原因：`prepare` 阶段写入的 `stale_refs`、`attempt` 等注解会被终态写入静默覆盖；今天丢的是注解，明天丢的可能是审计证据。`dp_query_sql` 已按此实现：`upsert_sql_record` 在更新时合并 `details`，`SqlTurnRecorder.finish` 以 `prepare` 的 details 为基底合并。
+
+### 16.2 终态写入与引用净化（项目规约）
+
+- 写 `dp_query_sql` 前必须调用 `drop_unknown_refs`；只允许 `upsert_sql_record` 作为唯一底层写入 helper，禁止用原生 SQL 或 `QuerySql.__table__` 直写。
+- `tests/test_query_sql_write_guard.py` 是**防回退启发式，不是结构保证**：它检查“同一函数内、更早行号存在净化调用”，模块级 `import ... as` 别名会被解析；`if False` 死分支、对另一个 record 净化、`getattr`/局部函数等运行时间接别名、非 `text()` 包裹的原生 SQL（如 `conn.execute("INSERT ...")`）、`QuerySql.__table__` / bulk 写入**均不在覆盖范围**。**新增终态写入路径必须人工确认。**

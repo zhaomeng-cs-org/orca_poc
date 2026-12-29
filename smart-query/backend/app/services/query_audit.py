@@ -132,6 +132,11 @@ async def upsert_sql_record(
         session.add(row)
     else:
         for key, value in values.items():
+            if key == "details":
+                # Audit/details JSON is append-only by convention: an update
+                # must not erase keys an earlier writer (e.g. prepare) added.
+                # The newer record wins on conflicts.
+                value = {**(row.details or {}), **(value or {})}
             setattr(row, key, value)
         row.perm_fp = perm_fp
         row.role_snapshot = list(roles)

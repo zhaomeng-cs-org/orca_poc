@@ -16,7 +16,7 @@ from app.models.semantic import Datasource, Release
 from app.query.orchestrator import AgentTurnGenerator
 from app.schemas.query import ClarifyEvent, DoneEvent, ErrorEvent, SqlCheckedEvent
 from app.services.query import finish_turn
-from app.services.query_audit import SqlTurnRecorder
+from app.services.query_audit import SqlAuditRecord, SqlTurnRecorder, upsert_sql_record
 from sqlalchemy import func, select
 
 from tests.test_query_orchestrator import (
@@ -478,4 +478,43 @@ async def test_executed_paths_keep_stale_datasource_annotation(admin_app: Any, s
     assert row.details["stale_refs"] == {
         "datasource_id": str(datasource_id),
         "release_id": str(stale_release_id),
+    }
+
+
+async def test_upsert_merges_details_json_instead_of_replacing(admin_app: Any) -> None:
+    """The single writer merges details too: later writers cannot erase keys."""
+    tenant_id, _session_id, turn_id, _release_id = await _seed_turn(admin_app)
+    first = SqlAuditRecord(
+        status="running",
+        details={"attempt": 1, "stale_refs": {"release_id": "gone"}},
+    )
+    second = SqlAuditRecord(status="ok", details={"reason": "executed"})
+
+    async with admin_app.state.session_factory() as session:
+        await upsert_sql_record(
+            session,
+            turn_id=turn_id,
+            tenant_id=tenant_id,
+            record=first,
+            perm_fp="fp-1",
+            roles=("analyst",),
+        )
+        await session.commit()
+    async with admin_app.state.session_factory() as session:
+        await upsert_sql_record(
+            session,
+            turn_id=turn_id,
+            tenant_id=tenant_id,
+            record=second,
+            perm_fp="fp-2",
+            roles=("analyst",),
+        )
+        await session.commit()
+
+    row = await _row(admin_app, turn_id)
+    assert row.status == "ok"
+    assert row.details == {
+        "attempt": 1,
+        "stale_refs": {"release_id": "gone"},
+        "reason": "executed",
     }
