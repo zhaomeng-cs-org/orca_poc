@@ -1,0 +1,281 @@
+/**
+ * Admin control-plane API (datasources, semantic layer, releases).
+ *
+ * Every entity/request type is taken from the generated OpenAPI artefact
+ * (`npm run gen:api`); nothing here re-declares a contract shape.
+ */
+import type { components } from '@/api/generated/admin'
+import { apiRequest } from './client'
+
+type Schemas = components['schemas']
+
+export type DatasourceRead = Schemas['DatasourceRead']
+export type DatasourceCreate = Schemas['DatasourceCreate']
+export type DatasourceUpdate = Schemas['DatasourceUpdate']
+export type DatasourceList = Schemas['DatasourceList']
+export type DatasourceTestRequest = Schemas['DatasourceTestRequest']
+export type ProbeResponse = Schemas['ProbeResponse']
+
+export type SemanticModelRead = Schemas['SemanticModelRead']
+export type SemanticModelCreate = Schemas['SemanticModelCreate']
+export type SemanticModelUpdate = Schemas['SemanticModelUpdate']
+export type SemanticModelList = Schemas['SemanticModelList']
+export type TableRead = Schemas['TableRead']
+export type TableList = Schemas['TableList']
+export type MetricRead = Schemas['MetricRead']
+export type MetricCreate = Schemas['MetricCreate']
+export type MetricUpdate = Schemas['MetricUpdate']
+export type MetricList = Schemas['MetricList']
+export type ValidationIssue = Schemas['ValidationIssue']
+export type ValidationResponse = Schemas['ValidationResponse']
+export type GraphResponse = Schemas['GraphResponse']
+export type ImportResponse = Schemas['ImportResponse']
+
+export type ReleaseRead = Schemas['ReleaseRead']
+export type ReleaseCreate = Schemas['ReleaseCreate']
+export type ReleaseList = Schemas['ReleaseList']
+export type ReleasePublishRequest = Schemas['ReleasePublishRequest']
+export type ReleasePublishResult = Schemas['ReleasePublishResult']
+export type ReleaseRollbackRequest = Schemas['ReleaseRollbackRequest']
+export type ReleaseRollbackResult = Schemas['ReleaseRollbackResult']
+export type ActivationRead = Schemas['ActivationRead']
+
+/** Backend `ImportRequest` has no OpenAPI body (the route parses it by hand). */
+export interface ImportJsonBody {
+  format: 'yaml' | 'csv'
+  dry_run: boolean
+  content?: string | null
+  tables?: string | null
+  columns?: string | null
+  metrics?: string | null
+}
+
+function query(params: Record<string, string | number | undefined>): string {
+  const search = new URLSearchParams()
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== '') search.set(key, String(value))
+  }
+  const serialized = search.toString()
+  return serialized ? `?${serialized}` : ''
+}
+
+// ---------------------------------------------------------------------------
+// datasources
+// ---------------------------------------------------------------------------
+export function listDatasources(
+  token: string,
+  params: { limit?: number; offset?: number; dialect?: string; status?: string } = {},
+): Promise<DatasourceList> {
+  return apiRequest<DatasourceList>('admin', `/datasources${query(params)}`, { token })
+}
+
+export function getDatasource(token: string, id: string): Promise<DatasourceRead> {
+  return apiRequest<DatasourceRead>('admin', `/datasources/${id}`, { token })
+}
+
+export function createDatasource(token: string, body: DatasourceCreate): Promise<DatasourceRead> {
+  return apiRequest<DatasourceRead>('admin', '/datasources', { method: 'POST', body, token })
+}
+
+export function updateDatasource(
+  token: string,
+  id: string,
+  body: DatasourceUpdate,
+): Promise<DatasourceRead> {
+  return apiRequest<DatasourceRead>('admin', `/datasources/${id}`, {
+    method: 'PATCH',
+    body,
+    token,
+  })
+}
+
+export function deleteDatasource(token: string, id: string): Promise<null> {
+  return apiRequest<null>('admin', `/datasources/${id}`, { method: 'DELETE', token })
+}
+
+export function testDatasource(token: string, id: string): Promise<ProbeResponse> {
+  return apiRequest<ProbeResponse>('admin', `/datasources/${id}/test`, {
+    method: 'POST',
+    token,
+  })
+}
+
+export function testUnsavedDatasource(
+  token: string,
+  body: DatasourceTestRequest,
+): Promise<ProbeResponse> {
+  return apiRequest<ProbeResponse>('admin', '/datasources/test', {
+    method: 'POST',
+    body,
+    token,
+  })
+}
+
+// ---------------------------------------------------------------------------
+// semantic models / tables / metrics
+// ---------------------------------------------------------------------------
+export function listSemanticModels(
+  token: string,
+  params: { limit?: number; offset?: number; name?: string } = {},
+): Promise<SemanticModelList> {
+  return apiRequest<SemanticModelList>('admin', `/semantic-models${query(params)}`, { token })
+}
+
+export function getSemanticModel(token: string, id: string): Promise<SemanticModelRead> {
+  return apiRequest<SemanticModelRead>('admin', `/semantic-models/${id}`, { token })
+}
+
+export function createSemanticModel(
+  token: string,
+  body: SemanticModelCreate,
+): Promise<SemanticModelRead> {
+  return apiRequest<SemanticModelRead>('admin', '/semantic-models', {
+    method: 'POST',
+    body,
+    token,
+  })
+}
+
+export function updateSemanticModel(
+  token: string,
+  id: string,
+  body: SemanticModelUpdate,
+): Promise<SemanticModelRead> {
+  return apiRequest<SemanticModelRead>('admin', `/semantic-models/${id}`, {
+    method: 'PATCH',
+    body,
+    token,
+  })
+}
+
+export function listTables(
+  token: string,
+  modelId: string,
+  params: { limit?: number; offset?: number; name?: string } = {},
+): Promise<TableList> {
+  return apiRequest<TableList>('admin', `/semantic-models/${modelId}/tables${query(params)}`, {
+    token,
+  })
+}
+
+export function listMetrics(
+  token: string,
+  modelId: string,
+  params: { limit?: number; offset?: number; code?: string } = {},
+): Promise<MetricList> {
+  return apiRequest<MetricList>('admin', `/semantic-models/${modelId}/metrics${query(params)}`, {
+    token,
+  })
+}
+
+export function createMetric(
+  token: string,
+  modelId: string,
+  body: MetricCreate,
+): Promise<MetricRead> {
+  return apiRequest<MetricRead>('admin', `/semantic-models/${modelId}/metrics`, {
+    method: 'POST',
+    body,
+    token,
+  })
+}
+
+export function updateMetric(
+  token: string,
+  metricId: string,
+  body: MetricUpdate,
+): Promise<MetricRead> {
+  return apiRequest<MetricRead>('admin', `/metrics/${metricId}`, {
+    method: 'PATCH',
+    body,
+    token,
+  })
+}
+
+export function validateModel(token: string, modelId: string): Promise<ValidationResponse> {
+  return apiRequest<ValidationResponse>('admin', `/semantic-models/${modelId}/validate`, {
+    method: 'POST',
+    token,
+  })
+}
+
+export function modelGraph(token: string, modelId: string): Promise<GraphResponse> {
+  return apiRequest<GraphResponse>('admin', `/semantic-models/${modelId}/graph`, { token })
+}
+
+/**
+ * Import YAML/CSV. `multipart` posts one `file` part plus `dry_run`; the JSON
+ * transport posts the same content to the same URL as ImportRequest.
+ */
+export function importSemantic(
+  token: string,
+  modelId: string,
+  options: { file?: File | null; dryRun: boolean } | { json: ImportJsonBody },
+): Promise<ImportResponse> {
+  const path = `/semantic-models/${modelId}/import`
+  if ('json' in options) {
+    return apiRequest<ImportResponse>('admin', path, {
+      method: 'POST',
+      body: options.json,
+      token,
+    })
+  }
+  const form = new FormData()
+  form.set('dry_run', options.dryRun ? 'true' : 'false')
+  if (options.file) form.set('file', options.file)
+  return apiRequest<ImportResponse>('admin', path, { method: 'POST', formData: form, token })
+}
+
+// ---------------------------------------------------------------------------
+// releases
+// ---------------------------------------------------------------------------
+export function listReleases(
+  token: string,
+  params: { limit?: number; offset?: number; status?: string } = {},
+): Promise<ReleaseList> {
+  return apiRequest<ReleaseList>('admin', `/releases${query(params)}`, { token })
+}
+
+export function getRelease(token: string, id: string): Promise<ReleaseRead> {
+  return apiRequest<ReleaseRead>('admin', `/releases/${id}`, { token })
+}
+
+export function createRelease(token: string, body: ReleaseCreate): Promise<ReleaseRead> {
+  return apiRequest<ReleaseRead>('admin', '/releases', { method: 'POST', body, token })
+}
+
+export function publishRelease(
+  token: string,
+  id: string,
+  body: ReleasePublishRequest,
+): Promise<ReleasePublishResult> {
+  return apiRequest<ReleasePublishResult>('admin', `/releases/${id}/publish`, {
+    method: 'POST',
+    body,
+    token,
+  })
+}
+
+export function rollbackRelease(
+  token: string,
+  id: string,
+  body: ReleaseRollbackRequest,
+): Promise<ReleaseRollbackResult> {
+  return apiRequest<ReleaseRollbackResult>('admin', `/releases/${id}/rollback`, {
+    method: 'POST',
+    body,
+    token,
+  })
+}
+
+export function getActiveRelease(
+  token: string,
+  targetType: string,
+  targetKey?: string,
+): Promise<ActivationRead> {
+  return apiRequest<ActivationRead>(
+    'admin',
+    `/releases/active${query({ target_type: targetType, target_key: targetKey })}`,
+    { token },
+  )
+}
