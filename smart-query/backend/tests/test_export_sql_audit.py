@@ -607,3 +607,56 @@ async def test_snapshot_load_crash_before_execution_records_null_sql_and_stage(
     assert failed.details["stage"] == "snapshot_load"
     assert failed.error_code == str(ErrorCode.INTERNAL_ERROR)
     assert "RuntimeError: snapshot store unavailable" in (failed.error_message or "")
+
+
+async def test_missing_release_during_page_load_records_snapshot_stage(
+    query_app: FastAPI,
+    audit_owner: uuid.UUID,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RELEASE_NOT_FOUND is mapped, but it is still a snapshot-load failure."""
+    release_id = await _create_release(query_app, SNAPSHOT)
+    dataset = FakeDatasetExecutor(_rows(5))
+    deps = ExportDependencies(
+        settings=query_app.state.settings,
+        session_factory=query_app.state.session_factory,
+        storage=FakeStorage(),
+        executor_provider=FakeProvider(dataset),
+    )
+    activities.configure(deps)
+    task_id = await _create_task(
+        query_app,
+        user_id=audit_owner,
+        release_id=release_id,
+        page_size=2,
+    )
+    payload = {"task_id": str(task_id)}
+    await activities.plan_pages(payload)
+
+    real_load = activities._load_release_snapshot
+
+    async def load_a_deleted_release(
+        session_factory: Any, *, tenant_id: uuid.UUID, release_id: uuid.UUID | None
+    ) -> dict[str, Any]:
+        # Run the real loader against an id that no longer exists, which is the
+        # same AppError(RELEASE_NOT_FOUND) a deleted release produces.
+        return await real_load(session_factory, tenant_id=tenant_id, release_id=uuid.uuid4())
+
+    # Patch only the page-time load, so plan_pages above still succeeds.
+    monkeypatch.setattr(activities, "_load_release_snapshot", load_a_deleted_release)
+    with pytest.raises(ApplicationError) as caught:
+        await activities.fetch_page({**payload, "page_no": 1, "page_size": 2})
+    assert caught.value.type == str(ErrorCode.RELEASE_NOT_FOUND)
+
+    # Nothing but COUNT(*) reached the adapter: the page never executed.
+    assert all("__smq_count" in sql for sql, _, _ in dataset.calls)
+
+    rows = await _export_rows(query_app, task_id)
+    assert [row.page_no for row in rows] == [0, 1]
+    failed = rows[1]
+    assert failed.page_no == 1
+    assert failed.executed_sql is None
+    assert failed.row_count is None
+    assert failed.details["audit_kind"] == "page"
+    assert failed.details["stage"] == "snapshot_load"
+    assert failed.error_code == str(ErrorCode.RELEASE_NOT_FOUND)

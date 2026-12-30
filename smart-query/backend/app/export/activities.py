@@ -539,7 +539,9 @@ async def fetch_page(payload: dict[str, Any]) -> dict[str, Any]:
         await _verify_identity(task=task, snapshot=snapshot)
     except ApplicationError as exc:
         # Permission/identity failures never reach the adapter but still leave
-        # a failed-page audit row (executed_sql is NULL).
+        # a failed-page audit row (executed_sql is NULL). A mapped snapshot
+        # failure (e.g. RELEASE_NOT_FOUND) must also carry its stage so every
+        # snapshot-load failure is distinguishable from the permission path.
         await _record_failed_page(
             deps,
             task,
@@ -547,6 +549,7 @@ async def fetch_page(payload: dict[str, Any]) -> dict[str, Any]:
             duration_ms=int((time.perf_counter() - page_started) * 1000),
             error_code=str(exc.type or ErrorCode.SQL_EXECUTION_FAILED),
             error_message=str(exc)[:2000],
+            stage="snapshot_load" if pre_stage == "snapshot_load" else None,
         )
         raise
     except Exception as exc:
