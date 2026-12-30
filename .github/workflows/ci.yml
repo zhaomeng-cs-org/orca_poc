@@ -37,6 +37,11 @@ jobs:
           version: "0.9.28"
           python-version: "3.12"
           enable-cache: true
+          # `uv.lock` is not committed (docs/ci-first-run.md), so the default
+          # `**/uv.lock` / `requirements*.txt` glob matches nothing and the
+          # action warns that the cache can never be invalidated. Key the cache
+          # on the declared dependencies instead.
+          cache-dependency-glob: "smart-query/backend/pyproject.toml"
       - run: make ci-deps-backend
       - run: make ci-lock
       - run: make ci-lint
@@ -51,10 +56,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          # No `cache: npm`: run 52660406702 crashed inside npm itself
-          # ("Exit handler never called!") with a cache restored by this
-          # action, and `npm -v` printed nothing on that runner. The npm cache
-          # is cleared and npm is pinned in `make ci-deps-frontend` instead.
+          # No `cache: npm`: run 52660406702 restored a cache from this action
+          # and npm then crashed. Run 52661995518 showed the cache was not the
+          # cause, but a clean cache keeps the install reproducible. npm itself
+          # is pinned in `make ci-deps-frontend`.
           node-version: "22"
       - run: make ci-deps-frontend
       - run: make ci-frontend
@@ -99,6 +104,11 @@ jobs:
           version: "0.9.28"
           python-version: "3.12"
           enable-cache: true
+          # `uv.lock` is not committed (docs/ci-first-run.md), so the default
+          # `**/uv.lock` / `requirements*.txt` glob matches nothing and the
+          # action warns that the cache can never be invalidated. Key the cache
+          # on the declared dependencies instead.
+          cache-dependency-glob: "smart-query/backend/pyproject.toml"
       - run: make ci-deps-backend
       - run: make ci-test
 
@@ -143,5 +153,10 @@ jobs:
           version: "0.9.28"
           python-version: "3.12"
           enable-cache: true
+          # `uv.lock` is not committed (docs/ci-first-run.md), so the default
+          # `**/uv.lock` / `requirements*.txt` glob matches nothing and the
+          # action warns that the cache can never be invalidated. Key the cache
+          # on the declared dependencies instead.
+          cache-dependency-glob: "smart-query/backend/pyproject.toml"
       - run: make ci-deps-backend
       - run: make ci-contract
