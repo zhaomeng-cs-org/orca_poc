@@ -760,7 +760,9 @@ make export-down
 
 - Temporal 与业务共用 PostgreSQL 实例，但数据库独立：`deploy/postgres/init-temporal.sql` 建 `temporal` / `temporal_visibility`；该脚本只在**全新** `smq_pgdata` 卷执行，已有卷需手工 `createdb`（见 compose 注释）。命名空间 `smart-query` 由一次性 `temporal-init` 创建，任务队列 `smq-export`，UI 在 `:8088`。
 - **验证记录（如实）**：`temporalio/auto-setup:1.25.2` 与 `temporalio/ui:2.31.2` 镜像可拉取并实际运行（本环境用 podman `--network host` 启动，指向本地 5433 的 `temporal` 库）；`temporalio/admin-tools:1.25.2` 标签不存在，compose 已改用 `latest` 并需在正式环境改回可复核的固定 tag。启动 `app.export.worker` 后，对一条真实 `dp_export_task`（快照指向本地 PostgreSQL 的 `demo_orders`，5 行、`page_size=2`）执行 `ExportQueryWorkflow`，结果为 `succeeded`、3 页、48 字节，对象内容为 BOM + header + 5 行，presigned URL 可生成——即 **Temporal 工作流/活动/真实数据源链路已实测通过**。
-- **MinIO 未能启动（发布阻塞项）**：本环境拉取 `minio/minio` 与 `minio/mc`（Docker Hub 及 Quay）均返回 `requested access to the resource is denied`（官方镜像需登录/已限制匿名拉取）。上述实测改用 **moto S3 兼容服务**（`python -m moto.server -p 9000`，仅验证用、不加入依赖）完成 put/head/get/presign 的真实 S3 API 路径；`deploy/docker-compose.export.yml` 中的 MinIO 服务与 `minio-init` 建桶逻辑**未在本环境验证**。放行前必须：可匿名/已授权拉取 MinIO 镜像 → `make export-up` → 用真实 MinIO 重跑同一导出并检查 `:9001` 控制台与 presigned 下载。
+- **MinIO 已用本地 Chainguard 镜像实测（2026-12-30）**：官方 `minio/minio` / `minio/mc` 在本环境仍拉取受限（Docker Hub 与 Quay 均 `requested access to the resource is denied`），compose 改用本机已有镜像 `cgr.dev/chainguard/minio:latest`（只含 `minio` 二进制、以 uid 65532 运行；compose 用 `user: "0"` 只为本地命名卷，生产应挂 65532 可写的卷）。该镜像**不含 `mc`/shell**，因此删除了 `minio-init` 建桶容器，改由应用在首次上传时惰性建桶（`S3Storage._ensure_bucket`：`head_bucket` 404 后 `create_bucket`，进程内缓存，见 `tests/test_export.py::test_export_storage_creates_bucket_lazily_on_first_write`）。
+  实测：MinIO 容器（`:9000` API / `:9001` 控制台）+ 真实 Temporal（`--network host`）+ 本地 PostgreSQL 快照，桶 `smq-exports-live` **事先不存在**；跑完 `ExportQueryWorkflow` 后任务 `succeeded`、3 页、48 字节，桶被自动创建且只含该对象；对象为 UTF-8 BOM + `id,amount` + 5 行；`head` 返回 48；预签名 URL `GET` 200（内容一致），过期 1 秒后 403 `Request has expired`，篡改签名 403 `SignatureDoesNotMatch`，匿名访问 403 `AccessDenied`。`SMQ_STORAGE_PRESIGN_TTL_SECONDS=900` 时 URL 带 `X-Amz-Expires=900`（未等满 15 分钟墙钟）。
+  **仍未验证**：`docker-compose.export.yml` / `docker-compose.full.yml` 整栈（本次是等价的手工容器，不是 compose 一键起栈）；`:9001` 控制台页面与浏览器下载；生产对外预签名域名。Chainguard 标签为 `latest`，放行前应固定 digest。
 - 已知限制：分页依赖 turn SQL 自身的 `ORDER BY`（跨页无一致性快照，导出期间数据变化可能出现重复/缺失）；`page_size` 上限 5000（安全层硬上限）而非规格的 50k；Temporal 2 MB 载荷限制；空结果无表头。每页的执行审计见 §8.13.2。
 
 ### 8.13.1 问数 SQL 留痕（`dp_query_sql`，迁移 `202612291500`）
@@ -983,7 +985,7 @@ cd frontend && npm test   # Vitest：图表边界态、权限码、SSE 生成物
 - 审计本块只提供只读查询；管理面不写审计，查询审计写入随数据面 SQL 执行落地。
 - Doris 仅 mock 验证，目标版本 2.1；M3 部署前必须完成 §7.3 的五项真实实例 smoke，通过前 `verification_status` 保持 `unverified`。
 - 用户禁用 / 角色变更目前没有管理接口（M1），失效依赖调用 `invalidate_permissions()`；access token 30 分钟内仍可能命中缓存，显式失效后立即生效。
-- LiteLLM / AgentScope 已接入且业务代码禁止任何厂商 SDK；RocketMQ 5.x gRPC 客户端已完成 spike 与最小封装（`app/mq/`）但**未接入**主链路；Temporal 1.38.0 已接入导出工作流（本地实测通过），MinIO 镜像拉取受限见 §8.13。`app/` 中不出现具体模型 id，角色别名到模型组的映射只在 `deploy/litellm-config.yaml`。
+- LiteLLM / AgentScope 已接入且业务代码禁止任何厂商 SDK；RocketMQ 5.x gRPC 客户端已完成 spike 与最小封装（`app/mq/`）但**未接入**主链路；Temporal 1.38.0 已接入导出工作流（本地实测通过），MinIO 已用本地 `cgr.dev/chainguard/minio:latest` 实测导出与预签名（见 §8.13）。`app/` 中不出现具体模型 id，角色别名到模型组的映射只在 `deploy/litellm-config.yaml`。
 - **迁移编号冲突（M1 变基后已解决）**：M1 分支的 `0009_agent_active_unique` 保留 `0009`；原分支的 `0009_query_turn_clarification` 已重编号为 `202612291100_query_turn_clarification`（文件前缀与 revision 同为日期串），`down_revision` 指向 M1 的 `0009`；`202612291200_query_turn_usage` 的 `down_revision` 指向 `202612291100`。合并后迁移链为 `0008 → 0009 → 202612291100 → 202612291200`，`alembic heads` 只有一个 head（`202612291200`）。两个 M2 迁移的顺序按语义先后排列：先补 `clarification` 列与查询索引，再补按角色汇总的 `usage`。
 
 ## 14. 里程碑
@@ -998,7 +1000,7 @@ cd frontend && npm test   # Vitest：图表边界态、权限码、SSE 生成物
   - **第四块（前端问答页与契约）**：问答页、SSE 状态机、契约产物（OpenAPI + SSE）与生成类型。
   - **第五块（管理面一）**：数据源、语义层、发布与门禁页面。
   - **第六块（管理面二）**：只读历史问答、审计、配额与 Agent 版本页面。
-  - **第七块（交付骨架）**：一镜像四角色的多阶段镜像、Nginx（SSE/5 MiB/路由）、全栈 compose 与 K8s 清单（liveness/readiness、资源、`envFrom`、占位 Secret）、最小 CI（`make ci` + 四 job）、验收清单 [`docs/m3-acceptance.md`](docs/m3-acceptance.md) 与上线前检查单 [`docs/pre-launch-checklist.md`](docs/pre-launch-checklist.md)。仍有两个 release blocker（真实 MinIO 镜像拉取受限、Doris 实例未提供），状态以验收清单为准。
+  - **第七块（交付骨架）**：一镜像四角色的多阶段镜像、Nginx（SSE/5 MiB/路由）、全栈 compose 与 K8s 清单（liveness/readiness、资源、`envFrom`、占位 Secret）、最小 CI（`make ci` + 四 job）、验收清单 [`docs/m3-acceptance.md`](docs/m3-acceptance.md) 与上线前检查单 [`docs/pre-launch-checklist.md`](docs/pre-launch-checklist.md)。仍有两个 release blocker（MinIO 生产镜像来源与固定 digest、Doris 实例未提供；本机已用 `cgr.dev/chainguard/minio:latest` 实测，见 §8.13），状态以验收清单为准。
 
 ## 15. M3 验收与发布阻塞项
 
@@ -1011,9 +1013,9 @@ Doris 五项 smoke、Temporal/MinIO/Nginx 真实拓扑），逐项验证方式�
 | --- | --- | --- |
 | **`dp_query_sql` 四态 + 导出 `turn_id`** | **已验证（2026-12-29）** | 真实 PG16/Redis、隔离库、只测不改；`35 passed`（三个证据文件），全量 `453 passed / 9 skipped`。见 [`docs/m3-acceptance.md`](docs/m3-acceptance.md) 第 1 项。 |
 | **真实 RocketMQ 主链路** | **已验证（2026-12-29，可放行）** | 生产 activation→`cp_outbox` 同事务、relay→真实 broker、消费→Redis 去重与 `release_sync`、同 `event_id` 幂等、broker 停机 30–60s 时 30s 轮询兜底（实测 17.4s）、canary 恢复（51.8s）、`outbox.pending_stuck_over_2m` 2 分钟后 0→3、Tier B 断链不阻塞 SSE。逐条命令、输出与耗时见 [`docs/verification-m3-brokers.md`](docs/verification-m3-brokers.md)；`/healthz` 完整快照见 [`docs/verification-m3-brokers/healthz-query-svc.json`](docs/verification-m3-brokers/healthz-query-svc.json)。现场发现并修复了 Python 3.12 下后台线程竞争首次 import 的 `_DeadlockError`（统一启动预热 `app/core/preload.py` + [ADR-0007](docs/adr/ADR-0007-background-thread-import-preload.md) + 回归测试）。未单独验证项（agent activate、Doris）在文档 §10 列明。 |
-| **MinIO 真实实例导出 + 预签名 15 分钟** | **仍未验证（阻塞）** | 本环境无法拉取 `minio/minio` / `minio/mc`（Docker Hub 与 Quay 均 `access denied`）；自动化用 `FakeStorage`，交付中曾用 moto 手工跑通，但无仓库内证据。放行前必须：可拉取镜像 → 起 MinIO → 导出并手动打开预签名链接、验证 15 分钟后 403，详见 [`docs/m3-acceptance.md`](docs/m3-acceptance.md) 第 3 项与 §8.13。 |
+| **MinIO 真实实例导出 + 预签名 15 分钟** | **本地已验证（2026-12-30）** | 用本地 `cgr.dev/chainguard/minio:latest` 起真实 MinIO（事先无桶），真实 Temporal + 本地 PG 快照跑 `ExportQueryWorkflow`：`succeeded`、3 页、48 字节、桶自动创建；BOM + 5 行；预签名 `GET` 200，过期后 403 `Request has expired`，篡改签名/匿名均 403；TTL 900 见 `X-Amz-Expires=900`（未等满 15 分钟）。compose 整栈、`:9001` 控制台与浏览器下载、生产外部域名仍未验，详见 [`docs/m3-acceptance.md`](docs/m3-acceptance.md) 第 3 项与 §8.13。 |
 | **Doris 五项真实 smoke** | **仍未验证（阻塞）** | 无 Doris 实例，现有仅 aiomysql mock。需 owner 提供 Doris 2.1 只读账号后逐项执行，见 [`docs/m3-acceptance.md`](docs/m3-acceptance.md) 第 4 项。 |
-| **Temporal/MinIO/Nginx 真实拓扑导出** | **未验证** | 仅 ASGI + FakeStorage；真实拓扑依赖 MinIO 镜像，见 [`docs/m3-acceptance.md`](docs/m3-acceptance.md) 第 5 项。 |
+| **Temporal/MinIO/Nginx 真实拓扑导出** | **未验证** | 真实 Temporal + 真实 MinIO 已手工串通（不含 Nginx、未用 compose 一键起栈）；见 [`docs/m3-acceptance.md`](docs/m3-acceptance.md) 第 5 项。 |
 
 可复用的连续主链路验证脚本：[`scripts/verify-mq-mainlink.sh`](scripts/verify-mq-mainlink.sh)（不要求 CI 运行）。
 

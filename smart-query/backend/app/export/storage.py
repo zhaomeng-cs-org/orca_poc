@@ -70,7 +70,10 @@ class S3Storage:
         client: Any = None,
     ) -> None:
         self.bucket = bucket
+        self.region = region
         self.presign_ttl_seconds = presign_ttl_seconds
+        self._bucket_ready = False
+        self._bucket_lock = asyncio.Lock()
         self._client = client or boto3.client(
             "s3",
             endpoint_url=endpoint_url,
@@ -86,6 +89,7 @@ class S3Storage:
         )
 
     async def put(self, key: str, data: bytes, *, content_type: str = CSV_CONTENT_TYPE) -> None:
+        await self._ensure_bucket()
         await self._call(
             "put_object",
             Bucket=self.bucket,
@@ -103,6 +107,7 @@ class S3Storage:
             body.close()
 
     async def put_file(self, key: str, fileobj: Any) -> None:
+        await self._ensure_bucket()
         try:
             await asyncio.to_thread(
                 self._client.upload_fileobj,
@@ -140,6 +145,39 @@ class S3Storage:
 
     async def delete(self, key: str) -> None:
         await self._call("delete_object", Bucket=self.bucket, Key=key)
+
+    async def _ensure_bucket(self) -> None:
+        """Create the bucket on first write (compose has no mc init container).
+
+        Idempotent: HEAD first, create only on 404. Kept lazy so a worker or
+        API process can start before object storage is reachable.
+        """
+        if self._bucket_ready:
+            return
+        async with self._bucket_lock:
+            try:
+                await asyncio.to_thread(self._client.head_bucket, Bucket=self.bucket)
+            except Exception as exc:
+                code = ""
+                if isinstance(exc, ClientError):
+                    code = str(exc.response.get("Error", {}).get("Code", ""))
+                if code not in {"404", "NoSuchBucket", "NotFound"}:
+                    raise StorageError(
+                        "Object storage bucket check failed",
+                        operation="head_bucket",
+                        code=code or None,
+                    ) from exc
+                kwargs: dict[str, Any] = {"Bucket": self.bucket}
+                if self.region and self.region != "us-east-1":
+                    kwargs["CreateBucketConfiguration"] = {"LocationConstraint": self.region}
+                try:
+                    await asyncio.to_thread(self._client.create_bucket, **kwargs)
+                except Exception as create_exc:
+                    raise StorageError(
+                        "Object storage bucket could not be created",
+                        operation="create_bucket",
+                    ) from create_exc
+            self._bucket_ready = True
 
     async def _call(self, operation: str, **kwargs: Any) -> Any:
         method = getattr(self._client, operation)

@@ -119,7 +119,7 @@ CI 只是重跑同一批 Makefile 目标，**不等于“本地绿 = CI 绿”**
 | --- | --- | --- |
 | 1 | `dp_query_sql` 四态落库与导出 `turn_id` | [x] |
 | 2 | 真实 RocketMQ 主链路 | [x] |
-| 3 | MinIO 真实实例导出 + 预签名 15 分钟 | [ ] **BLOCKER** |
+| 3 | MinIO 真实实例导出 + 预签名 15 分钟 | [~] 本地真实 MinIO 已验证；compose 整栈/控制台/15 分钟墙钟未验 |
 | 4 | Doris 五项真实 smoke | [ ] **BLOCKER** |
 | 5 | Temporal/MinIO/Nginx 真实拓扑导出 | [ ] |
 
@@ -191,37 +191,43 @@ blob 与 `54309f4` 一致；两份证据见上文
   （`outbox`、`release_sync`、`mq_consumer`、`mq_metrics`；唯一本地代理地址已脱敏，无凭据）。
 - `scripts/verify-mq-mainlink.sh` —— 可复用的连续主链路验证脚本（不要求 CI 运行）。
 
-## 3. MinIO 真实实例导出 + 预签名 15 分钟 — [ ] **BLOCKER**
+## 3. MinIO 真实实例导出 + 预签名 15 分钟 — [~] 本地已验证（部分）
 
-**验证口径**：`仅本地验证`，且**未完成**。真实 MinIO 在本环境从未启动（镜像拉取 403），
-只有 `FakeStorage` 自动化契约测试与 moto 的一次手工片段；CI 同样只跑 `FakeStorage`，
-**不能把 CI 绿理解为本项通过**。要改成 `CI 已验证` 之前，先要有真实 MinIO 的可复核记录。
+**验证口径**：`仅本地验证`。2026-12-30 起，本环境改用**本地已有的
+`cgr.dev/chainguard/minio:latest`**（官方 `minio/minio` / `minio/mc` 仍拉取 403），
+真实 MinIO 已启动并跑通一次完整导出；仍未覆盖 compose 整栈、浏览器控制台与
+15 分钟墙钟。
 
 **当前状态**
 
-- **未完成，不得放行。** 交付环境无法拉取 `minio/minio` 与 `minio/mc`：
-  Docker Hub 与 Quay 均返回 `403 access denied`（镜像拉取被拒）。因此
-  `deploy/docker-compose.export.yml` / `docker-compose.full.yml` 中的 MinIO 服务
-  **从未在本环境启动过**。
-- 自动化证据使用的是 **`FakeStorage`**（`backend/tests/test_export.py`），只验证
-  预签名调用契约（TTL、bucket、key、错误映射），不验证真实 S3 兼容行为；
-  交付过程中曾用 **moto** S3 兼容服务手工跑通导出链路，但 moto 不在仓库依赖中，
-  没有可复核的仓库内记录。
-- 预签名 15 分钟：代码默认 `SMQ_STORAGE_PRESIGN_TTL_SECONDS=900`，测试断言请求了 900 秒，
-  但**未在真实 MinIO 上验证链接是否真的可下载、过期后是否 403**。
+- compose 已切到 `cgr.dev/chainguard/minio:latest`（uid 65532、无 shell/`mc`），
+  `user: "0"` 仅供本地命名卷；`minio-init`/`mc` 已删除，桶由应用首次上传时惰性创建
+  （`S3Storage._ensure_bucket`，单测
+  `test_export_storage_creates_bucket_lazily_on_first_write`）。
+- **真实 MinIO 实测（2026-12-30）**：MinIO 容器 `:9000` API / `:9001` 控制台 +
+  真实 Temporal（host 网络）+ 本地 PostgreSQL 快照；目标桶 `smq-exports-live`
+  **事先不存在**。执行 `ExportQueryWorkflow` 后：任务 `succeeded`、3 页、48 字节；
+  桶被自动创建且只含该对象；对象为 UTF-8 BOM + `id,amount` + 5 行；`head` 返回 48。
+- **预签名**：`GET` 预签名 URL 返回 `200` 且内容与对象一致；用 `expires_in=1`
+  签名后等待 3 秒返回 `403 Request has expired`；篡改签名返回
+  `403 SignatureDoesNotMatch`；匿名访问返回 `403 AccessDenied`。TTL 900 时
+  URL 带 `X-Amz-Expires=900`。
+- **仍未验证**：`docker-compose.export.yml` / `docker-compose.full.yml` 一键起栈
+  （本次是等价的手工容器）；`:9001` 控制台页面与浏览器下载；生产对外预签名域名；
+  15 分钟墙钟（只验证了签名过期的服务端行为）；Chainguard 镜像未固定 digest。
+- 自动化证据仍是 **`FakeStorage`** 契约测试，CI 不启动真实 MinIO。
 
 **缺什么**
 
-1. 可用的 MinIO 镜像来源（离线 `docker save` tar，或私有仓库）。
-2. 真实 bucket 与访问策略（`minio-init` 创建 `smq-exports`，`mc anonymous set none`）。
+1. MinIO 生产镜像来源与**固定 digest**（本机使用本地缓存的 `latest`）。
+2. compose 整栈复跑（`make export-up`，确认无 `minio-init` 也能首次建桶）。
 3. 浏览器/HTTP 可达的预签名域名（不是容器内 `minio:9000`；生产通常是外部域名或已配置的回调地址）。
-4. 一次完整导出：创建导出 → Temporal 工作流 → 写 CSV 到 MinIO → 轮询拿预签名 URL → 手动下载 →
-   等待 >15 分钟后重开同一 URL 应 403，重新轮询应拿到新链接。
+4. 15 分钟墙钟：同一 URL 等待 >15 分钟后应 403，重新轮询拿到新链接。
 
 **怎么复验**
 
 ```bash
-make export-up                      # 或 docker compose -f deploy/docker-compose.full.yml up -d minio minio-init
+make export-up                      # Chainguard 镜像；无 minio-init，首传自动建桶
 # 创建一次导出并走完工作流，然后：
 curl -s <progress-url> | jq -r .download_url      # 浏览器打开，确认 200 + CSV 内容
 sleep 901
@@ -269,10 +275,11 @@ CI 变绿而勾选。需要 owner 提供真实 Doris 2.1 后按本节“怎么�
 
 - 仅完成 **ASGI + FakeStorage** 验证：导出 API、Temporal 客户端 handoff 的错误分支
   （不可达返回 503）、分页/CSV/审计逻辑都在进程内断言过。
-- **未验证**真实拓扑：真实 Temporal 集群 + 真实 MinIO + 真实 Nginx 串起来的端到端导出。
+- **部分验证**：真实 Temporal + 真实 MinIO（Chainguard 镜像）已手工串通一次导出
+  （2026-12-30，见第 3 项）；但**未接 Nginx**，也未用 `docker-compose.full.yml` 一键起栈。
   Nginx 配置已用 `nginx:1.27-alpine nginx -t` 做**语法检查并通过**（2026-12-29），
   但没有真实请求观察 SSE 断流/缓冲行为。
-- 本项依赖第 3 项（MinIO 镜像）与可用的 Temporal 镜像；镜像拉取受限时无法推进。
+- 本项剩余依赖：compose 整栈（Nginx + query-svc + worker + Temporal + MinIO）与 SSE 实测。
 
 **怎么复验**：`docker compose -f deploy/docker-compose.full.yml up -d` 后，从
 `http://localhost:8080` 登录并创建导出，确认：Nginx → query-svc → Temporal → export-worker
@@ -290,9 +297,9 @@ run（head `b9e1cd0`，已被后续 head 取代）是绿的就把它们当作已
 | 项 | 状态 | 为什么 CI 不覆盖 | 失败会怎样 / 怎么发现 |
 | --- | --- | --- | --- |
 | 真实 RocketMQ 主链路（第 2 项） | 仅本地验证（Podman + 真实 broker，2026-12-29） | CI 不装 `mq` extra、不传 `--run-mq`，6 条 spike 按设计 skip | 发送/消费/重投/DLQ/看门狗任一坏掉，CI 不会红；上线后靠 `/healthz` 的 `mq_consumer` / `outbox` 指标与 broker 告警发现 |
-| 真实 MinIO 导出 + 预签名（第 3 项，**BLOCKER**） | 未验证（真实 MinIO 从未启动；moto 仅手工片段） | CI 只跑 `FakeStorage` 契约测试，不验证真实 S3 兼容、预签名域名与过期 403 | 导出下载 403/404、签名提前失效；CI 不会红，上线后首次导出人工验证 |
+| 真实 MinIO 导出 + 预签名（第 3 项） | 本地真实 MinIO 已验证（2026-12-30，Chainguard 镜像；compose 整栈/控制台/15 分钟墙钟未验） | CI 只跑 `FakeStorage` 契约测试，不验证真实 S3 兼容、预签名域名与过期 403 | 导出下载 403/404、签名提前失效；CI 不会红，上线后首次导出人工验证 |
 | Doris 五项 smoke（第 4 项，**BLOCKER**） | 未验证（全 mock） | CI 跑的是 `aiomysql` mock，只能证明适配器边界 | Doris 方言在真实 2.1 上不可用或超时/取消行为不同；上线前必须按本节复验 |
-| Temporal/MinIO/Nginx 真实拓扑（第 5 项） | 仅片段（ASGI + FakeStorage、`nginx -t` 语法） | workflow 明确不做镜像构建与部署，不启动这些服务 | SSE 被缓冲、导出链路断在 Temporal/MinIO；CI 不会红，需按 `deploy/docker-compose.full.yml` 端到端跑一次 |
+| Temporal/MinIO/Nginx 真实拓扑（第 5 项） | 部分（真实 Temporal + 真实 MinIO 手工串通；无 Nginx、无 compose 整栈、`nginx -t` 语法） | workflow 明确不做镜像构建与部署，不启动这些服务 | SSE 被缓冲、导出链路断在 Temporal/MinIO；CI 不会红，需按 `deploy/docker-compose.full.yml` 端到端跑一次 |
 | 前端镜像构建 | 未完成（本环境容器内 npm 源不可达） | CI 只做 lint/typecheck/test/build，不建镜像 | 构建机无 npm 源时镜像构建失败；CI 不会红，首次有源构建机时补记 |
 | 真实浏览器 E2E | 未做 | CI 只跑 Vitest 与构建 | 登录→问数→导出在真实浏览器中的交互问题 CI 发现不了 |
 

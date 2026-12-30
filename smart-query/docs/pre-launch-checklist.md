@@ -22,11 +22,12 @@
   `verification_status=unverified`、`query_available=false`，创建 turn 返回 422；
   不要把 Doris 数据源接入生产问数。下一期给到实例时，按 `m3-acceptance.md` 第 4 项完成
   五项 smoke，再按第 2 节第 11 步手工置 `verified`。
-- [ ] **MinIO / S3 导出**：**本期不提供 MinIO 镜像来源**，导出按 S3 兼容接口交付，
-  真实预签名由运维首配验证（第 2 节第 5 步）。若交付环境仍部署 MinIO 容器，需由运维提供
-  **离线 tar**（`docker load`）或**私有仓库**地址，且 `minio/minio` 与 `minio/mc` 两个镜像
-  都要能拉到（缺一个 `minio-init` 就会失败）；否则改用现成的 S3 兼容对象存储并配置
-  `SMQ_STORAGE_*`。
+- [ ] **MinIO / S3 导出**：官方 `minio/minio` / `minio/mc` 本期仍拉取受限；compose 已改用
+  `cgr.dev/chainguard/minio:latest` 并在本机以真实实例跑通导出/预签名，但**该镜像无 `mc`**，
+  桶由应用首次上传时惰性创建（无需 `minio-init`）。交付环境若部署 MinIO 容器，需由运维提供
+  该镜像的**私有仓库地址或离线 tar**，并**固定 digest**（不要用 `latest`）；Chainguard 镜像以
+  uid 65532 运行，生产卷须由 65532 可写（compose 的 `user: "0"` 仅限本地开发）。否则改用
+  现成的 S3 兼容对象存储并配置 `SMQ_STORAGE_*`。
 - [ ] **代理与镜像源**：构建机与集群节点能访问 Python/Node 依赖源；`backend/uv.lock`
   **不在 git 中**（仓库代理限制），构建前先 `cd backend && uv lock`，否则
   `uv sync --frozen` 会因缺锁文件失败。前端 lock 的 `resolved` 指内网镜像
@@ -123,7 +124,8 @@
 按既定口径交付。据此本期交付口径为：
 
 > ① MinIO/S3 导出按 S3 兼容接口交付，预签名仅在 moto 下验证，真实预签名未验，上线后首次
-> 配置需运维手工验证；
+> 配置需运维手工验证；（**更新 2026-12-30**：已改用本地 `cgr.dev/chainguard/minio:latest`
+> 跑通真实导出与预签名，compose 整栈/控制台/15 分钟墙钟仍未验，见 `m3-acceptance.md` 第 3 项）
 > ② Doris 方言适配保留但五项 smoke 未验，产品侧标注“仅 PG 已验证”，Doris 路由默认关闭
 > 直到 smoke 通过。
 
@@ -137,7 +139,7 @@ turn 的 422 拦截保留；第 2 节第 11 步本期不执行，但保留给下
 
 | # | 未验证项 | 最坏会发生什么 | 怎么发现 | 止损动作 |
 | --- | --- | --- | --- | --- |
-| 4-1 | MinIO 真实预签名 / 镜像 403（只验过 FakeStorage、moto） | 首次导出预签名链接 **404 / 403 / 域名不可达**（指向容器内 `minio:9000` 或 bucket 策略错）；`minio/minio`、`minio/mc` 拉不到时整栈起不来 | 首次导出人工点开链接；`docker compose up` 的 pull 错误；导出任务 `succeeded` 但用户下载失败的比例 | **切本地卷兜底**：导出落本地磁盘卷，运维按工单手工拷贝给用户；镜像改用离线 tar / 私有仓库，镜像未就绪不放量 |
+| 4-1 | MinIO 真实预签名 / 生产镜像来源（本地 Chainguard 实例已验证；compose 整栈/控制台/15 分钟墙钟未验） | 首次导出预签名链接 **404 / 403 / 域名不可达**（指向容器内 `minio:9000` 或 bucket 策略错）；生产拉不到 Chainguard 镜像或卷不可写时整栈起不来 | 首次导出人工点开链接；`docker compose up` 的 pull 错误；导出任务 `succeeded` 但用户下载失败的比例 | **切本地卷兜底**：导出落本地磁盘卷，运维按工单手工拷贝给用户；镜像改用离线 tar / 私有仓库并固定 digest，镜像未就绪不放量 |
 | 4-2 | Doris 五项真实 smoke（全 mock） | 真实 2.1 上 SQL 方言/类型/超时/取消行为与 mock 不一致，问数报错或**静默返回错误结果** | datasource 仍是 `unverified`；`SMQ-DS-*` / `SMQ-DP-*` 错误率；adapter 日志 | **Doris 路由默认关闭**：保持 `verification_status=unverified` → `query_available=false`，turn 直接 422；产品标注“仅 PG 已验证”；smoke 全过后再人工置 verified |
 | 4-3 | Temporal + MinIO + Nginx 真实拓扑导出 | 任务卡在 Temporal、worker 拿不到任务、Nginx 提前断流，导出永远不完成或链接失效 | 首个导出全链路计时；`/healthz` 的 Temporal 503；worker 日志；Nginx `upstream_response_time` | 关闭导出入口（或只保留小文件同步导出），回退上一版本；用 `deploy/docker-compose.full.yml` 复现并修复后再开 |
 | 4-4 | 内网 npm 源安装（CI 不覆盖） | 内网构建机 `npm ci` 因镜像不可达/缺包失败，前端镜像构建不出来；有人为过构建改 lock 导致两套源漂移 | 构建日志出现 `ENOTFOUND`/`EINTEGRITY`；`git status --porcelain -- frontend/package-lock.json` 非空 | 按 README §11：`npm cache clean --force` 重试 → 查镜像可达与 lock 未改 → 仍失败则记录 debug log 找运维；**不改 lock、不跳 integrity**，必要时临时公网源构建并标注产物不可作为发布基准 |

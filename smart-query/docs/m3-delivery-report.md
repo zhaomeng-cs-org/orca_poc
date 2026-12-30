@@ -91,11 +91,12 @@
    （见 §11）。
 2. 真实 RocketMQ 主链路 — **[x]**，证据 `docs/verification-m3-brokers.md` +
    `docs/verification-m3-brokers/healthz-query-svc.json`。
-3. MinIO 真实实例 + 预签名 15 分钟 — **[ ] BLOCKER**，镜像拉取 403，当前仅 FakeStorage/moto；
-   本期 owner 已确认不提供镜像来源（见 §8）。
+3. MinIO 真实实例 + 预签名 15 分钟 — **[~] 本地已验证（2026-12-30，补充见 §9 开头）**；
+   官方镜像仍 403，改用本地 `cgr.dev/chainguard/minio:latest` 跑通真实导出与预签名。
 4. Doris 五项真实 smoke — **[ ] BLOCKER**，本期 owner 已确认不提供 Doris 2.1 实例（见 §8），
    仅 mock；数据源保持 `unverified`，路由关闭。
-5. Temporal/MinIO/Nginx 真实拓扑导出 — **[ ]**，仅 ASGI + FakeStorage；Nginx 已过 `nginx -t`。
+5. Temporal/MinIO/Nginx 真实拓扑导出 — **[ ]**，真实 Temporal + 真实 MinIO 已手工串通，
+   但未接 Nginx、未用 compose 整栈；Nginx 已过 `nginx -t`。
 
 ## 7. 上线前检查单三段覆盖
 
@@ -131,8 +132,17 @@
 
 ## 9. 本块应做但未做的项
 
-1. **真实 MinIO 验证**（blocker）：`minio/minio` / `minio/mc` 在 Docker Hub/Quay 均 403，未启动过真实 MinIO；
-   预签名 15 分钟未在真实实例验证。
+> **补充（2026-12-30，MinIO）**：官方 `minio/minio` / `minio/mc` 仍拉取 403，但本机已有
+> `cgr.dev/chainguard/minio:latest`。compose 已切换该镜像并去掉 `minio-init`（应用首次上传
+> 惰性建桶），并用真实 MinIO + 真实 Temporal + 本地 PG 快照跑通一次导出：`succeeded`、
+> 3 页、48 字节、桶事先不存在但被自动创建、BOM + 5 行、预签名 `GET` 200、过期后 403
+> `Request has expired`、篡改签名/匿名 403。未覆盖：compose 整栈、`:9001` 控制台、
+> 15 分钟墙钟、生产外部域名、镜像 digest 固定。**注意**：此前一次“真实 MinIO”验证
+> 实际打到了本机 moto（`127.0.0.1:9000`），已发现并纠正，上述结果是在 moto 进程停止后重跑。
+> 详见 `m3-acceptance.md` 第 3 项与 README §8.13。
+
+1. **真实 MinIO 验证**（blocker）：官方 `minio/minio` / `minio/mc` 在 Docker Hub/Quay 均 403；
+   改用本地 Chainguard 镜像后已跑通核心链路，生产镜像来源与 digest 仍未固定。
 2. **Doris 五项真实 smoke**（blocker）：无实例，仅 mock。
 3. **真实 Temporal + MinIO + Nginx 端到端导出**：未做；Nginx 只做了 `nginx -t` 语法验证。
 4. **DLQ 重放 CLI**：M3 不做 CLI（运维已认 `mqadmin`，自造 CLI 多一份维护成本）；上线前检查单统一按 `mqadmin` 只读盘点 + 人工重投（先 dry-run）描述。

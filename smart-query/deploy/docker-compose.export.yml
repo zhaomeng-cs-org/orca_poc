@@ -68,9 +68,15 @@ services:
     ports:
       - "8088:8080"
 
+  # Chainguard's image runs as uid 65532 and ships only the minio binary
+  # (no shell/mc/curl). ``user: "0"`` is for the local named volume only; in a
+  # real deployment mount a volume owned by 65532 instead. The bucket is
+  # created lazily by the app on the first upload (S3Storage._ensure_bucket),
+  # so no mc init container is needed.
   minio:
-    image: minio/minio:RELEASE.2024-10-13T13-34-11Z
+    image: cgr.dev/chainguard/minio:latest
     container_name: smq-minio
+    user: "0"
     command: ["server", "/data", "--console-address", ":9001"]
     environment:
       MINIO_ROOT_USER: smq
@@ -80,25 +86,6 @@ services:
       - "9001:9001"
     volumes:
       - smq_miniodata:/data
-    healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
-      interval: 5s
-      timeout: 3s
-      retries: 20
-
-  minio-init:
-    image: minio/mc:RELEASE.2024-10-08T09-37-26Z
-    container_name: smq-minio-init
-    depends_on:
-      minio:
-        condition: service_healthy
-    entrypoint: ["/bin/sh", "-c"]
-    command:
-      - |
-        set -e
-        mc alias set local http://minio:9000 smq smq-minio-secret
-        mc mb --ignore-existing local/smq-exports
-        mc anonymous set none local/smq-exports
 
 volumes:
   smq_miniodata:

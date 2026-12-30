@@ -563,6 +563,42 @@ async def test_export_storage_presign_ttl_and_resign() -> None:
     assert all(call["ExpiresIn"] == 900 for call in client.calls)
 
 
+async def test_export_storage_creates_bucket_lazily_on_first_write() -> None:
+    from botocore.exceptions import ClientError  # type: ignore[import-untyped]
+
+    class BucketClient:
+        def __init__(self) -> None:
+            self.head_calls = 0
+            self.create_calls = 0
+            self.puts: list[str] = []
+
+        def head_bucket(self, **kwargs: Any) -> None:
+            self.head_calls += 1
+            raise ClientError({"Error": {"Code": "404", "Message": "Not Found"}}, "HeadBucket")
+
+        def create_bucket(self, **kwargs: Any) -> None:
+            self.create_calls += 1
+
+        def put_object(self, **kwargs: Any) -> None:
+            self.puts.append(str(kwargs["Key"]))
+
+    client = BucketClient()
+    storage = S3Storage(
+        bucket="smq-exports",
+        endpoint_url=None,
+        region="us-east-1",
+        access_key="key",
+        secret_key="secret",
+        client=client,
+    )
+    await storage.put("a.csv", b"a\n")
+    await storage.put("b.csv", b"b\n")
+    assert client.create_calls == 1
+    # The bucket probe is cached: the second write does not re-check.
+    assert client.head_calls == 1
+    assert client.puts == ["a.csv", "b.csv"]
+
+
 async def _create_session_and_turn(
     app: FastAPI, *, user_id: uuid.UUID, release_id: uuid.UUID
 ) -> tuple[uuid.UUID, uuid.UUID]:

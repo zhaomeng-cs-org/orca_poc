@@ -227,8 +227,13 @@ services:
       retries: 30
       start_period: 30s
 
+  # Chainguard's image has only the minio binary (no shell/mc/curl) and runs
+  # as uid 65532; ``user: "0"`` is for the local named volume. The bucket is
+  # created lazily on first upload (S3Storage._ensure_bucket), so no mc init
+  # container is needed.
   minio:
-    image: minio/minio:RELEASE.2024-10-13T13-34-11Z
+    image: cgr.dev/chainguard/minio:latest
+    user: "0"
     command: ["server", "/data", "--console-address", ":9001"]
     environment:
       MINIO_ROOT_USER: smq
@@ -238,26 +243,6 @@ services:
       - "9001:9001"
     volumes:
       - smq_miniodata:/data
-    healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
-      interval: 5s
-      timeout: 3s
-      retries: 20
-
-  minio-init:
-    image: minio/mc:RELEASE.2024-10-08T09-37-26Z
-    depends_on:
-      minio:
-        condition: service_healthy
-    entrypoint: ["/bin/sh", "-c"]
-    command:
-      - |
-        set -e
-        mc alias set local http://minio:9000 smq smq-minio-secret
-        mc mb --ignore-existing local/${SMQ_STORAGE_BUCKET:-smq-exports}
-        # Private bucket: downloads only through 15-minute presigned URLs.
-        mc anonymous set none local/${SMQ_STORAGE_BUCKET:-smq-exports}
-    restart: "no"
 
   litellm:
     image: ${LITELLM_IMAGE:-ghcr.io/berriai/litellm:main-stable}
@@ -329,8 +314,8 @@ services:
         condition: service_healthy
       temporal:
         condition: service_started
-      minio-init:
-        condition: service_completed_successfully
+      minio:
+        condition: service_started
     healthcheck:
       test: ["CMD", "python", "/app/healthcheck.py", "readiness"]
       interval: 15s
@@ -353,8 +338,8 @@ services:
         condition: service_healthy
       temporal:
         condition: service_started
-      minio-init:
-        condition: service_completed_successfully
+      minio:
+        condition: service_started
     # No HTTP server: the process check replaces the image HEALTHCHECK.
     healthcheck:
       test: ["CMD", "pgrep", "-f", "app.export.worker"]
