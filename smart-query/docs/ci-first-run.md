@@ -214,23 +214,63 @@ npm error   <https://github.com/npm/cli/issues>
 
 判断：两次重试都在 npm 自身的退出路径崩溃，且 `npm -v` 在同一 runner 上没有输出，
 说明问题在 runner 上的 npm（或 `actions/setup-node` 恢复的 npm 缓存），不是瞬时抖动。
+（第三次 run 已证伪“缓存/版本文件损坏”这一假设：npm 10.9.9 正常、缓存为空，仍会崩；
+详见“第三次运行”。）
 
 按顺序尝试与结果（每次改动都留了可判读的日志标记）：
 
-| 步 | 改动 | 证据/结果 |
+| 步 | 改动 | 第三次 run 的结果（52661995518） |
 | --- | --- | --- |
-| ① | `ci.yml` 去掉 `actions/setup-node` 的 `cache: npm` 与 `cache-dependency-path` | 待 run 52660406702 之后的下一轮验证；日志仍会先打印 `node -v` / `npm -v` |
-| ② | `ci-deps-frontend` 执行 `npm cache clean --force` + `npm cache verify` | 同上；若清理后 `npm -v` 正常而 `npm ci` 仍崩，说明缓存不是唯一原因 |
-| ③ | 固定 `npm install -g npm@10.9.4`（与 `engines` 同大版本）后再 `npm -v` | 同上；日志会打印重装前后的两个 `npm -v`，可据此判断是否 npm 版本损坏 |
-| ④ | `npm ci` 失败时回退 `npm install --no-audit --no-fund` 一次 | 仅在 ①②③ 后仍崩时触发；lint / typecheck / test / build 照常执行，未跳过任何检查 |
+| ① | `ci.yml` 去掉 `actions/setup-node` 的 `cache: npm` 与 `cache-dependency-path` | **无效**：初始 `npm 10.9.9` 正常输出版本，说明 npm 可用；`npm ci` 仍崩 |
+| ② | `ci-deps-frontend` 执行 `npm cache clean --force` + `npm cache verify` | **无效**：清理后 cache 已经是空，`npm ci` 仍崩 |
+| ③ | 固定 `npm install -g npm@10.9.4`（与 `engines` 同大版本）后再 `npm -v` | **无效**：重装成功，`npm ci` 与随后的 `npm install` 均在约 70 s 后崩 |
+| ④ | `npm ci` 失败时回退 `npm install --no-audit --no-fund` 一次 | **无效**：回退同样约 70 s 后崩，`make` 以 Error 1 退出 |
 
-哪一步真正生效以下一轮 run 的日志为准：`npm -v` 在重装**前**就有版本输出 → ①/② 足够；
-只在重装**后**才有输出 → ③ 是有效步骤；只有 ④ 的 `npm install` 才成功 → 记录为 npm 的
-`ci` 子命令缺陷，后续固定使用 `npm install` 并在本文件说明原因。本节在拿到下一轮 run id
-后补填“生效步骤”与原文。
+结论：缓存污染与“npm 版本文件损坏”都被排除；npm 10.9.x + Node 22.24.0 在本仓库的
+`npm ci` / `npm install` 退出路径上都会崩。下一步见“第三次运行”。
 
 本轮修复提交：`e5ac011`（后端夹具）、`42e04df`（npm 安装步骤）、`f6e3bf4`（workflow 去缓存，
 workflow 权限已具备，推送成功）。
+
+## 第三次运行：后端与契约全绿，前端仍在 npm 退出路径崩溃（run 52661995518）
+
+- 触发 head：`fee8197`
+- 结果：`ruff + mypy` ✓、`pytest -n 4` ✓（含上一轮的 gate_2 修复）、`OpenAPI + SSE drift` ✓；
+  只剩 `frontend` job 在 `make ci-deps-frontend` 失败。**后端夹具修复已被 CI 证实。**
+- 协调者转述的前端日志：
+
+  | 步骤 | 结果 |
+  | --- | --- |
+  | `node -v` / `npm -v` | `v22.24.0` / `10.9.9`（**有输出**，npm 本身可用） |
+  | `npm install -g npm@10.9.4` | 成功 |
+  | `npm cache clean --force` + `npm cache verify` | 成功，cache 已是空 |
+  | `npm config get cache` | `/home/runner/.npm` |
+  | `npm ci --no-audit --no-fund` | 约 70 s 后 `npm error Exit handler never called!` |
+  | 回退 `npm install --no-audit --no-fund` | 约 70 s 后同样报错，`make: *** Error 1` |
+
+- 判断：不是瞬时抖动，也不是缓存/版本文件损坏（见上一节表格）。npm 的报错本身不指向
+  真实原因，所以这一轮先**加证据采集**，再换 npm 大版本；不猜、不跳过安装。
+- 依赖规模：`package-lock.json` 335 个 package，主体是 vue / pinia / vue-router 与
+  eslint / vite / vitest，不是巨型依赖树。
+
+### 本轮改动
+
+1. **证据采集（必做）**：新增 `scripts/ci-npm-install.sh`，`ci-deps-frontend` 改为调用它。
+   `npm ci` 失败时把 `$HOME/.npm/_logs/*-debug-0.log` 的尾部各 100 行 cat 到 stdout，再回退
+   `npm install`；回退也失败则再次 dump 并以非零退出。下一轮日志能看到 npm 真正报什么。
+   （该脚本只负责安装与取证；lint / typecheck / test / build 仍然全部执行。）
+2. **npm 11**：`ci-deps-frontend` 改为 `npm install -g npm@11.6.2`（Node 仍 22），
+   `package.json` / `package-lock.json` 的 `engines.npm` 放宽为 `>=11.0.0 <12`。
+   理由：npm 11 修复了一批 install 期的崩溃与生命周期问题；npm 10.9.x 已在同一 runner 上
+   证明两种安装命令都会崩。`engines` 仍如实描述“我们验证过的组合”，没有删掉。
+3. **setup-uv 缓存告警**：`uv.lock` 不入库，默认 glob 匹配不到文件，action 报
+   `No file matched to [**/uv.lock,**/requirements*.txt]. The cache will never get invalidated`。
+   三个 setup-uv 步骤都加 `cache-dependency-glob: "smart-query/backend/pyproject.toml"`，
+   让缓存按声明的依赖失效（仍保留 `enable-cache: true`）。
+4. 若这一轮 npm 11 仍崩，下一轮按顺序换 **Node 20 LTS + npm 10**（`engines` 同步改为
+   实际验证过的组合）；仍崩则**停下回报**，再讨论 pnpm（工具链变更，需先生成
+   `pnpm-lock.yaml`，不自行切换包管理器）。
+
 
 ## 镜像构建冒烟（不属于 CI，记录交付环境实际结果）
 
