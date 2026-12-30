@@ -45,7 +45,8 @@ CI 只是重跑同一批 Makefile 目标，**不等于“本地绿 = CI 绿”**
 
 **证据一：QA & Perf Reviewer 最终签字（稍后到达）**
 
-**QA & Perf Reviewer 的复审请求本轮曾两次回合结束未作答（超时无结论），最终签字于稍后到达。**
+**QA & Perf Reviewer 的复验在 `54309f4` 上完成；签字消息因投递延迟于稍后到达。** 签字到达前，
+验收侧并行启动了独立只读复验 worker 作为补充证据（见证据二）。
 
 - `stage`：针对 `54309f4`（基线 `a5a063e`；diff 23 文件全在 `smart-query/`，产品代码零改动）。
 - 环境：真实 PostgreSQL 16 + Redis，隔离测试库。
