@@ -4,15 +4,20 @@
 与**证据文件路径**（可点开复核）。本文件是**交付验收**，不是运维上线检查单
 （后者见 [`pre-launch-checklist.md`](pre-launch-checklist.md)）。
 
-- 基线：`main` head `99ca798`（PR #5 rebase 合并后），迁移单 head `202612301000`。
-- 本地结果（2026-12-30，交付方自查，真实 PostgreSQL 16.13 + Redis 7，隔离测试库）：
-  `pytest -n 4` → **453 passed**；装了 `mq` extra 时 9 skipped，`make ci` 的
-  `uv sync --locked` 不装 extra 时 4 skipped（passed 数不变）；`make ci` 全绿。
-  最终结论见下文“最终验收结论”：独立复验（执行基线代码 blob `54309f4`）`pytest -n 4` →
-  **467 passed / 4 skipped**；QA 回归（基线 `a5a063e`）**537 passed / 9 skipped**。
-- **当前基线：head `99ca798`（PR #5 rebase 合并后的 `main` head），push run `52710319594`
-  四个 job 全部 success**（`ruff + mypy`、`pytest -n 4`、`OpenAPI + SSE drift`、
-  `frontend lint + vue-tsc + test + build`）。迁移单 head 仍为 `202612301000`。
+- 基线：`main` head `0caad96`（合并后 `origin/main` 的 `git rev-parse origin/main` 前 7 位），
+  迁移单 head `202612301000`。**#8 与 #9 是产品代码变更，原代码基线 `99ca798` 作废；此前的
+  文档提交不改变代码基线。** #8 = 导出审计缺口修复（`format` / `snapshot_load` 失败也留行，
+  `backend/app/export/activities.py`）；#9 = 映射型 `snapshot_load` 失败补 `stage`。
+- 三条测试数字各自按自身基线与命令记录，不相加、不互相替代：
+  - **本地（`#8`/`#9` 之后，head `0caad96`）**：隔离测试库 + 独立 Redis db、真实 PostgreSQL 16.13 +
+    Redis 7，命令 `pytest -n 4` → **471 passed / 4 skipped**；`make ci` 全绿。
+  - **QA 回归（基线 `a5a063e`）**：真实 PostgreSQL 16 + Redis、隔离测试库，命令 `pytest -n 4` →
+    **537 passed / 9 skipped**。
+  - **独立复验（执行基线代码 blob `54309f4`）**：隔离测试库 + 独立 Redis db、真实 PostgreSQL 16 +
+    Redis 7，命令 `pytest -n 4` → **467 passed / 4 skipped**。
+- **当前代码基线：head `0caad96`（`main`）。** 原 `99ca798` 的 push run `52710319594`
+  （四个 job 全部 success）**作废为代码基线**，只作为 `#8`/`#9` 之前的历史 run；`0caad96` 的
+  CI run 待产出后按“当前基线 + 历史”两段式补记。迁移单 head 仍为 `202612301000`。
 - **历史 run（已被后续 head 取代）**：head `b9e1cd0` 及其之前的 CI run（四个 job 全部 success —
   `ruff + mypy`、`pytest -n 4`、`OpenAPI + SSE drift`、`frontend lint + vue-tsc + test + build`）
   均属历史，只作为过程记录留在 [`ci-first-run.md`](ci-first-run.md)；不要再把其中任一 run 号
@@ -22,7 +27,7 @@
   `docs/adr/ADR-0005-rocketmq-client.md`、`README.md` 五个文档，无代码、测试、迁移或
   OpenAPI 变更；它不新增验收证据，也不表示这些文字经过 QA/架构复审。验收结论仍以代码
   变更及其对应 CI run 为准。
-- 9 skipped = 6 条真实 RocketMQ spike（未加 `--run-mq`）+ 3 条 LiteLLM live smoke。
+- 装 `mq` extra 时的 9 skipped = 6 条真实 RocketMQ spike（未加 `--run-mq`）+ 3 条 LiteLLM live smoke。
 
 **验证口径规则（固定，逐项必填）**
 
@@ -84,7 +89,7 @@ CI 只是重跑同一批 Makefile 目标，**不等于“本地绿 = CI 绿”**
 
 > 两份证据的 passed/skipped 口径不同（独立复验（执行基线代码 blob `54309f4`）
 > `467 passed / 4 skipped`；QA 回归（基线 `a5a063e`）`537 passed / 9 skipped`），各自按自身运行配置记录，不相加、不互相替代；与上文交付方自查
-> （如 `453 passed`）的差异保留为过程记录。
+> （如 `#8`/`#9` 之前的 `453 passed`，head `99ca798`）的差异保留为过程记录。
 
 | # | 验收项 | 状态 |
 | --- | --- | --- |
@@ -127,7 +132,8 @@ blob 与 `54309f4` 一致；两份证据见上文
   `queued/running/succeeded/failed`（阻断/超时/执行失败/成功）四态落库、
   `details` 合并写入、`drop_unknown_refs` 终态净化，以及导出每页审计携带
   来源 `turn_id`（`turn_id` 不存在时写 NULL 并记入 `details.stale_refs`）。
-  同一 head 的交付方自查全量结果为 `453 passed`（`make ci` 下 4 skipped，装 `mq` extra 时 9 skipped）；
+  同一 head（`#8`/`#9` 之后的 `0caad96`）的交付方自查全量结果为 `pytest -n 4` → `471 passed / 4 skipped`
+  （隔离测试库 + 独立 Redis db）；`#8`/`#9` 之前的 `453 passed`（head `99ca798`）仅作过程记录；
   最终独立复验（执行基线代码 blob `54309f4`）结果为 `467 passed / 4 skipped`（见上文“最终验收结论”）。
 
 **证据文件**
@@ -275,6 +281,15 @@ head `b9e1cd0`，已被后续 head 取代）在 CI 上验证，本地与 CI
 
 ## 已知缺口（不在五项 blocker 内，但评审应知道）
 
+- **已知问题一：审计写入失败时该页可能整页无行。** `_record_failed_page` 只用
+  `contextlib.suppress(SQLAlchemyError)` 抑制审计写入异常（`backend/app/export/activities.py`），
+  这是 best-effort 设计；若审计写入抛出的是非 `SQLAlchemyError` 异常，该页就没有审计行。
+  后果：导出失败时该页在 `dp_export_sql` 中查不到记录，事后无法从审计表还原“哪个阶段失败”；
+  现状：原业务异常仍会向上抛出（不被吞掉），排查仍需应用日志，本次不修。
+- **已知问题二：`test_missing_references_are_nulled_and_annotated` 单独运行会失败、`pytest -n 4` 才绿。**
+  单独运行在 `_tenant_id()` 处失败（`assert tenant is not None`，`default` tenant 由同 session 的
+  其它用例创建），属既有测试隔离性问题，非 #8/#9 引入。后果：定向单跑该用例会红，误判为回归；
+  现状：`pytest -n 4`（每 worker 独立库、顺序覆盖）下通过，保留为已知问题，本次不修。
 - 前端**未展示**导出详情里的 `re_guarded` / `policy_diff`：API 已返回（仅详情端点），
   类型已生成，页面没有渲染。验收时如需解释“导出为何与轮次 SQL 不同”，目前只能查审计表/API。
 - `dp_export_sql` **没有清理作业**：表是 append-only，保留策略未定，M3 不运行清理任务。
