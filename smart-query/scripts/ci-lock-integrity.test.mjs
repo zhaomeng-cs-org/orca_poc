@@ -71,3 +71,19 @@ test('a version-only difference exits 1', () => {
   assert.equal(result.status, 1)
   assert.match(result.stderr, /package=foo version=1\.0\.0 -> 1\.0\.1/)
 })
+
+test('a package present only before the rewrite exits 1 and is marked (missing)', () => {
+  const after = structuredClone(base)
+  delete after['node_modules/foo']
+  const result = run(lockWith(base), lockWith(after))
+  assert.equal(result.status, 1)
+  assert.match(result.stderr, /package=foo version=1\.0\.0 before=- after=\(missing\)/)
+})
+
+test('a package present only after the rewrite exits 1 and is marked (missing)', () => {
+  const before = structuredClone(base)
+  delete before['node_modules/foo']
+  const result = run(lockWith(before), lockWith(base))
+  assert.equal(result.status, 1)
+  assert.match(result.stderr, /package=foo version=1\.0\.0 before=\(missing\) after=sha512-AAA/)
+})
