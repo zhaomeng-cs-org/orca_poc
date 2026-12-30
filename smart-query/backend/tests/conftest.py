@@ -46,6 +46,12 @@ ADMIN_DSN = (
     .render_as_string(hide_password=False)
     .replace("postgresql+asyncpg://", "postgresql://", 1)
 )
+# The datasource fixtures probe through the API, so they must point at the same
+# server the suite is using (CI's service is on 5432, local dev on 5433). Parse
+# it from the URL instead of assuming a port; a missing port means 5432.
+TEST_DB_HOST = _test_url.host or "localhost"
+TEST_DB_PORT = _test_url.port or 5432
+TEST_DB_USER = _test_url.username or "smq"
 
 
 def _per_worker_redis_url(url: str) -> str:
@@ -284,16 +290,21 @@ async def create_datasource(
     code: str | None = None,
     dialect: str = "pg",
 ) -> dict[str, object]:
-    """Register a datasource for semantic tests (no probe is performed)."""
+    """Register a datasource for semantic tests (no probe is performed).
+
+    The address mirrors SMQ_TEST_DATABASE_URL, because release publishing runs a
+    real read-only probe (gate_2) and must succeed wherever the suite runs. The
+    database is this worker's test database, which the session fixture creates.
+    """
     suffix = uuid.uuid4().hex[:8]
     payload = {
         "code": code or f"ds_{suffix}",
         "name": f"datasource {suffix}",
         "dialect": dialect,
-        "host": "localhost",
-        "port": 5433 if dialect == "pg" else 9030,
-        "database_name": "smq",
-        "username": "smq",
+        "host": TEST_DB_HOST,
+        "port": TEST_DB_PORT if dialect == "pg" else 9030,
+        "database_name": TEST_DB_NAME,
+        "username": TEST_DB_USER,
         "secret_ref": "env:SMQ_TEST_SEMANTIC_SECRET",
     }
     response = await client.post(
