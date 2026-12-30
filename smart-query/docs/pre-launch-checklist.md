@@ -10,12 +10,15 @@
 
 ## 一、环境前提（上线前必须就绪）
 
-- [ ] **Doris 实例**：owner 提供可连的 Doris 2.1（host/port/只读账号），并完成
-  `m3-acceptance.md` 第 4 项五项 smoke。未完成则数据源 `verification_status` 保持
-  `unverified`，不要把 Doris 数据源接入生产问数。
-- [ ] **MinIO 镜像来源**：交付环境 Docker Hub/Quay 均 403，必须提供**离线 tar**
-  （`docker load`）或**私有仓库**地址。确认 `minio/minio` 与 `minio/mc` 两个镜像都能拉到；
-  只拉到一个等于没有（`minio-init` 会失败）。
+- [ ] **Doris 实例**：**本期不提供，Doris 路由关闭**。数据源保持
+  `verification_status=unverified`、`query_available=false`，创建 turn 返回 422；
+  不要把 Doris 数据源接入生产问数。下一期给到实例时，按 `m3-acceptance.md` 第 4 项完成
+  五项 smoke，再按第 2 节第 11 步手工置 `verified`。
+- [ ] **MinIO / S3 导出**：**本期不提供 MinIO 镜像来源**，导出按 S3 兼容接口交付，
+  真实预签名由运维首配验证（第 2 节第 5 步）。若交付环境仍部署 MinIO 容器，需由运维提供
+  **离线 tar**（`docker load`）或**私有仓库**地址，且 `minio/minio` 与 `minio/mc` 两个镜像
+  都要能拉到（缺一个 `minio-init` 就会失败）；否则改用现成的 S3 兼容对象存储并配置
+  `SMQ_STORAGE_*`。
 - [ ] **代理与镜像源**：构建机与集群节点能访问 Python/Node 依赖源；`backend/uv.lock`
   **不在 git 中**（仓库代理限制），构建前先 `cd backend && uv lock`，否则
   `uv sync --frozen` 会因缺锁文件失败。前端 lock 的 `resolved` 指内网镜像
@@ -69,7 +72,7 @@
    `/healthz.release_sync` 的时间戳前进。任何一项不满足都不要创建用户会话。
 4. [ ] **首次问数（真实 PG）**：创建一个 session 并提一个已知答案的问题。判据：SSE 依次
    收到 `accepted → … → done`，`dp_query_turn.status=done`，结果行数与手工 SQL 一致。
-5. [ ] **首次导出（真实 MinIO 时）**：浏览器手动点开预签名 URL。判据：HTTP 200、
+5. [ ] **首次导出（真实对象存储时）**：浏览器手动点开预签名 URL。判据：HTTP 200、
    下载 CSV 行数/表头正确、UTF-8 BOM 存在；**15 分钟后同一 URL 返回 403**；重新轮询进度
    接口能拿到新链接并下载成功。任何一步失败即停止放量（止损见表 4-1）。
 6. [ ] **SSE 长连接**：浏览器 DevTools 的 Network → `event-stream`。判据：事件逐条到达
@@ -94,6 +97,7 @@
     **不得**用 `POST /datasources/{id}/test` 代替：探测只写 `status/last_tested_at`，从不写
     `verification_status`。PG 不需要这一步（PG 是已验方言），但改过 host/secret_ref 的 PG 也
     必须重新探测，否则 `query_available=false`。
+    **本项本期不执行**（owner 已确认不提供 Doris 实例）；下一期给到实例时照做。
 12. [ ] **版本回滚演练（发布前做一次并记录耗时）**：
     a. **镜像回滚**：把 admin/query/worker 的镜像 tag 从 `${VERSION}` 改回上一版并滚动。
        判据：`/healthz` ready；登录成功；一条只读问数返回 `done`。
@@ -105,17 +109,19 @@
        日志无 `UndefinedColumn` / `ProgrammingError`。
     演练完成后把镜像 tag 切回 `${VERSION}`，确认 `/healthz` 恢复，并把两次切换耗时写在本项后。
 
-## 三、owner 期限式提问（可直接原文发出）
+## 三、owner 已确认的交付口径（2026-12-30）
 
-> Doris 与 MinIO 真实实例：请在 **2026-01-09** 前提供可访问实例与凭据（走 secret_ref）。
-> 若到期未提供，我们将按以下方案交付并明示风险：
+**owner 答复（2026-12-30，原文引用）**：不提供 Doris 2.1 实例、不提供 MinIO 镜像来源，
+按既定口径交付。据此本期交付口径为：
+
 > ① MinIO/S3 导出按 S3 兼容接口交付，预签名仅在 moto 下验证，真实预签名未验，上线后首次
 > 配置需运维手工验证；
 > ② Doris 方言适配保留但五项 smoke 未验，产品侧标注“仅 PG 已验证”，Doris 路由默认关闭
 > 直到 smoke 通过。
 
-到期未提供时，上表的方案即视为 owner 已确认的交付口径；运维按第 4 节对应行执行止损，
-交付报告必须原样引用本节。
+本节口径已由 owner 确认，运维按第 4 节对应行执行止损；交付报告原样引用本节。本期**不修改**
+任何默认值与代码：Doris 数据源保持 `verification_status=unverified`、`query_available=false`、
+turn 的 422 拦截保留；第 2 节第 11 步本期不执行，但保留给下一期给到实例时照做。
 
 ## 四、已知未验证项及后果（最坏会发生什么 + 发生时怎么止损）
 
