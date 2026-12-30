@@ -47,12 +47,75 @@
 4. **前端 `gen:api`**：`npm run build`/`typecheck`/`test` 都会先读
    `docs/openapi/*.json` 生成类型。CI 作业在 `smart-query/` 下运行，路径与本地一致。
 
-## GitHub Actions 首次运行
+## GitHub Actions 首次运行：失败（run 52658814505）
 
-- 状态：**待运行**。
-- 首次运行后在此追加：run URL、失败 job、失败步骤的原始输出、原因、修复提交。
-- 若首次失败，**不得**通过删减测试或放宽断言变绿；只修 CI 配置/环境问题，
-  并保留失败记录。
+- Run：`https://github.com/zhaomeng-cs-org/orca_poc/actions/runs/52658814505`
+- 触发分支 head：`4fe2cb1`
+- 当时 `ci.yml` 的 sha：`8f956d9`（协调者提供的 workflow 文件 sha）
+- 失败 job / 步骤：
+  - `pytest -n 4` → `make ci-deps-backend` → `cd backend && { test -f uv.lock || uv lock; }`
+  - `OpenAPI + SSE drift` → `make ci-deps-backend` → 同一步骤
+  - `frontend` → `make ci-deps-frontend` → `cd frontend && npm ci`
+- 本机无法访问 GitHub API（`dial tcp 20.205.243.168:443 ... timed out`），
+  以下 CI 日志为协调者转述的原文；后端另附**本机同一根因的复现栈**（`UV_NO_CACHE=1 uv lock`），
+  两者指向同一处。
+
+### 后端：uv lock 在构建隔离中缺 google.protobuf
+
+CI 原文：
+
+```text
+× Failed to build `rocketmq-python-client @
+│ git+https://github.com/apache/rocketmq-clients.git@22971d39f07736af41dc96e8e84cc2e64ff81a58#subdirectory=python`
+├─▶ The build backend returned an error
+╰─▶ Call to `setuptools.build_meta:__legacy__.build_wheel` failed (exit status: 1)
+    ...
+    ModuleNotFoundError: No module named 'google'
+```
+
+本机复现（同一固定 commit、清空 uv 缓存后 `uv lock`）：
+
+```text
+File ".../setuptools/build_meta.py", line 317, in run_setup
+  exec(code, locals())  # noqa: S102 # exec is intentional here
+File "<string>", line 16, in <module>
+File ".../rocketmq/__init__.py", line 16, in <module>
+  from rocketmq.grpc_protocol import TransactionResolution
+File ".../rocketmq/grpc_protocol/definition_pb2.py", line 16, in <module>
+  from google.protobuf import descriptor as _descriptor
+ModuleNotFoundError: No module named 'google'
+
+hint: This error likely indicates that `rocketmq-python-client`
+depends on `protobuf`, but doesn't declare it as a build dependency.
+...
+[tool.uv.extra-build-dependencies]
+rocketmq-python-client = ["protobuf"]
+```
+
+判断：**配置问题，不是代码问题**。`backend/uv.lock` 从未入库，CI 必须现场 `uv lock`；
+该 git 依赖的 `setup.py` 在构建期 import 自己的运行时模块（`rocketmq/__init__.py` →
+`grpc_protocol` → `google.protobuf`），而 uv 的 build 隔离环境里没有这些包。
+修复方向是声明 build 依赖（`[tool.uv] extra-build-dependencies`），不是删测试或放宽检查。
+
+### 前端：npm ci 自身崩溃
+
+CI 原文：
+
+```text
+npm error Exit handler never called!
+npm error This is an error with npm itself. Please report this error at:
+npm error   <https://github.com/npm/cli/issues>
+make: *** [Makefile:129: ci-deps-frontend] Error 1
+```
+
+判断：**配置/环境问题，不是代码问题**。`npm ci` 在 runner 上自身崩溃（常见于 npm 大版本
+差异或网络/内存 flake），失败发生在安装阶段，尚未进入 lint/typecheck/test/build。
+修复方向是抗 flake（重试）并把 node/npm 版本钉死并打印，检查项一个都不跳过。
+
+### 修复状态
+
+- 本文件对应的修复提交与下一次 run 结果见下一节；在 CI 真正变绿前，验收清单中的
+  “CI 待首次运行验证”状态不更新。
 
 ## 镜像构建冒烟（不属于 CI，记录交付环境实际结果）
 
