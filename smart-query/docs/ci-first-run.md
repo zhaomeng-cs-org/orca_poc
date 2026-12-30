@@ -114,8 +114,47 @@ make: *** [Makefile:129: ci-deps-frontend] Error 1
 
 ### 修复状态
 
-- 本文件对应的修复提交与下一次 run 结果见下一节；在 CI 真正变绿前，验收清单中的
-  “CI 待首次运行验证”状态不更新。
+- **后端**：`backend/pyproject.toml` 增加 `[tool.uv] extra-build-dependencies`
+  （`rocketmq-python-client` 的构建期依赖 grpcio / grpcio-tools / protobuf /
+  opentelemetry-*），Makefile 调 `uv lock` / `uv lock --check` 时带
+  `--preview-features extra-build-dependencies`（`Makefile:125`、`Makefile:141`）。
+  本机删掉 `uv.lock` 后 `UV_NO_CACHE=1 uv lock` 可从零成功（177 packages，约 2m05s，
+  即 CI 的真实路径）。决策与风险见
+  [`adr/ADR-0009-rocketmq-git-dependency-build-isolation.md`](adr/ADR-0009-rocketmq-git-dependency-build-isolation.md)。
+- **前端**：`frontend/package.json` 钉死 `engines`（node `>=22 <23`、npm `>=10 <11`），
+  新增 `frontend/.nvmrc`（`22`）；CI 继续用 `actions/setup-node@v4` 的 `node-version: "22"`；
+  `make ci-deps-frontend` 先打印 `node -v` / `npm -v`，再 `npm ci --no-audit --no-fund`，
+  失败重试一次并提示原因。lint / typecheck / test / build 全部保留，没有 `|| true`、
+  没有跳过任何检查。
+- **不提交 `uv.lock`**：实测推不上去（见上节），CI 现场生成是唯一可行路径。
+- 以上改动在 CI 真正跑绿前，验收清单中的验证口径仍按“仅本地验证”记录；下一次 run 的
+  id 与结果由架构侧盯，绿了之后再回填本文件。
+
+## uv.lock 入库实测（推送探针，结论：推送被代理拒绝，不能靠提交 uv.lock 修 CI）
+
+为确认“只提交 `backend/uv.lock`”是否是可行修法，做了一次独立探针，**不是推测**：
+
+- 探针提交：`9eafe6b`，内容**只有** `smart-query/backend/uv.lock` 一个文件；
+  该提交现保留在本地分支 `uv-lock-probe`（未合入 `smq-m3`）。
+- 文件大小：blob `1,005,291` 字节；本次推送实际打包 `317,563` 字节（pack）。
+- 推送结果：**失败**。原文：
+
+  ```text
+  error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403
+  send-pack: unexpected disconnect while reading sideband packet
+  fatal: the remote end hung up unexpectedly
+  ```
+
+  `GIT_CURL_VERBOSE=1` 下可见失败请求为 `POST .../git-receive-pack` → `HTTP/1.1 403`，
+  即请求在到达 GitHub 分支保护/权限判断之前就被出网代理拒绝。
+
+- 判断：本环境无法推送约 1 MB 的单个 blob；再次尝试或拆分提交都不是“修 CI”，而是绕代理，
+  **不做**。因此 CI 必须能在没有 `uv.lock` 的情况下现场生成锁文件，修法落在
+  `[tool.uv] extra-build-dependencies`（见 `backend/pyproject.toml`、
+  `docs/adr/ADR-0009-rocketmq-git-dependency-build-isolation.md`）。
+- 副作用：CI 每次运行都要重新解析并构建该 git 依赖（约 2 分钟）；这是当前唯一可行路径，
+  若后续能提交 `uv.lock`（例如权限/代理放开，或改用预构建 wheel），应改为 `uv sync --locked`
+  并删掉这层 build 依赖声明。
 
 ## 镜像构建冒烟（不属于 CI，记录交付环境实际结果）
 
