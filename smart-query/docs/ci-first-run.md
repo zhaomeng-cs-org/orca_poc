@@ -267,9 +267,56 @@ workflow 权限已具备，推送成功）。
    `No file matched to [**/uv.lock,**/requirements*.txt]. The cache will never get invalidated`。
    三个 setup-uv 步骤都加 `cache-dependency-glob: "smart-query/backend/pyproject.toml"`，
    让缓存按声明的依赖失效（仍保留 `enable-cache: true`）。
-4. 若这一轮 npm 11 仍崩，下一轮按顺序换 **Node 20 LTS + npm 10**（`engines` 同步改为
-   实际验证过的组合）；仍崩则**停下回报**，再讨论 pnpm（工具链变更，需先生成
-   `pnpm-lock.yaml`，不自行切换包管理器）。
+4. ~~若这一轮 npm 11 仍崩，下一轮按顺序换 Node 20 LTS + npm 10~~ —— **第四次 run 已否定
+   这个方向**：根因不是光标版本/缓存，而是 lock 里的内网镜像域名，见下一节。
+
+## 第四次运行：根因是内网镜像 ENOTFOUND（run 52662883564）
+
+- 触发 head：`d5b29ca`（新增 debug log dump + npm 11.6.2）
+- **debug log dump 生效**：这一轮第一次看到 npm 真正报什么，而不是只有
+  `Exit handler never called!`。原文（npm 11.6.2 的 debug log，每个包一排）：
+
+  ```text
+  NNN http fetch GET https://mirrors.tools.huawei.com/npm/yargs-parser/-/yargs-parser-21.1.1.tgz attempt 1 failed with ENOTFOUND
+  NNN http fetch GET https://mirrors.tools.huawei.com/npm/yargs-parser/-/yargs-parser-21.1.1.tgz attempt 2 failed with ENOTFOUND
+  ```
+
+  重试耗尽后 npm 进程在退出路径崩成 `Exit handler never called!`，把真正的
+  `ENOTFOUND` 盖住了。所以“npm 版本 / 缓存 / Node 版本”三个假设全部作废。
+
+- 根因：`frontend/package-lock.json` 的 334 条 `"resolved"` 指向
+  `https://mirrors.tools.huawei.com/npm/...`（本机 `grep -c mirrors.tools.huawei.com
+  frontend/package-lock.json` = **334**；第 41 行即
+  `"resolved": "https://mirrors.tools.huawei.com/npm/@asamuzakjp/css-color/-/css-color-5.1.11.tgz"`）。
+  GitHub 托管 runner 解析不到这个内网域名，所有 tarball 都拿不到。
+
+### 修法（不改内网开发体验）
+
+1. **只在 runner 工作区重写 resolved**：`scripts/ci-npm-install.sh` 安装前对
+   `package-lock.json` 执行
+   `sed -i s#https://mirrors.tools.huawei.com/npm/#https://registry.npmjs.org/#g`，
+   打印重写前后的条数（预期 `334 → 0`）；安装结束（无论成败）用
+   `git checkout -- package-lock.json` 还原，并打印、断言
+   `git status --porcelain -- package-lock.json` 为空。**重写后的 lock 绝不提交。**
+2. **registry 用公网**：脚本 `export npm_config_registry=https://registry.npmjs.org/`，
+   并打印 `npm config get registry`；不改任何全局/用户配置文件。
+3. **去掉 npm 全局重装**：npm 11 已被证伪不是解法，回到 runner 自带的 npm；
+   `package.json` / `package-lock.json` 的 `engines` 改为如实描述：
+   `node >=22.0.0 <23`、`npm >=10.0.0 <12`（CI 用 runner 自带 npm，本地用任意 10.x/11.x）。
+4. **保留 debug log dump 与版本打印**：这次就是它把问题从“npm 的通用崩错”变成
+   “某域名 ENOTFOUND”，后续任何安装失败仍先 dump 再判断。
+5. 本机验证脚本：用假 npm 跑通三条路径（`npm ci` 成功、`ci` 失败但 `npm install` 成功、
+   两者都失败），每次都正确打印 `334 → 0`、还原 lock，`git status` 为空；失败路径 dump 两次。
+
+### 为什么 lock 不改成公网 URL（权衡）
+
+- 内网开发者**拉不到公网 registry**，mirror 是他们唯一可用且更快的源；把 lock 永久改成
+  `registry.npmjs.org` 等于把本仓库的日常开发打断。
+- 因此选择“提交的 lock 保持内网镜像，CI 在 runner 工作区临时重写并还原”：两种环境各自可用，
+  且重写范围、条数与还原结果都打印在日志里，可复核。
+- 代价是 CI 每次多一次 `sed` 与一次 `git checkout`（可忽略），并且以后若换镜像域名，
+  需要同步改 `scripts/ci-npm-install.sh` 里的前缀。
+
 
 
 ## 镜像构建冒烟（不属于 CI，记录交付环境实际结果）
