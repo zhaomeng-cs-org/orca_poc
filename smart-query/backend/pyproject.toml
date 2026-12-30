@@ -59,6 +59,22 @@ dev = [
 [tool.uv]
 package = false
 default-groups = ["dev"]
+# The RocketMQ 5.x client is installed from a pinned git commit (the official
+# package is not on PyPI; see ADR-0005/ADR-0009). Its `setup.py` reads
+# SDK_VERSION by importing `rocketmq`, whose package __init__ pulls in the
+# generated protobuf modules and the gRPC/OpenTelemetry runtime. uv builds
+# sdists in an isolated environment, so without these declarations even
+# `uv lock` dies with `ModuleNotFoundError: No module named 'google'`.
+# Declaring the imports as build dependencies keeps fresh CI lock generation
+# working; the versions mirror the package's install_requires.
+extra-build-dependencies = { "rocketmq-python-client" = [
+    "grpcio>=1.5.0",
+    "grpcio-tools>=1.5.0",
+    "protobuf>=6.33.5",
+    "opentelemetry-api>=1.33.0",
+    "opentelemetry-sdk>=1.33.0",
+    "opentelemetry-exporter-otlp>=1.33.0",
+] }
 
 [tool.ruff]
 target-version = "py312"

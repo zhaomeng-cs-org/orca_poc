@@ -122,16 +122,23 @@ gen-api:
 # (README §11): generate it once when absent, then always install --locked so
 # the resolved set cannot drift from the file under test.
 ci-deps-backend:
-	cd backend && { test -f uv.lock || uv lock; }
+	cd backend && { test -f uv.lock || uv lock --preview-features extra-build-dependencies; }
 	cd backend && uv sync --locked
 
+# Print the exact toolchain first: most npm-ci flakes correlate with a runner
+# npm major that differs from the one in package.json `engines`. Retry once —
+# npm's own "Exit handler never called" is transient — but never skip install
+# or any later check.
 ci-deps-frontend:
-	cd frontend && npm ci
+	cd frontend && node -v && npm -v
+	cd frontend && npm ci --no-audit --no-fund || \
+		(echo "npm ci failed; retrying once (see docs/ci-first-run.md)" && \
+		 npm ci --no-audit --no-fund)
 
 # Fails if uv.lock disagrees with pyproject.toml. Kept separate so it is obvious
 # in the log which invariant broke.
 ci-lock:
-	cd backend && uv lock --check
+	cd backend && uv lock --check --preview-features extra-build-dependencies
 
 # CI job 1: backend static analysis.
 ci-lint:
