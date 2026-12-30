@@ -8,6 +8,10 @@
 - 本地结果（2026-12-30，真实 PostgreSQL 16.13 + Redis 7，隔离测试库）：
   `pytest -n 4` → **453 passed**；装了 `mq` extra 时 9 skipped，`make ci` 的
   `uv sync --locked` 不装 extra 时 4 skipped（passed 数不变）；`make ci` 全绿。
+- **CI 结果（2026-12-30，run 52663947650，head `6473465`）**：四个 job 全部 success —
+  `ruff + mypy` 58s、`pytest -n 4` 成功、`OpenAPI + SSE drift` 51s、
+  `frontend lint + vue-tsc + test + build` 39s。四个 job 都只调用 `make ci-*`，与本地
+  `make ci` 是同一套检查；过程见 [`ci-first-run.md`](ci-first-run.md)。
 - 9 skipped = 6 条真实 RocketMQ spike（未加 `--run-mq`）+ 3 条 LiteLLM live smoke。
 
 **验证口径规则（固定，逐项必填）**
@@ -33,10 +37,10 @@ CI 只是重跑同一批 Makefile 目标，**不等于“本地绿 = CI 绿”**
 
 ## 1. `dp_query_sql` 四态落库与导出 `turn_id` — [x]
 
-**验证口径**：`仅本地验证`（真实 PG16.13 + Redis 7，`pytest -n 4`，2026-12-30）。
-对应断言已进入 CI 的 `pytest -n 4` / `OpenAPI + SSE drift` 两个 job，但首次 run
-52658814505 在依赖安装阶段就失败，**CI 尚未执行到这些用例**；下一次 run 通过后才可改写为
-`CI 已验证（run <id>）`。独立 QA 签字本身是本地真实环境复验，不属于 CI。
+**验证口径**：`CI 已验证（run 52663947650，head 6473465）` —— `pytest -n 4` job 在真实
+PostgreSQL 16 + Redis 7 service 上执行了本项的自动化断言并全过；`OpenAPI + SSE drift` job
+同时确认导出契约产物与在线 schema 不漂移。独立 QA 签字（`679f658`）仍是**本地真实环境
+复验**，不属于 CI，见下。
 
 **验证方式**
 
@@ -167,6 +171,27 @@ CI 变绿而勾选。需要 owner 提供真实 Doris 2.1 后按本节“怎么�
 `http://localhost:8080` 登录并创建导出，确认：Nginx → query-svc → Temporal → export-worker
 → MinIO 全链路；用浏览器 DevTools 确认 SSE 逐条到达而非一次性到达；导出完成后从预签名
 链接下载。把拓扑图、容器 `ps`、请求时间线和下载结果附在本节后勾选。
+
+---
+
+## CI 覆盖不到的项
+
+CI 全绿只代表“自动化门禁”通过（`ruff + mypy`、`pytest -n 4`、`OpenAPI + SSE drift`、
+前端 `lint + vue-tsc + test + build`）。下面这些**不在 CI 覆盖范围内**，不要因为
+run 52663947650 是绿的就把它们当作已验收：
+
+| 项 | 状态 | 为什么 CI 不覆盖 | 失败会怎样 / 怎么发现 |
+| --- | --- | --- | --- |
+| 真实 RocketMQ 主链路（第 2 项） | 仅本地验证（Podman + 真实 broker，2026-12-29） | CI 不装 `mq` extra、不传 `--run-mq`，6 条 spike 按设计 skip | 发送/消费/重投/DLQ/看门狗任一坏掉，CI 不会红；上线后靠 `/healthz` 的 `mq_consumer` / `outbox` 指标与 broker 告警发现 |
+| 真实 MinIO 导出 + 预签名（第 3 项，**BLOCKER**） | 未验证（真实 MinIO 从未启动；moto 仅手工片段） | CI 只跑 `FakeStorage` 契约测试，不验证真实 S3 兼容、预签名域名与过期 403 | 导出下载 403/404、签名提前失效；CI 不会红，上线后首次导出人工验证 |
+| Doris 五项 smoke（第 4 项，**BLOCKER**） | 未验证（全 mock） | CI 跑的是 `aiomysql` mock，只能证明适配器边界 | Doris 方言在真实 2.1 上不可用或超时/取消行为不同；上线前必须按本节复验 |
+| Temporal/MinIO/Nginx 真实拓扑（第 5 项） | 仅片段（ASGI + FakeStorage、`nginx -t` 语法） | workflow 明确不做镜像构建与部署，不启动这些服务 | SSE 被缓冲、导出链路断在 Temporal/MinIO；CI 不会红，需按 `deploy/docker-compose.full.yml` 端到端跑一次 |
+| 前端镜像构建 | 未完成（本环境容器内 npm 源不可达） | CI 只做 lint/typecheck/test/build，不建镜像 | 构建机无 npm 源时镜像构建失败；CI 不会红，首次有源构建机时补记 |
+| 真实浏览器 E2E | 未做 | CI 只跑 Vitest 与构建 | 登录→问数→导出在真实浏览器中的交互问题 CI 发现不了 |
+
+**另**：`ruff + mypy` / `pytest -n 4` / `OpenAPI + SSE drift` / 前端
+`lint + vue-tsc + test + build` 这四类检查已由 run 52663947650 在 CI 上验证，本地与 CI
+跑的是同一批 Makefile 目标；但这不等于上面这些真实外部依赖项也通过了。
 
 ---
 
