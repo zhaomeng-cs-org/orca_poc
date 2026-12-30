@@ -6,6 +6,12 @@
 
 勾选前请把“确认人 / 时间 / 证据（命令输出、截图、工单号）”写在每项后面。
 
+> **基线口径（固定）**：`m3-acceptance.md` 的 CI run id 按“**当前基线 + 历史**”两段式书写——
+> 当前基线写具体 head（能查到真实 run id 时一并写出），历史只写“历史 run（已被后续 head
+> 取代）”。后续 docs-only 提交会把基线往前推时，保持此格式，不要退回单一 run 号。
+> 当前基线为 `main` head `99ca798`（CI run id 本次未取得，只写 head）；历史 run 见
+> [`m3-acceptance.md`](m3-acceptance.md) 与 [`ci-first-run.md`](ci-first-run.md)。
+
 ---
 
 ## 一、环境前提（上线前必须就绪）
