@@ -31,6 +31,17 @@
   注意：topic 必须在 proxy 启动前创建，否则 proxy 会缓存“无路由”。
 - [ ] **PostgreSQL**：应用库与 Temporal 库分开；连接数按 `README §8.12` 预留
   （admin 15 + query 35 + worker/relay/迁移的余量）。
+- [ ] **PG 备份与恢复**：确认备份已开启、保留天数已记录，并且**在独立库做过一次真实恢复**
+  （只看备份任务成功不算）。判据：`pg_restore` 到独立库成功；`alembic current` 与生产预期
+  一致；随机抽 3 张表 `count(*)` 与原库一致。确认人 / 时间 / 命令输出写在本项后。
+- [ ] **监控与告警接线**：写清谁在采集（Prometheus 或其它）、告警发到哪个通道，至少覆盖
+  四条：MQ 消费停滞（`stall_reason`）、outbox 积压（`outbox.pending_stuck_over_2m`）、
+  导出失败率、HTTP 5xx 错误率。判据：**制造一次真实告警并在告警通道实际收到**（记录告警
+  时间、接收人、截图或消息链接）；“配置好了”不算。
+- [ ] **TLS 与域名**：Nginx 证书到期日写在本单：`____`；证书到期告警挂在上一条的告警通道上；
+  预签名 URL 使用的外部域名可解析。判据：`curl -I https://<预签名域名>/` 不因 DNS/TLS 失败
+  （返回 403 等 HTTP 响应即可）；首个真实导出后再对预签名 URL 执行 `curl -I`，期望 200/206；
+  证书到期告警已实际收到一次。
 - [ ] **Redis**：独立逻辑库；确认权限指纹键空间（`SMQ_REDIS_KEY_PREFIX=smq`）没有与其它
   系统共用同一 DB 的前缀冲突。`SMQ_RBAC_FINGERPRINT_MODE` 生产建议 `strict`
   （Redis 故障时 503，而不是回源 DB 放慢）。
@@ -67,8 +78,8 @@
    `outbox.pending_stuck_over_2m`、`mq_consumer.status` 全部 healthy。判据：readiness
    通过；不通过时不要把 Pod 加回 Service。
 8. [ ] **DLQ 演练**：先只读盘点 `%DLQ%<group>` 条数与 event_type，再演练一次人工重投。
-   判据：盘点不写库；重投后 Redis 去重键存在、审计不重复；`smq-dlq` CLI **不存在**，
-   必须用等价的 `mqadmin` 流程（见 4-9）。
+   判据：盘点不写库；重投后 Redis 去重键存在、审计不重复；本仓库 M3 **不提供 DLQ CLI**，
+   必须走 `mqadmin` 流程（见 4-9）。
 9. [ ] **权限变更指纹**：改一个用户的角色，确认调用 `invalidate_permissions()`。判据：
    用**修改前**的 access token 立即请求 → 期望 `401 SMQ-AUTH-006`，而不是继续持有旧权限。
 10. [ ] **内网 npm 安装（构建机，首次部署必做）**：`cd frontend && npm ci --no-audit --no-fund`。
@@ -83,6 +94,16 @@
     **不得**用 `POST /datasources/{id}/test` 代替：探测只写 `status/last_tested_at`，从不写
     `verification_status`。PG 不需要这一步（PG 是已验方言），但改过 host/secret_ref 的 PG 也
     必须重新探测，否则 `query_available=false`。
+12. [ ] **版本回滚演练（发布前做一次并记录耗时）**：
+    a. **镜像回滚**：把 admin/query/worker 的镜像 tag 从 `${VERSION}` 改回上一版并滚动。
+       判据：`/healthz` ready；登录成功；一条只读问数返回 `done`。
+    b. **迁移是否需要回退**：本仓库迁移策略是**只加不删**（新增列可空或带默认，旧代码不读
+       新列），因此**默认不回退迁移**；只有本次发布含破坏性变更（本单没有）才执行
+       `alembic downgrade <上一个 head>`。判据：只回滚镜像、不执行 downgrade，旧版本仍能启动。
+    c. **回退后旧版本能否读新 schema**：判据：上一版 admin/query/worker 在已升级到
+       `202612301000` 的库上完成启动、登录、一条问数与一次导出（至少健康检查 + 只读查询），
+       日志无 `UndefinedColumn` / `ProgrammingError`。
+    演练完成后把镜像 tag 切回 `${VERSION}`，确认 `/healthz` 恢复，并把两次切换耗时写在本项后。
 
 ## 三、owner 期限式提问（可直接原文发出）
 
@@ -110,10 +131,11 @@
 | 4-6 | Nginx SSE 配置只做过 `nginx -t` | 事件成批到达或连接 60s 被掐断，前端表现为“转圈很久然后失败” | 浏览器 DevTools 事件到达时间；Nginx `proxy_read_timeout` | 调 `proxy_buffering off` / `proxy_read_timeout`，回滚上一版 nginx.conf，验证后重新灰度 |
 | 4-7 | 真实浏览器 E2E 未做 | 登录态、路由、SSE 渲染在真实浏览器出错，Vitest 全绿也发现不了 | 上线前人工“登录→问数→导出”走查；前端错误上报 | 回滚前端镜像到上一版；修复后先灰度一个用户再放量 |
 | 4-8 | 单 broker / 单副本 compose 拓扑 | broker 或 MinIO 挂掉时导出/事件中断，生产照搬 compose 会直接停服 | `/healthz.mq_consumer` 的 `stall_reason`、DLQ 条数、Temporal 积压 | 生产必须 HA；故障时先切只读/停止导出，按 MQ runbook 重启并观察 `outbox.pending_stuck_over_2m` |
-| 4-9 | `smq-dlq` CLI 不存在 | 出现 DLQ 时运维按文档执行“命令找不到”，延误处理 | 上线前演练一次 | 改用等价 `mqadmin` 只读盘点 + 人工重投（先 dry-run），禁止批量自动重放；owner 决定是否实现 CLI |
+| 4-9 | `smq-dlq` CLI 不存在 | 出现 DLQ 时运维按文档执行“命令找不到”，延误处理 | 上线前演练一次 | **M3 不做 CLI**：统一 `mqadmin` 只读盘点 + 人工重投（先 dry-run），禁止批量自动重放。理由：运维本来就认 mqadmin，自造 CLI 多一份要维护的代码 |
 | 4-10 | `dp_export_sql` / `dp_query_sql` 无清理作业 | 表无限增长，磁盘/备份窗口先于业务告警耗尽 | 每日行数与表大小监控 | 上线前定保留天数；手工归档/分区，设置容量告警；扩容只能临时顶住 |
 | 4-11 | 前端未展示 `re_guarded` / `policy_diff` | 运维/评审无法从页面判断导出为何与轮次 SQL 不同，误判为篡改 | 查 `dp_export_sql` 与导出详情 API | 在页面补齐前把“查审计表/API”写进操作手册；不要据此直接回滚 |
 | 4-12 | 生产构建机无 `backend/uv.lock` | `docker build` 在 `uv sync --frozen` 处失败；现场生成的锁与开发机不同 | 构建日志；`uv lock --check` | 用与 CI 相同流程现场 `uv lock` 构建；把生成的锁作为产物随镜像 tag 记录，失败不重试到“碰运气” |
+| 4-13 | TOCTOU 残余风险：发布快照→权限变更、provider 可用性检查→connect 之间的时间窗 | 管理员在 provider 判定可用之后、`connect` 之前删行/改状态/换 secret，连接仍可能按旧坐标建立（连到已撤回实例或读到窗口期数据）；权限在建流与执行之间被收回时，该 turn/导出仍可能跑完 | 对照审计时间：turn/export 的 `datasource_id` 与 `cp_datasource.updated_at`、`dp_query_turn.created_at` 与权限变更/`SMQ-AUTH-006` 日志；adapter 连接日志指向已删/已改数据源 | 客户端不可触达该窗口，且能改可用性的 actor 本就有权限，这是**已接受的管理员级残余风险**；发现即按审计事件处理：立刻作废该数据源 `secret_ref`/轮换凭据、停用问数与导出入口、`invalidate_permissions()`，保留 `dp_audit_query_log`/`dp_export_sql` 复盘；不要对外解释成客户端可用性旁路 |
 
 > 说明：`m3-acceptance.md` 的 CI 结果（run 52663947650 四 job 全绿）只覆盖自动化检查，
 > **不覆盖上表任何一项**；CI 绿不等于这些外部依赖已验证。

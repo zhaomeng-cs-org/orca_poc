@@ -148,7 +148,8 @@ CI 变绿而勾选。需要 owner 提供真实 Doris 2.1 后按本节“怎么�
 - 问数面已硬拦截：未验证的 Doris 数据源在管理端读取模型中为
   `query_available=false`、`unavailable_reason="datasource_unverified"`，创建 turn 返回
   422（`error.details.reason="datasource_unverified"`），执行器提供者重查后也会拒绝；
-  前端数据源选择器（语义模型表单）只列 `query_available=true` 的项。即“Doris 路由默认关闭”
+  前端数据源选择器（语义模型表单）新建时只列 `query_available=true` 的项；编辑既有模型时，
+  原数据源若已不可用仍会显示并标注“问数不可用”，避免保存无关改动时静默丢失绑定。即“Doris 路由默认关闭”
   在服务端生效，不会因前端绕过而打到未验证实例。
 
 **缺什么**：owner 提供一个可连的 Doris 2.1 实例（host/port/只读账号），以及五项 smoke 的

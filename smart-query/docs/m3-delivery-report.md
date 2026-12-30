@@ -90,11 +90,12 @@
 `docs/pre-launch-checklist.md`：
 
 1. **环境前提**：Doris、MinIO 镜像来源（离线 tar/私有仓库）、代理与镜像源、Temporal/namespace、
-   RocketMQ topic 与 DLQ 7 天、PG 独立 temporal 库、Redis 指纹键空间、密钥、镜像标签。
+   RocketMQ topic 与 DLQ 7 天、PG 独立 temporal 库、PG 备份与恢复演练、监控/告警接线、
+   TLS 与域名、Redis 指纹键空间、密钥、镜像标签。
 2. **必须人工确认的操作**：首次发布+激活、首次导出（手动点预签名链接）、DLQ 重放
-   （`smq-dlq replay --dry-run`；注明该 CLI 尚未实现，需 mqadmin 等价流程）、
-   权限变更后指纹刷新、导出审计表增长。
-3. **已知未验证项及风险后果**：13 条，逐条写“没验什么 → 可能出什么问题 → 怎么发现”。
+   （统一 `mqadmin` 只读盘点 + 人工重投，先 dry-run；M3 不提供自造 CLI）、
+   权限变更后指纹刷新、导出审计表增长、版本回滚演练（只加不删的迁移策略）。
+3. **已知未验证项及风险后果**：13 条（4-1…4-13），逐条写“没验什么 → 可能出什么问题 → 怎么发现”。
 
 ## 8. 本块应做但未做的项
 
@@ -102,7 +103,7 @@
    预签名 15 分钟未在真实实例验证。
 2. **Doris 五项真实 smoke**（blocker）：无实例，仅 mock。
 3. **真实 Temporal + MinIO + Nginx 端到端导出**：未做；Nginx 只做了 `nginx -t` 语法验证。
-4. **`smq-dlq` CLI**：仓库没有该命令；上线前检查单按约定接口名描述，实际需实现或用 `mqadmin` 替代。
+4. **DLQ 重放 CLI**：M3 不做 CLI（运维已认 `mqadmin`，自造 CLI 多一份维护成本）；上线前检查单统一按 `mqadmin` 只读盘点 + 人工重投（先 dry-run）描述。
 5. **前端镜像构建未在本环境完成**：容器内 `npm ci` 长时间无进展（依赖源不可达/极慢），
    构建被终止；宿主机 `npm ci && npm run build` 与后端镜像构建均通过。
 6. **K8s 清单未 apply/dry-run**：环境无 kubectl；已用 YAML 解析校验，compose 用

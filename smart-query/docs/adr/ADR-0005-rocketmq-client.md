@@ -25,7 +25,7 @@ M3 起需要一条异步事件总线承载 `query.completed` 等事件，要求 
 - **消费模式：pull（`SimpleConsumer`），不用 push。** 消费量低（事件是加速器，不是数据面唯一通道），pull 把轮询节奏、可见性超时、ack 时机和“是否卡住”全部握在应用手里；proxy 重启后 pull 实例同样不自愈，但重建一个 `SimpleConsumer` 是确定且廉价的（实测约 2 s 内恢复消费），push 则需要重启进程且没有可观测的“闲置”信号。见下文“消费模式实测与看门狗”。
 - **消费者由看门狗托管**（`app/mq/watchdog.py`）：连续 `receive` 失败（`stall_receive_error`）或 canary 超时/“空闲 + backlog>0”（`stall_silent`）即重建，两类分开打标签与计数；连续 3 次重建失败则退出容器交给编排器；存活探针在 stalled/fatal 时为 false。
 - **生产者按失败代价分三层**（Tier A 本地 outbox 同事务落库；Tier B 进程内重试 3 次后计数丢弃；审计日志绝不走 MQ，见“生产者失败分级”）。
-- **重试与死信明确设置**：业务消费组一律 `retryMaxTimes=3`（最多 4 次投递，约 20 s/跳），超限进 `%DLQ%<group>`；DLQ 保留 7 天、到期删除前汇总告警，重放只能人工执行 `smq-dlq replay`（默认 `--dry-run`），不做自动重放。
+- **重试与死信明确设置**：业务消费组一律 `retryMaxTimes=3`（最多 4 次投递，约 20 s/跳），超限进 `%DLQ%<group>`；DLQ 保留 7 天、到期删除前汇总告警；重放不做自动，统一用 `mqadmin` 只读盘点 + 人工重投（先 dry-run）；M3 不自造 CLI。
 
 不选 4.9.x TCP 的原因：
 
@@ -139,10 +139,10 @@ M3 起需要一条异步事件总线承载 `query.completed` 等事件，要求 
 - 业务消费组统一显式设置 **`retryMaxTimes=3`**（`mqadmin updateSubGroup -r 3`），即最多 4 次投递；实测重投间隔约 20 s/跳（约 1、21、41、61 s），第 4 次失败后进入 `%DLQ%<group>`。不使用默认 16 次——那会把死信拖到小时级。
 - **告警**：DLQ 出现新消息即告警到值班（按组/主题计数），不等待人工发现。告警只负责“叫醒人”，不触发任何自动重放。
 - **保留 7 天**：broker `fileReservedTime=168`（小时）。注意这是 **broker 级 commitlog 文件年龄**，不是按主题的 TTL，实际删除以文件为单位，因此是“约 7 天”的上界。删除前由日巡检任务输出汇总日志（条数、`event_type` 分布、最早/最晚时间），供确认是否需要重放；该任务在 5 天龄时先给出“即将过期”汇总，避免删除时才发现。
-- **重放工具**（人工、默认演练）：`smq-dlq replay --group <g> --topic <t> --dry-run`。
-  - `--dry-run` 只统计并打印将重放的消息（条数、event_type、原 topic、message_id），不消费、不发送。
-  - 真正重放必须去掉 `--dry-run` 并二次确认；工具按原 `event_id` 重新投递到原业务 topic，消费者侧 Redis 去重保证不会重复生效。
-  - 绝不与告警联动自动重放：DLQ 往往意味着代码/数据问题，自动重放只会放大故障。工具在 M3 接入消费组时实现，本轮只定契约。
+- **重放方式**（人工、先演练）：M3 不自造 CLI，统一用 `mqadmin`。
+  - 只读盘点：用 `mqadmin`（或控制台）按 `%DLQ%<group>` 查看条数、`event_type`、message_id 与时间范围；不写库、不消费。
+  - 人工重投：先 dry-run 列出将重投的 message_id/event_type 并二次确认，再走运维既有的 `mqadmin` 重投流程，按原 `event_id` 投回原业务 topic；消费者侧 Redis 去重保证不会重复生效。
+  - 绝不与告警联动自动重放：DLQ 往往意味着代码/数据问题，自动重放只会放大故障。
 
 
 
