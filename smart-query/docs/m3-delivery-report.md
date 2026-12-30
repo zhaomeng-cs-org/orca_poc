@@ -66,21 +66,26 @@
 
 - 实现：`smart-query/Makefile` 的 `ci`（及 `ci-lock` / `ci-lint` / `ci-frontend` /
   `ci-test` / `ci-contract`）；工作流 `.github/workflows/ci.yml` 四个 job 只调用这些目标。
-- 本地结果（2026-12-30）：`make ci` **全绿**；`pytest -n 4` → **453 passed**
-  （未装 `mq` extra 时 4 skipped；装 extra 时 9 skipped），满足 452+ 基线；
-  ruff/mypy、前端 lint/typecheck/test/build、OpenAPI+SSE 契约漂移全部通过。
+- 代码基线（2026-12-30 更新）：`main` head `0caad96`（`git rev-parse origin/main` 前 7 位）。
+  **#8 与 #9 是产品代码变更，原代码基线 `99ca798` 作废；此前的文档提交不改变代码基线。**
+  #8 = 导出审计缺口修复（`format` / `snapshot_load` 失败也留行），#9 = 映射型
+  `snapshot_load` 失败补 `stage`。
+- 本地结果（2026-12-30，head `0caad96`，`#8`/`#9` 之后）：隔离测试库 + 独立 Redis db、
+  真实 PostgreSQL 16.13 + Redis 7，命令 `pytest -n 4` → **471 passed / 4 skipped**；
+  `make ci` **全绿**；ruff/mypy、前端 lint/typecheck/test/build、OpenAPI+SSE 契约漂移全部通过。
 - 记录：`docs/ci-first-run.md`。GitHub Actions **尚未首次运行**，README 措辞为
   “本地 make ci 通过，CI 待首次运行验证”。（2026-12-30 补记：历史 run `52663947650` 已四个
-  job 全绿；CI 基线按 `m3-acceptance.md` 的“当前基线 + 历史”两段式记录——当前基线为 `main`
-  head `99ca798` 的 push run `52710319594`（四个 job 全部 success），`b9e1cd0` 及其之前的 run
-  均属历史。）
+  job 全绿；CI 基线按 `m3-acceptance.md` 的“当前基线 + 历史”两段式记录——原 `99ca798` 的
+  push run `52710319594`（四个 job 全部 success）作废为代码基线，只作为 `#8`/`#9` 之前的历史
+  run，`b9e1cd0` 及其之前的 run 均属历史。）
 
 ## 6. 验收清单五项状态
 
 `docs/m3-acceptance.md`：
 
 1. `dp_query_sql` 四态与导出 `turn_id` — **[x]**，证据 3 个测试文件，真实 PG16/Redis、隔离库、只测不改，
-   定向复跑 `35 passed`，交付方自查全量 `453 passed`；最终独立复验（执行基线代码 blob
+   定向复跑 `35 passed`，交付方自查全量 `pytest -n 4` → `471 passed / 4 skipped`（head
+   `0caad96`，`#8`/`#9` 之后；隔离测试库 + 独立 Redis db）；最终独立复验（执行基线代码 blob
    `54309f4`）`467 passed / 4 skipped`
    （见 §11）。
 2. 真实 RocketMQ 主链路 — **[x]**，证据 `docs/verification-m3-brokers.md` +
@@ -135,9 +140,9 @@
 6. **K8s 清单未 apply/dry-run**：环境无 kubectl；已用 YAML 解析校验，compose 用
    `podman compose config` 渲染校验。
 7. **GitHub Actions 首次运行**：~~未触发~~（2026-12-30 补记：历史 run `52663947650`
-   四个 job 全部 success，过程与修复记录见 `docs/ci-first-run.md`；当前基线为 `main` head
-   `99ca798` 的 push run `52710319594`（四个 job 全部 success），更早的 run 归入历史，分段见
-   `m3-acceptance.md`）。
+   四个 job 全部 success，过程与修复记录见 `docs/ci-first-run.md`；原 `99ca798` 的 push run
+   `52710319594`（四个 job 全部 success）**作废为代码基线**，只作为 `#8`/`#9` 之前的历史 run；
+   当前代码基线为 `main` head `0caad96`，更早的 run 归入历史，分段见 `m3-acceptance.md`）。
 8. **前端镜像 HEALTHCHECK**：Podman 默认 OCI 格式忽略 `HEALTHCHECK`；Docker 构建会写入，K8s 探针不依赖它。
 9. 验收清单“已知缺口”中的业务侧项（前端未展示 `re_guarded`、`dp_export_sql` 无清理作业、
    multipart 三文件表单、表/字段页面级 CRUD、真实浏览器 E2E）不在本块范围，均已在
