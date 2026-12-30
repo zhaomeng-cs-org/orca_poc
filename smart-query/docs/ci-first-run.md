@@ -29,8 +29,9 @@
 完整 `make ci` 的 4 个 skip 见上表说明（未装 `mq` extra 时整模块记 1 个 skip + 3 条 LLM）。
 两种跑法的 `passed` 都是 453，与本块未改业务代码一致。
 
-结论：**本地 `make ci` 全绿。GitHub Actions 尚未首次运行**，因此 README 中不写
-“CI 已通过”，只写“本地 `make ci` 通过，CI 待首次运行验证”。
+结论（当时）：本地 `make ci` 全绿，GitHub Actions 尚未首次运行，因此 README 中不写
+“CI 已通过”，只写“本地 `make ci` 通过，CI 待首次运行验证”。**后续 CI 已首次运行并通过，
+见“第五次运行”（run 52663947650）；README 与验收清单已按该 run 更新。**
 
 ## 已知的 CI 环境差异（首次运行时重点看）
 
@@ -121,14 +122,13 @@ make: *** [Makefile:129: ci-deps-frontend] Error 1
   本机删掉 `uv.lock` 后 `UV_NO_CACHE=1 uv lock` 可从零成功（177 packages，约 2m05s，
   即 CI 的真实路径）。决策与风险见
   [`adr/ADR-0009-rocketmq-git-dependency-build-isolation.md`](adr/ADR-0009-rocketmq-git-dependency-build-isolation.md)。
-- **前端**：`frontend/package.json` 钉死 `engines`（node `>=22 <23`、npm `>=10 <11`），
-  新增 `frontend/.nvmrc`（`22`）；CI 继续用 `actions/setup-node@v4` 的 `node-version: "22"`；
-  `make ci-deps-frontend` 先打印 `node -v` / `npm -v`，再 `npm ci --no-audit --no-fund`，
-  失败重试一次并提示原因。lint / typecheck / test / build 全部保留，没有 `|| true`、
+- **前端**：`frontend/package.json` 的 `engines` 最终为 node `>=22 <23`、npm `>=10 <12`
+  （CI 用 runner 自带 npm，本地可用任意 10.x/11.x），并新增 `frontend/.nvmrc`（`22`）；
+  CI 用 `actions/setup-node@v4` 的 `node-version: "22"`；`make ci-deps-frontend` 打印
+  `node -v` / `npm -v` 后再安装。lint / typecheck / test / build 全部保留，没有 `|| true`、
   没有跳过任何检查。
 - **不提交 `uv.lock`**：实测推不上去（见上节），CI 现场生成是唯一可行路径。
-- 以上改动在 CI 真正跑绿前，验收清单中的验证口径仍按“仅本地验证”记录；下一次 run 的
-  id 与结果由架构侧盯，绿了之后再回填本文件。
+- 后续第 5 次 run 已全绿，验收清单的验证口径已按那次 run 回填（见“第五次运行”）。
 
 ## uv.lock 入库实测（推送探针，结论：推送被代理拒绝，不能靠提交 uv.lock 修 CI）
 
@@ -257,7 +257,8 @@ workflow 权限已具备，推送成功）。
 
 1. **证据采集（必做）**：新增 `scripts/ci-npm-install.sh`，`ci-deps-frontend` 改为调用它。
    `npm ci` 失败时把 `$HOME/.npm/_logs/*-debug-0.log` 的尾部各 100 行 cat 到 stdout，再回退
-   `npm install`；回退也失败则再次 dump 并以非零退出。下一轮日志能看到 npm 真正报什么。
+   `npm install`；回退也失败则再次 dump 并以非零退出。随后的 run 正是靠它看到了
+   `ENOTFOUND`（见“第四次运行”）。
    （该脚本只负责安装与取证；lint / typecheck / test / build 仍然全部执行。）
 2. **npm 11**：`ci-deps-frontend` 改为 `npm install -g npm@11.6.2`（Node 仍 22），
    `package.json` / `package-lock.json` 的 `engines.npm` 放宽为 `>=11.0.0 <12`。
@@ -318,6 +319,34 @@ workflow 权限已具备，推送成功）。
   需要同步改 `scripts/ci-npm-install.sh` 里的前缀。
 
 
+
+## 第五次运行：四个 job 全绿（run 52663947650）
+
+- 触发 head：`647346507176042a4802de51f9e52a561936a1c8`（即 `6473465`，只含内网镜像重写）
+- 结果：**四个 job 全部 success**，没有任何检查项被跳过或放宽。
+
+  | job | 耗时 | 说明 |
+  | --- | --- | --- |
+  | `ruff + mypy` | 58s | 后端静态检查 |
+  | `pytest -n 4` | 成功 | 真实 PostgreSQL 16 + Redis 7 service；含上一轮修好的 gate_2 用例 |
+  | `OpenAPI + SSE drift` | 51s | 契约产物与在线 schema / SSE 定义不漂移 |
+  | `frontend lint + vue-tsc + test + build` | 39s | 安装 + lint + 类型检查 + vitest + 生产构建 |
+
+- **“哪一步生效”的完整链条**：
+  1. 前端真正的错误是 `http fetch GET https://mirrors.tools.huawei.com/npm/... failed with
+     ENOTFOUND`（334 条 `resolved` 全指向内网镜像，见“第四次运行”）；
+  2. `scripts/ci-npm-install.sh` 在 runner 工作区把 334 条 URL 重写为
+     `https://registry.npmjs.org/`（日志打印 `334 → 0`）并把 registry 指向公网；
+  3. 安装随即在几十秒内完成 —— 整个 frontend job（安装 + lint + vue-tsc + vitest +
+     build）只用了 **39s**，与之前“安装单独就要 70s 且必崩”形成对照。
+- **被证伪的假设**（留着以免后人重走）：
+  - “npm 版本损坏”：10.9.9（runner 自带）、10.9.4、11.6.2 全部同样崩，换到 11 也没用；
+  - “缓存污染”：`npm cache verify` 显示缓存已空、去掉 setup-node 的 `cache: npm` 后仍崩；
+  - “Node 22 不兼容”：同版本 Node 22.24.0 在域名可解析后立刻成功。
+- 后端侧同样闭环：`uv.lock` 入库不可行（推送 403）→ `extra-build-dependencies` 让 CI 现场
+  `uv lock` 成功；测试夹具从 `SMQ_TEST_DATABASE_URL` 解析 host/port/库名 → `pytest -n 4` 全过。
+- 本轮之后 CI 成为可复现的门禁：`make ci` 与四个 job 跑同一批 Makefile 目标，本地绿与
+  CI 绿含义一致（差异见“已知的 CI 环境差异”）。
 
 ## 镜像构建冒烟（不属于 CI，记录交付环境实际结果）
 
