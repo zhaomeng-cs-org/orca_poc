@@ -156,6 +156,82 @@ make: *** [Makefile:129: ci-deps-frontend] Error 1
   若后续能提交 `uv.lock`（例如权限/代理放开，或改用预构建 wheel），应改为 `uv sync --locked`
   并删掉这层 build 依赖声明。
 
+## 第二次运行：仍失败（run 52660406702）
+
+- 触发 head：`2b36e0a`（上一轮的依赖安装修复）
+- 结果：`ruff + mypy` job **绿**；`pytest -n 4` 与 `frontend` 红。
+- 本机仍无法访问 GitHub API，以下为协调者转述的日志原文；后端另附本机复现/验证。
+
+### 后端 pytest：4 failed / 449 passed / 4 skipped，全是 gate_2 只读探测
+
+失败用例：
+
+- `tests/test_release.py::test_publish_passes_all_gates_and_hash_is_stable`
+- `tests/test_release.py::test_activation_switch_rollback_and_single_current`
+- `tests/test_outbox.py::test_publish_writes_outbox_and_audit`
+- `tests/test_mq_pipeline.py::test_release_publish_payload_has_required_fields`
+
+CI 原文（节选）：
+
+```text
+E  AssertionError: {"error":{"code":"SMQ-REL-003",...,"errors":[{"resource_type":"datasource",
+   "identifier":"ds_0195edad","rule":"gate_2","message":"read-only probe failed (SMQ-DS-001)"}]...}}
+E  assert 422 == 200
+```
+
+根因：`tests/conftest.py` 的 `create_datasource()` 把 datasource 地址写死成开发端口
+`"port": 5433 if dialect == "pg" else 9030`、`"database_name": "smq"`。发布要过 gate_2 的
+**真实**只读探测，而 CI 的 PostgreSQL service 在 `5432`（`SMQ_TEST_DATABASE_URL=…:5432/smq_test`），
+探测连不上 → `SMQ-DS-001` → 发布返回 422。这是测试夹具与 CI 环境不一致，不是业务代码缺陷。
+
+修复（`backend/tests/conftest.py`）：
+
+- `:52-54` 从已解析的 `SMQ_TEST_DATABASE_URL`（`:37-39`，`_test_url`）导出 `TEST_DB_HOST` /
+  `TEST_DB_PORT`（缺省端口 5432）/ `TEST_DB_USER`；`create_datasource()`（`:304-307`）用这些值，
+  `database_name` 用当前 worker 的测试库 `TEST_DB_NAME`（由 session fixture 创建），不再写死
+  5433 / `smq`。
+- **断言没有放宽**：仍然要求 gate_2 真实探测成功、发布返回 200；没有改成 mock 或跳过。
+- 本机验证（CI 地址同款解析，不做连接）：
+  `SMQ_TEST_DATABASE_URL=postgresql+asyncpg://smq:smq@localhost:5432/smq_test PYTEST_XDIST_WORKER=gw3`
+  下导入 conftest → `host=localhost port=5432 user=smq db=smq_test_gw3`。
+  本机真实 PG（5433）复跑四条失败用例 → `4 passed in 7.94s`。
+- 写死端口扫描：`tests/test_query_sql_audit.py:71/306/327` 也有 `port=5433`，但那三处是直接
+  插入 `Datasource` 行、由 mock executor 使用，**从不发起真实探测**；保留并在本文件记录原因。
+  `tests/test_mq_spike.py:46` 的 `6380` 是 `SMQ_REDIS_URL` 的本地回退值，CI 不跑该文件。
+  其余 `5433/6380` 只出现在 `conftest.py` 的环境变量回退与 `app/core/config.py` 的本地默认值。
+
+### 前端：npm 自身再次崩溃（两次都失败）
+
+CI 原文（节选）：
+
+```text
+cd frontend && node -v && npm -v      →  v22.24.0（npm -v 无输出）
+cd frontend && npm ci --no-audit --no-fund || (echo ... && npm ci ...)
+npm error Exit handler never called!
+npm error This is an error with npm itself. Please report this error at:
+npm error   <https://github.com/npm/cli/issues>
+```
+
+判断：两次重试都在 npm 自身的退出路径崩溃，且 `npm -v` 在同一 runner 上没有输出，
+说明问题在 runner 上的 npm（或 `actions/setup-node` 恢复的 npm 缓存），不是瞬时抖动。
+
+按顺序尝试与结果（每次改动都留了可判读的日志标记）：
+
+| 步 | 改动 | 证据/结果 |
+| --- | --- | --- |
+| ① | `ci.yml` 去掉 `actions/setup-node` 的 `cache: npm` 与 `cache-dependency-path` | 待 run 52660406702 之后的下一轮验证；日志仍会先打印 `node -v` / `npm -v` |
+| ② | `ci-deps-frontend` 执行 `npm cache clean --force` + `npm cache verify` | 同上；若清理后 `npm -v` 正常而 `npm ci` 仍崩，说明缓存不是唯一原因 |
+| ③ | 固定 `npm install -g npm@10.9.4`（与 `engines` 同大版本）后再 `npm -v` | 同上；日志会打印重装前后的两个 `npm -v`，可据此判断是否 npm 版本损坏 |
+| ④ | `npm ci` 失败时回退 `npm install --no-audit --no-fund` 一次 | 仅在 ①②③ 后仍崩时触发；lint / typecheck / test / build 照常执行，未跳过任何检查 |
+
+哪一步真正生效以下一轮 run 的日志为准：`npm -v` 在重装**前**就有版本输出 → ①/② 足够；
+只在重装**后**才有输出 → ③ 是有效步骤；只有 ④ 的 `npm install` 才成功 → 记录为 npm 的
+`ci` 子命令缺陷，后续固定使用 `npm install` 并在本文件说明原因。本节在拿到下一轮 run id
+后补填“生效步骤”与原文。
+
+本轮修复提交：`e5ac011`（后端夹具）、`42e04df`（npm 安装步骤）、`f6e3bf4`（workflow 去缓存，
+workflow 权限已具备，推送成功）。
+
 ## 镜像构建冒烟（不属于 CI，记录交付环境实际结果）
 
 - **后端镜像** `smq/backend:test`：`podman build -f deploy/docker/backend.Dockerfile .` **成功**。
