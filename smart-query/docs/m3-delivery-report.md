@@ -154,6 +154,26 @@
 
 ## 11. 最终验收结论与 QA 过程记录（2026-12-30）
 
+**结论：可以合并。** 两份并行证据分别记录，互不替代。
+
+### 11.1 QA & Perf Reviewer 最终签字
+
+**时间线：复审请求本轮曾两次回合结束未作答（超时无结论）→ 最终签字于稍后到达。**
+
+- `stage`：针对 `origin/smq-m3` @ `54309f4`（基线 `a5a063e`；diff 23 文件全在 `smart-query/`，
+  产品代码零改动）。
+- 环境：真实 PostgreSQL 16 + Redis，隔离测试库。
+- 范围与结论：**P1–P8 通过** —— P1 指纹 a–f 全过（七个字段逐一直改库、provider 也拦、已发布
+  快照改 host 后 `POST /turns` 由 200 转 422、仅改 name/description 不重置、NULL 指纹老行不
+  误判、409 `SMQ-DS-006`、迁移往返 + 单头）；P2 导出通过（422 且 `dp_export_task` /
+  `dp_export_sql` 零新增、提交后降级仍被 provider 拦）；P3 / P8② 前端通过；P5 / P6 通过；
+  回归 **537 passed / 9 skipped**。结论：**可以合并**。
+- 遗留（不阻断合并）：1 个决策项（`fetch_page` 两个非执行异常未落审计行）与 3 个非阻断项。
+- **QA 未验证 / 未覆盖**：CI run 的 runner 记录本身、真实 Doris/MinIO/Temporal/Nginx 拓扑、
+  内网 npm 源、真实浏览器 E2E。
+
+### 11.2 独立只读复验 worker
+
 **独立复验通过（2026-12-30）**：复验对象为代码 blob `54309f4`（复验期间工作区推进到 `2a9f17f`，
 逐个核对下列 7 个文件的 blob 与 `54309f4` 一致）：
 
@@ -170,7 +190,7 @@
 命令 `pytest -n 4` → **467 passed / 4 skipped**；`ruff` / `mypy` / `vue-tsc` / 前端
 **50 tests + build** 全绿。**未覆盖**：真实 Temporal 工作流、真实浏览器 E2E。
 
-**复验执行者**：独立只读复验 worker（只测不改、独立测试库 / 独立 Redis db）——**非 QA 签字**。
+**复验执行者**：独立只读复验 worker（只测不改、独立测试库 / 独立 Redis db）——非 QA 签字。
 
-**QA & Perf Reviewer** 本轮两次回合结束前未作答，**不构成签字**。最终验收由上述独立复验 worker
-完成；本报告与 `m3-acceptance.md` 的结论均不代表 QA 复审意见。
+> 两份证据的 passed/skipped 口径不同（独立复验 `467 passed / 4 skipped`；QA 回归
+> `537 passed / 9 skipped`），各自按自身运行配置记录，不相加、不互相替代。
