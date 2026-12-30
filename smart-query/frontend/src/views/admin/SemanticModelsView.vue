@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 
 import {
@@ -47,6 +47,16 @@ const form = reactive({
 const canWrite = () => permission.has(SEMANTIC_WRITE)
 const canReadDatasources = () => permission.has(DATASOURCE_READ)
 
+// Only datasources the server marks as query-available may be attached from
+// the dropdown. An already-selected (now unavailable) one stays visible when
+// editing, so saving an unrelated change never silently loses it.
+const selectableDatasources = computed(() => {
+  const available = datasources.value.filter((item) => item.query_available)
+  const current = datasources.value.find((item) => item.id === form.datasource_id)
+  if (current && !current.query_available) return [current, ...available]
+  return available
+})
+
 async function load(): Promise<void> {
   if (!auth.token) return
   loading.value = true
@@ -77,8 +87,8 @@ function resetForm(): void {
   editing.value = null
   Object.assign(form, {
     name: '',
-    datasource_id: datasources.value[0]?.id ?? '',
-    dialect: datasources.value[0]?.dialect ?? 'pg',
+    datasource_id: selectableDatasources.value[0]?.id ?? '',
+    dialect: selectableDatasources.value[0]?.dialect ?? 'pg',
     schema_name: '',
     description: '',
     status: 'draft',
@@ -227,9 +237,14 @@ onMounted(async () => {
         </label>
         <label>
           数据源
-          <select v-if="datasources.length" v-model="form.datasource_id" required>
-            <option v-for="item in datasources" :key="item.id" :value="item.id">
-              {{ item.name }}（{{ item.code }} · {{ item.dialect }}）
+          <span v-if="canReadDatasources()" class="muted"
+            >只列出问数可用（query_available=true）的数据源；未校验或最近探测失败的不会出现。</span
+          >
+          <select v-if="selectableDatasources.length" v-model="form.datasource_id" required>
+            <option v-for="item in selectableDatasources" :key="item.id" :value="item.id">
+              {{ item.name }}（{{ item.code }} · {{ item.dialect }}）{{
+                item.query_available ? '' : ' · 问数不可用'
+              }}
             </option>
           </select>
           <input

@@ -60,6 +60,16 @@ const deleting = ref(false)
 const canWrite = () => permission.has(DATASOURCE_WRITE)
 const canTest = () => permission.has(DATASOURCE_TEST)
 
+const UNAVAILABLE_REASONS: Record<string, string> = {
+  datasource_unverified: '未通过真实实例校验，问答不可用',
+  datasource_probe_failed: '最近一次探测失败，问答不可用',
+}
+
+function unavailableLabel(reason: string | null | undefined): string {
+  if (!reason) return ''
+  return UNAVAILABLE_REASONS[reason] ?? reason
+}
+
 async function load(): Promise<void> {
   if (!auth.token) return
   loading.value = true
@@ -272,6 +282,7 @@ onMounted(load)
           <th>连接</th>
           <th>secret_ref</th>
           <th>校验</th>
+          <th>问数可用</th>
           <th>探测状态</th>
           <th>操作</th>
         </tr>
@@ -297,6 +308,14 @@ onMounted(load)
             <span class="badge" :class="item.verification_status">
               {{ item.verification_status === 'verified' ? '已校验' : '未校验' }}
             </span>
+          </td>
+          <td>
+            <span class="badge" :class="item.query_available ? 'ok' : 'failed'">
+              {{ item.query_available ? '可用' : '不可用' }}
+            </span>
+            <div v-if="item.unavailable_reason" class="muted">
+              {{ unavailableLabel(item.unavailable_reason) }}
+            </div>
           </td>
           <td>
             <span class="badge" :class="item.status">{{ item.status }}</span>
