@@ -125,26 +125,21 @@ ci-deps-backend:
 	cd backend && { test -f uv.lock || uv lock --preview-features extra-build-dependencies; }
 	cd backend && uv sync --locked
 
-# npm on the CI runner crashed twice with "Exit handler never called!", which
-# npm itself documents as a bug in npm rather than in the project, and `npm -v`
-# printed nothing on that runner. Force the npm major that package.json
-# `engines` expects, clear the (possibly cache-restored, possibly corrupt) npm
-# cache, and then install. A failing `npm ci` falls back to `npm install` once,
-# because the crash is in npm's exit path, not necessarily in the install
-# result; every later check (lint/typecheck/test/build) still runs. Evidence
-# for each attempt goes to docs/ci-first-run.md — do not skip install or any
-# check.
+# npm on the CI runner dies inside its own exit path with "Exit handler never
+# called!" after ~70s, with npm 10.9.9 and 10.9.4, on an empty cache — so the
+# cache was not the cause. npm 11 fixed a number of install-time crashes; pin
+# it (still Node 22) and let `scripts/ci-npm-install.sh` do the install: on
+# failure it prints npm's own debug log before retrying with `npm install`,
+# and exits non-zero if both fail. Every later check (lint/typecheck/test/
+# build) still runs. Each attempt is recorded in docs/ci-first-run.md.
 ci-deps-frontend:
 	cd frontend && node -v
 	cd frontend && npm -v
-	cd frontend && { npm install -g npm@10.9.4 || echo "npm reinstall reported failure; continuing to npm -v"; }
+	cd frontend && { npm install -g npm@11.6.2 || echo "npm reinstall reported failure; continuing to npm -v"; }
 	cd frontend && npm -v
-	cd frontend && npm cache clean --force
 	cd frontend && npm cache verify
 	cd frontend && npm config get cache
-	cd frontend && npm ci --no-audit --no-fund || \
-		(echo "npm ci failed; falling back to npm install (see docs/ci-first-run.md)" && \
-		 npm install --no-audit --no-fund)
+	cd frontend && bash ../scripts/ci-npm-install.sh
 
 # Fails if uv.lock disagrees with pyproject.toml. Kept separate so it is obvious
 # in the log which invariant broke.
