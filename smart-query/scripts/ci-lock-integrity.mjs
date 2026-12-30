@@ -46,6 +46,15 @@ for (const [key, original] of before) {
     differences.push({ ...original, after: '(missing)' })
     continue
   }
+  if (original.version !== rewritten.version) {
+    differences.push({
+      name: original.name,
+      version: `${original.version || '(none)'} -> ${rewritten.version || '(none)'}`,
+      before: original.integrity,
+      after: rewritten.integrity,
+    })
+    continue
+  }
   if (original.integrity !== rewritten.integrity) {
     differences.push({
       name: original.name,

@@ -49,18 +49,36 @@ dump_logs() {
 }
 
 restore_lock() {
-  echo "restoring ${LOCK} in the runner workspace (the committed lock keeps the internal mirror)"
-  if ! git checkout -- "${LOCK}" 2>/dev/null && ! git restore "${LOCK}" 2>/dev/null; then
-    echo "ERROR: could not restore ${LOCK}"
+  echo "restoring package.json + ${LOCK} in the runner workspace (the committed lock keeps the internal mirror)"
+  # package.json is included because the npm install fallback can touch it;
+  # both must be byte-identical to the commit after this script.
+  if ! git checkout -- package.json "${LOCK}" 2>/dev/null &&
+    ! git restore package.json "${LOCK}" 2>/dev/null; then
+    echo "ERROR: could not restore package.json / ${LOCK}"
     return 1
   fi
-  echo "git status --porcelain -- ${LOCK}:"
-  git status --porcelain -- "${LOCK}"
-  if [ -n "$(git status --porcelain -- "${LOCK}")" ]; then
-    echo "ERROR: ${LOCK} still differs from the committed version"
+  local dirty
+  dirty="$(git status --porcelain -- package.json "${LOCK}")"
+  echo "git status --porcelain -- package.json ${LOCK}:"
+  echo "${dirty}"
+  if [ -n "${dirty}" ]; then
+    echo "ERROR: package.json / ${LOCK} still differ from the committed version"
     return 1
   fi
   return 0
+}
+
+# Runs on success, known failures *and* cancel/Ctrl-C, so a rewritten lock can
+# never be left behind. Idempotent: git checkout/restore on a clean file is a
+# no-op, and LOCK_REWRITTEN prevents duplicate output.
+cleanup() {
+  local rc=$?
+  trap - EXIT INT TERM
+  if [ "${LOCK_REWRITTEN:-0}" = "1" ]; then
+    restore_lock || rc=1
+  fi
+  rm -rf "${TMP_DIR:-}"
+  exit "${rc}"
 }
 
 mirror_count="$(grep -c "${MIRROR_PREFIX}" "${LOCK}" || true)"
@@ -69,15 +87,19 @@ echo "rewriting ${mirror_count} internal-mirror URL(s) to ${PUBLIC_REGISTRY} in 
 # Keep the pristine lock so the rewrite can be proven to be URL-only: every
 # package must keep its version and integrity hash (same tarball, two sources).
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "${TMP_DIR}"' EXIT
+LOCK_REWRITTEN=0
+trap cleanup EXIT INT TERM
+if [ -z "${CI:-}" ]; then
+  echo "WARNING: 本地运行（未设置 CI）：脚本结束时会 git 还原 package.json 与 ${LOCK}，未提交改动会被丢弃"
+fi
 cp "${LOCK}" "${TMP_DIR}/package-lock-before.json"
 
 sed -i "s#${MIRROR_PREFIX}#${PUBLIC_REGISTRY}#g" "${LOCK}"
+LOCK_REWRITTEN=1
 echo "internal-mirror URL(s) left after rewrite: $(grep -c "${MIRROR_PREFIX}" "${LOCK}" || true)"
 
 if ! node "${SCRIPT_DIR}/ci-lock-integrity.mjs" "${TMP_DIR}/package-lock-before.json" "${LOCK}"; then
   echo "ERROR: integrity 比对失败，拒绝用重写后的 lock 安装"
-  restore_lock
   exit 1
 fi
 
@@ -96,5 +118,4 @@ else
   fi
 fi
 
-restore_lock || status=1
 exit "${status}"
