@@ -88,7 +88,14 @@ echo "rewriting ${mirror_count} internal-mirror URL(s) to ${PUBLIC_REGISTRY} in 
 # package must keep its version and integrity hash (same tarball, two sources).
 TMP_DIR="$(mktemp -d)"
 LOCK_REWRITTEN=0
-trap cleanup EXIT INT TERM
+# Cleanup always runs, but INT/TERM must still surface as a non-zero status:
+# without the explicit exit the EXIT trap's `local rc=$?` would be 0 (the
+# signal itself does not set $?), and a local run would read as success.
+# Verify: `bash scripts/ci-npm-install.sh & pid=$!; sleep 1; kill -TERM $pid;
+# wait $pid; echo $?` prints 143 (use `kill -INT` and expect 130).
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 if [ -z "${CI:-}" ]; then
   echo "WARNING: 本地运行（未设置 CI）：脚本结束时会 git 还原 package.json 与 ${LOCK}，未提交改动会被丢弃"
 fi
