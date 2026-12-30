@@ -204,3 +204,26 @@ id `msg_651e4a4e3c16`，2026-12-30 签收落地）。等待期间，验收侧并
 
 > 两份证据的 passed/skipped 口径不同（独立复验（执行基线代码 blob `54309f4`）
 > `467 passed / 4 skipped`；QA 回归（基线 `a5a063e`）`537 passed / 9 skipped`），各自按自身运行配置记录，不相加、不互相替代。
+
+### 11.3 PR #8 最终 QA 签字（导出审计缺口修复，2026-12-30）
+
+**结论：可以合并。** 这是对 PR #8 的单独复核，与上文 M3 整体验收签字（`54309f4` / `a5a063e`）
+不是同一次，单独记录、互不替代。
+
+- **证据**：PR #8 复核报告——`format` 失败行 `executed_sql` 与 `dataset.calls` 中该页实收 SQL
+  逐字节一致（值为 `WITH __smq_export_page AS (...) LIMIT 2 OFFSET 0`）、
+  `error_code=SMQ-COMMON-500`、`details={"stage":"format","audit_kind":"page"}`、
+  `row_count IS NULL`；`snapshot_load` 行 `executed_sql IS NULL` 且重抛同一异常实例；五类场景
+  各恰好每页一行（总行数 COUNT+page=2）；append-only 用八字段前后快照验证只新增 1 行；既有
+  三条路径 `details` 仍只有 `audit_kind`。
+- **head**：`d898499`（`origin/hotfix/m3-audit-qa`）。
+
+**如实记录（范围与已知问题）**
+
+1. 字面 `git diff 54309f4..d898499` 为 11 个文件；其中 PR #8 的三个提交（`86668db` / `fe2bc9a` /
+   `d898499`）才是 5 个预期文件，其余 README 与 5 个 docs 来自区间内的文档提交，产品代码零变更。
+   验收口径按 hotfix 三提交收窄，不把 11 文件写成 PR #8 范围。
+2. `test_migration_0007_downgrade_restores_legacy_columns` 首次全量失败、单跑与后续全量均未
+   复现，未归因；建议在干净库上复跑留证。
+3. 预执行 stage 现在覆盖 permission → snapshot_load → verify_identity；`_load_task` 失败发生在
+   `try` 之前不落审计行（该场景没有 page 尝试），属文档边界。
