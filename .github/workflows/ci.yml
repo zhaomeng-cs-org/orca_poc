@@ -51,9 +51,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
+          # No `cache: npm`: run 52660406702 crashed inside npm itself
+          # ("Exit handler never called!") with a cache restored by this
+          # action, and `npm -v` printed nothing on that runner. The npm cache
+          # is cleared and npm is pinned in `make ci-deps-frontend` instead.
           node-version: "22"
-          cache: npm
-          cache-dependency-path: smart-query/frontend/package-lock.json
       - run: make ci-deps-frontend
       - run: make ci-frontend
 
