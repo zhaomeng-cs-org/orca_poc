@@ -80,7 +80,8 @@
 `docs/m3-acceptance.md`：
 
 1. `dp_query_sql` 四态与导出 `turn_id` — **[x]**，证据 3 个测试文件，真实 PG16/Redis、隔离库、只测不改，
-   定向复跑 `35 passed`，交付方自查全量 `453 passed`；最终独立复验 `467 passed / 4 skipped`
+   定向复跑 `35 passed`，交付方自查全量 `453 passed`；最终独立复验（执行基线代码 blob
+   `54309f4`）`467 passed / 4 skipped`
    （见 §11）。
 2. 真实 RocketMQ 主链路 — **[x]**，证据 `docs/verification-m3-brokers.md` +
    `docs/verification-m3-brokers/healthz-query-svc.json`。
@@ -158,17 +159,20 @@
 
 ### 11.1 QA & Perf Reviewer 最终签字
 
-**时间线：QA & Perf Reviewer 的复验在 `54309f4` 上完成；签字消息因投递延迟于稍后到达。** 等待期间，
-验收侧并行启动了独立只读复验 worker 作为补充证据（见 11.2）。
+**时间线：QA & Perf Reviewer 的复验在 `54309f4` 上完成；签字消息因投递延迟于稍后到达**（QA 消息
+id `msg_651e4a4e3c16`，2026-12-30 签收落地）。等待期间，验收侧并行启动了独立只读复验 worker
+作为补充证据（见 11.2）；**QA 签字结论晚于独立复验到达**，两段各自独立记录，不合并为
+“双证据通过”。
 
 - `stage`：针对 `origin/smq-m3` @ `54309f4`（基线 `a5a063e`；diff 23 文件全在 `smart-query/`，
   产品代码零改动）。
+- 结论原文：**“可以合并”**。
 - 环境：真实 PostgreSQL 16 + Redis，隔离测试库。
 - 范围与结论：**P1–P8 通过** —— P1 指纹 a–f 全过（七个字段逐一直改库、provider 也拦、已发布
   快照改 host 后 `POST /turns` 由 200 转 422、仅改 name/description 不重置、NULL 指纹老行不
   误判、409 `SMQ-DS-006`、迁移往返 + 单头）；P2 导出通过（422 且 `dp_export_task` /
   `dp_export_sql` 零新增、提交后降级仍被 provider 拦）；P3 / P8② 前端通过；P5 / P6 通过；
-  回归 **537 passed / 9 skipped**。结论：**可以合并**。
+  QA 回归基线 `a5a063e` 上 **537 passed / 9 skipped**。结论：**可以合并**。
 - 遗留（不阻断合并）：1 个决策项（`fetch_page` 两个非执行异常未落审计行）与 3 个非阻断项。
 - **QA 未验证 / 未覆盖**：CI run 的 runner 记录本身、真实 Doris/MinIO/Temporal/Nginx 拓扑、
   内网 npm 源、真实浏览器 E2E。
@@ -188,10 +192,10 @@
 
 **上述 blob 与 `54309f4` 相同。** 复验范围 P1–P8；口径为 **`仅本地验证（独立复验）`**，不是
 `CI 已验证`：隔离测试库、真实 PostgreSQL 16 + Redis 7（复验使用独立测试库与独立 Redis db），
-命令 `pytest -n 4` → **467 passed / 4 skipped**；`ruff` / `mypy` / `vue-tsc` / 前端
+命令 `pytest -n 4`（执行基线代码 blob `54309f4`）→ **467 passed / 4 skipped**；`ruff` / `mypy` / `vue-tsc` / 前端
 **50 tests + build** 全绿。**未覆盖**：真实 Temporal 工作流、真实浏览器 E2E。
 
 **复验执行者**：独立只读复验 worker（只测不改、独立测试库 / 独立 Redis db）——非 QA 签字。
 
-> 两份证据的 passed/skipped 口径不同（独立复验 `467 passed / 4 skipped`；QA 回归
-> `537 passed / 9 skipped`），各自按自身运行配置记录，不相加、不互相替代。
+> 两份证据的 passed/skipped 口径不同（独立复验（执行基线代码 blob `54309f4`）
+> `467 passed / 4 skipped`；QA 回归（基线 `a5a063e`）`537 passed / 9 skipped`），各自按自身运行配置记录，不相加、不互相替代。
