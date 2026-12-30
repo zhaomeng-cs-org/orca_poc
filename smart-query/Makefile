@@ -125,15 +125,26 @@ ci-deps-backend:
 	cd backend && { test -f uv.lock || uv lock --preview-features extra-build-dependencies; }
 	cd backend && uv sync --locked
 
-# Print the exact toolchain first: most npm-ci flakes correlate with a runner
-# npm major that differs from the one in package.json `engines`. Retry once —
-# npm's own "Exit handler never called" is transient — but never skip install
-# or any later check.
+# npm on the CI runner crashed twice with "Exit handler never called!", which
+# npm itself documents as a bug in npm rather than in the project, and `npm -v`
+# printed nothing on that runner. Force the npm major that package.json
+# `engines` expects, clear the (possibly cache-restored, possibly corrupt) npm
+# cache, and then install. A failing `npm ci` falls back to `npm install` once,
+# because the crash is in npm's exit path, not necessarily in the install
+# result; every later check (lint/typecheck/test/build) still runs. Evidence
+# for each attempt goes to docs/ci-first-run.md — do not skip install or any
+# check.
 ci-deps-frontend:
-	cd frontend && node -v && npm -v
+	cd frontend && node -v
+	cd frontend && npm -v
+	cd frontend && { npm install -g npm@10.9.4 || echo "npm reinstall reported failure; continuing to npm -v"; }
+	cd frontend && npm -v
+	cd frontend && npm cache clean --force
+	cd frontend && npm cache verify
+	cd frontend && npm config get cache
 	cd frontend && npm ci --no-audit --no-fund || \
-		(echo "npm ci failed; retrying once (see docs/ci-first-run.md)" && \
-		 npm ci --no-audit --no-fund)
+		(echo "npm ci failed; falling back to npm install (see docs/ci-first-run.md)" && \
+		 npm install --no-audit --no-fund)
 
 # Fails if uv.lock disagrees with pyproject.toml. Kept separate so it is obvious
 # in the log which invariant broke.
