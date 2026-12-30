@@ -15,9 +15,10 @@
     **537 passed / 9 skipped**。
   - **独立复验（执行基线代码 blob `54309f4`）**：隔离测试库 + 独立 Redis db、真实 PostgreSQL 16 +
     Redis 7，命令 `pytest -n 4` → **467 passed / 4 skipped**。
-- **当前代码基线：head `0caad96`（`main`）。** 原 `99ca798` 的 push run `52710319594`
-  （四个 job 全部 success）**作废为代码基线**，只作为 `#8`/`#9` 之前的历史 run；`0caad96` 的
-  CI run 待产出后按“当前基线 + 历史”两段式补记。迁移单 head 仍为 `202612301000`。
+- **当前代码基线：head `0caad96`（`main`）。** head `0caad96` 的代码状态对应 run `52720986007`
+  （该 run 的 head 是 `ddd1f57`，差异仅文档）。原 `99ca798` 的 push run `52710319594`
+  （四个 job 全部 success）**作废为代码基线**，只作为 `#8`/`#9` 之前的历史 run；迁移单 head
+  仍为 `202612301000`。
 - **历史 run（已被后续 head 取代）**：head `b9e1cd0` 及其之前的 CI run（四个 job 全部 success —
   `ruff + mypy`、`pytest -n 4`、`OpenAPI + SSE drift`、`frontend lint + vue-tsc + test + build`）
   均属历史，只作为过程记录留在 [`ci-first-run.md`](ci-first-run.md)；不要再把其中任一 run 号

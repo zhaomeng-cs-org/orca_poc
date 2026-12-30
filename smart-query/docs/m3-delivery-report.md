@@ -66,7 +66,8 @@
 
 - 实现：`smart-query/Makefile` 的 `ci`（及 `ci-lock` / `ci-lint` / `ci-frontend` /
   `ci-test` / `ci-contract`）；工作流 `.github/workflows/ci.yml` 四个 job 只调用这些目标。
-- 代码基线（2026-12-30 更新）：`main` head `0caad96`（`git rev-parse origin/main` 前 7 位）。
+- 代码基线（2026-12-30 更新）：`main` head `0caad96`（`git rev-parse origin/main` 前 7 位）；
+  其 CI run 为 `52720986007`（该 run 的 head 是 `ddd1f57`，与 `0caad96` 仅文档差异）。
   **#8 与 #9 是产品代码变更，原代码基线 `99ca798` 作废；此前的文档提交不改变代码基线。**
   #8 = 导出审计缺口修复（`format` / `snapshot_load` 失败也留行），#9 = 映射型
   `snapshot_load` 失败补 `stage`。
