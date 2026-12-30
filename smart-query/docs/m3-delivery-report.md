@@ -71,15 +71,16 @@
   ruff/mypy、前端 lint/typecheck/test/build、OpenAPI+SSE 契约漂移全部通过。
 - 记录：`docs/ci-first-run.md`。GitHub Actions **尚未首次运行**，README 措辞为
   “本地 make ci 通过，CI 待首次运行验证”。（2026-12-30 补记：历史 run `52663947650` 已四个
-  job 全绿；当前 head 的 CI 基线见 `m3-acceptance.md`（push run 52707957956 / PR run
-  52707964219）。）
+  job 全绿；CI 基线按 `m3-acceptance.md` 的“当前基线 + 历史”两段式记录——当前基线为 `main`
+  head `99ca798`（run id 本次未取得，只写 head），`b9e1cd0` 及其之前的 run 均属历史。）
 
 ## 6. 验收清单五项状态
 
 `docs/m3-acceptance.md`：
 
 1. `dp_query_sql` 四态与导出 `turn_id` — **[x]**，证据 3 个测试文件，真实 PG16/Redis、隔离库、只测不改，
-   定向复跑 `35 passed`，全量 `453 passed`。
+   定向复跑 `35 passed`，交付方自查全量 `453 passed`；最终独立复验 `467 passed / 4 skipped`
+   （见 §11）。
 2. 真实 RocketMQ 主链路 — **[x]**，证据 `docs/verification-m3-brokers.md` +
    `docs/verification-m3-brokers/healthz-query-svc.json`。
 3. MinIO 真实实例 + 预签名 15 分钟 — **[ ] BLOCKER**，镜像拉取 403，当前仅 FakeStorage/moto；
@@ -132,7 +133,7 @@
 6. **K8s 清单未 apply/dry-run**：环境无 kubectl；已用 YAML 解析校验，compose 用
    `podman compose config` 渲染校验。
 7. **GitHub Actions 首次运行**：~~未触发~~（2026-12-30 补记：历史 run `52663947650`
-   四个 job 全部 success，过程与修复记录见 `docs/ci-first-run.md`；当前基线 run 见
+   四个 job 全部 success，过程与修复记录见 `docs/ci-first-run.md`；当前基线与历史 run 的分段见
    `m3-acceptance.md`）。
 8. **前端镜像 HEALTHCHECK**：Podman 默认 OCI 格式忽略 `HEALTHCHECK`；Docker 构建会写入，K8s 探针不依赖它。
 9. 验收清单“已知缺口”中的业务侧项（前端未展示 `re_guarded`、`dp_export_sql` 无清理作业、
@@ -148,3 +149,26 @@
 - `podman compose -f deploy/docker-compose.full.yml config` 渲染成功，镜像为
   `smq/backend:1.0.0` / `smq/frontend:1.0.0`。
 - 全部 K8s YAML 与 `.github/workflows/ci.yml` 通过 YAML 解析。
+
+## 11. 最终验收结论与 QA 过程记录（2026-12-30）
+
+**独立复验通过（2026-12-30）**：复验对象为代码 blob `54309f4`（复验期间工作区推进到 `2a9f17f`，
+逐个核对下列 7 个文件的 blob 与 `54309f4` 一致）：
+
+- `backend/app/datasources/availability.py`
+- `backend/app/services/datasources.py`
+- `backend/app/export/service.py`
+- `backend/app/export/activities.py`
+- `backend/alembic/versions/202612301000_cp_datasource_config_fingerprint.py`
+- `frontend/src/components/ErrorPanel.vue`
+- `frontend/src/views/admin/SemanticModelsView.vue`
+
+**上述 blob 与 `54309f4` 相同。** 复验范围 P1–P8；口径为 **`仅本地验证（独立复验）`**，不是
+`CI 已验证`：隔离测试库、真实 PostgreSQL 16 + Redis 7（复验使用独立测试库与独立 Redis db），
+命令 `pytest -n 4` → **467 passed / 4 skipped**；`ruff` / `mypy` / `vue-tsc` / 前端
+**50 tests + build** 全绿。**未覆盖**：真实 Temporal 工作流、真实浏览器 E2E。
+
+**复验执行者**：独立只读复验 worker（只测不改、独立测试库 / 独立 Redis db）——**非 QA 签字**。
+
+**QA & Perf Reviewer** 本轮两次回合结束前未作答，**不构成签字**。最终验收由上述独立复验 worker
+完成；本报告与 `m3-acceptance.md` 的结论均不代表 QA 复审意见。
