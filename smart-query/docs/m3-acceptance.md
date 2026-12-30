@@ -10,9 +10,9 @@
   `uv sync --locked` 不装 extra 时 4 skipped（passed 数不变）；`make ci` 全绿。
   最终以独立复验为准：`pytest -n 4` → **467 passed / 4 skipped**，见下文
   [最终验收结论](#最终验收结论独立复验2026-12-30)。
-- **当前基线：head `99ca798`（PR #5 rebase 合并后的 `main` head）。** 该 head 的 CI run id
-  本次未能取得（`gh run list` 网络不可达），按约定**只写 head、不写 run id**；其 CI 状态待能访问
-  GitHub Actions 时补记。迁移单 head 仍为 `202612301000`。
+- **当前基线：head `99ca798`（PR #5 rebase 合并后的 `main` head），push run `52710319594`
+  四个 job 全部 success**（`ruff + mypy`、`pytest -n 4`、`OpenAPI + SSE drift`、
+  `frontend lint + vue-tsc + test + build`）。迁移单 head 仍为 `202612301000`。
 - **历史 run（已被后续 head 取代）**：head `b9e1cd0` 及其之前的 CI run（四个 job 全部 success —
   `ruff + mypy`、`pytest -n 4`、`OpenAPI + SSE drift`、`frontend lint + vue-tsc + test + build`）
   均属历史，只作为过程记录留在 [`ci-first-run.md`](ci-first-run.md)；不要再把其中任一 run 号
