@@ -11,9 +11,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_session
 from app.core.rbac import Principal, require_any_permission, require_permission
+from app.query.execution import ensure_snapshot_queryable
 from app.query.generators import TurnContext, TurnGenerator, build_turn_generator
 from app.query.sse import SseTurnStream
-from app.schemas.common import ERROR_RESPONSES
+from app.schemas.common import ERROR_RESPONSES, ErrorEnvelope
 from app.schemas.query import (
     SessionCreateResult,
     SessionRead,
@@ -126,6 +127,13 @@ async def list_turns(
             "description": "SSE stream of accepted/intent/.../terminal events",
             "content": {"text/event-stream": {}},
         },
+        422: {
+            "model": ErrorEnvelope,
+            "description": (
+                "请求校验失败，或 release 绑定的数据源不可用"
+                "（error.details.reason = datasource_unverified / datasource_probe_failed）"
+            ),
+        },
     },
     summary="Ask a question; returns text/event-stream",
 )
@@ -143,13 +151,16 @@ async def create_turn(
         read_all=False,
         for_update=True,
     )
+    # The release pins the datasource; an unavailable one must fail here, before
+    # a pending turn is persisted or the stream starts.
+    snapshot = await service.release_snapshot(session, principal.tenant_id, session_row.release_id)
+    await ensure_snapshot_queryable(session, snapshot)
     turn = await service.begin_turn(session, principal, session_row, payload)
     history = await service.recent_history(
         session,
         session_id,
         before_turn_index=turn.turn_index,
     )
-    snapshot = await service.release_snapshot(session, principal.tenant_id, session_row.release_id)
     # Capture plain values before rollback expires the ORM instances.
     bound_session_id = session_row.id
     bound_release_id = session_row.release_id

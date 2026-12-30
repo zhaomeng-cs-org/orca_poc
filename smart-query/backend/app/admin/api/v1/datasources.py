@@ -60,7 +60,7 @@ async def list_datasources(
         status=status_filter,
     )
     return DatasourceList(
-        items=[DatasourceRead.model_validate(item) for item in page.items],
+        items=[DatasourceRead.from_datasource(item) for item in page.items],
         total=page.total,
         limit=page.limit,
         offset=page.offset,
@@ -79,7 +79,7 @@ async def create_datasource(
     session: SessionDep,
 ) -> DatasourceRead:
     datasource = await service.create_datasource(session, principal.tenant_id, payload.model_dump())
-    return DatasourceRead.model_validate(datasource)
+    return DatasourceRead.from_datasource(datasource)
 
 
 @router.post(
@@ -104,7 +104,7 @@ async def get_datasource(
     session: SessionDep,
 ) -> DatasourceRead:
     datasource = await service.get_datasource(session, principal.tenant_id, datasource_id)
-    return DatasourceRead.model_validate(datasource)
+    return DatasourceRead.from_datasource(datasource)
 
 
 @router.patch("/{datasource_id}", response_model=DatasourceRead, responses=ERROR_RESPONSES)
@@ -118,7 +118,7 @@ async def update_datasource(
     changes = payload.model_dump(exclude_unset=True)
     if changes:
         datasource = await service.update_datasource(session, datasource, changes)
-    return DatasourceRead.model_validate(datasource)
+    return DatasourceRead.from_datasource(datasource)
 
 
 @router.delete(

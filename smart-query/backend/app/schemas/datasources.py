@@ -8,6 +8,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.datasources.availability import query_availability
+
 Dialect = Literal["pg", "doris"]
 DatasourceStatus = Literal["unknown", "ok", "failed"]
 
@@ -76,10 +78,22 @@ class DatasourceRead(BaseModel):
     readonly_probe_json: dict[str, Any] | None
     status: DatasourceStatus
     verification_status: Literal["unverified", "verified"] = "unverified"
+    # Server-computed from verification status + the most recent probe result.
+    # Deliberately absent from the write models (which forbid extras), so a
+    # client can never set it.
+    query_available: bool = False
+    unavailable_reason: Literal["datasource_unverified", "datasource_probe_failed"] | None = None
     last_tested_at: datetime | None
     description: str | None
     created_at: datetime
     updated_at: datetime
+
+    @classmethod
+    def from_datasource(cls, datasource: Any) -> DatasourceRead:
+        available, reason = query_availability(datasource)
+        return cls.model_validate(datasource).model_copy(
+            update={"query_available": available, "unavailable_reason": reason}
+        )
 
 
 class DatasourceList(BaseModel):

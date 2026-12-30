@@ -245,6 +245,18 @@ class DatasourceProbeError(AppError):
     default_message = "Datasource read-only probe failed"
 
 
+class DatasourceUnavailableError(AppError):
+    """The datasource exists but may not serve queries (no new error code).
+
+    Reuses the generic 422 envelope; callers put the machine-readable cause in
+    ``details.reason`` (``datasource_unverified`` / ``datasource_probe_failed``).
+    """
+
+    code = ErrorCode.VALIDATION_FAILED
+    http_status = status.HTTP_422_UNPROCESSABLE_CONTENT
+    default_message = "Datasource is not available for queries"
+
+
 class DatasourceConflictError(AppError):
     code = ErrorCode.DATASOURCE_CONFLICT
     http_status = status.HTTP_409_CONFLICT

@@ -1139,6 +1139,11 @@
             "title": "Port",
             "type": "integer"
           },
+          "query_available": {
+            "default": false,
+            "title": "Query Available",
+            "type": "boolean"
+          },
           "readonly_probe_json": {
             "anyOf": [
               {
@@ -1174,6 +1179,21 @@
             ],
             "title": "Status",
             "type": "string"
+          },
+          "unavailable_reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "datasource_unverified",
+                  "datasource_probe_failed"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unavailable Reason"
           },
           "updated_at": {
             "format": "date-time",
