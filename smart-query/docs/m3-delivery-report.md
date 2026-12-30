@@ -82,15 +82,18 @@
    定向复跑 `35 passed`，全量 `453 passed`。
 2. 真实 RocketMQ 主链路 — **[x]**，证据 `docs/verification-m3-brokers.md` +
    `docs/verification-m3-brokers/healthz-query-svc.json`。
-3. MinIO 真实实例 + 预签名 15 分钟 — **[ ] BLOCKER**，镜像拉取 403，当前仅 FakeStorage/moto。
-4. Doris 五项真实 smoke — **[ ] BLOCKER**，需 owner 提供 Doris 2.1 实例。
+3. MinIO 真实实例 + 预签名 15 分钟 — **[ ] BLOCKER**，镜像拉取 403，当前仅 FakeStorage/moto；
+   本期 owner 已确认不提供镜像来源（见 §8）。
+4. Doris 五项真实 smoke — **[ ] BLOCKER**，本期 owner 已确认不提供 Doris 2.1 实例（见 §8），
+   仅 mock；数据源保持 `unverified`，路由关闭。
 5. Temporal/MinIO/Nginx 真实拓扑导出 — **[ ]**，仅 ASGI + FakeStorage；Nginx 已过 `nginx -t`。
 
 ## 7. 上线前检查单三段覆盖
 
 `docs/pre-launch-checklist.md`：
 
-1. **环境前提**：Doris、MinIO 镜像来源（离线 tar/私有仓库）、代理与镜像源、Temporal/namespace、
+1. **环境前提**：Doris（本期 owner 确认不提供，路由关闭）、MinIO 镜像来源（本期不提供，
+   导出按 S3 兼容接口交付）、代理与镜像源、Temporal/namespace、
    RocketMQ topic 与 DLQ 7 天、PG 独立 temporal 库、PG 备份与恢复演练、监控/告警接线、
    TLS 与域名、Redis 指纹键空间、密钥、镜像标签。
 2. **必须人工确认的操作**：首次发布+激活、首次导出（手动点预签名链接）、DLQ 重放
@@ -98,7 +101,26 @@
    权限变更后指纹刷新、导出审计表增长、版本回滚演练（只加不删的迁移策略）。
 3. **已知未验证项及风险后果**：13 条（4-1…4-13），逐条写“没验什么 → 可能出什么问题 → 怎么发现”。
 
-## 8. 本块应做但未做的项
+## 8. owner 确认的交付口径与已知未验证项
+
+**owner 答复（2026-12-30，原文引用）**：
+
+> 2026-12-30：不提供 Doris 2.1 实例、不提供 MinIO 镜像来源，按既定口径交付。
+
+据此本期按既定口径交付；**不修改任何默认值、代码、测试或迁移**。具体口径：
+
+- **MinIO/S3 导出**：按 S3 兼容接口交付，预签名仅在 moto 下验证，真实预签名未验；上线后
+  首次配置由运维手工验证（检查单第 2 节第 5 步）。本期不再等待镜像来源；对应风险与止损见
+  检查单 [4-1 MinIO 真实预签名 / 镜像 403](pre-launch-checklist.md)。
+- **Doris**：方言适配保留但五项 smoke 未验，产品侧标注“仅 PG 已验证”，Doris 路由默认关闭
+  直到 smoke 通过。数据源保持 `verification_status=unverified`、`query_available=false`，
+  创建 turn 的 422 拦截保留；对应风险与止损见检查单
+  [4-2 Doris 五项真实 smoke](pre-launch-checklist.md)。
+- 检查单第 2 节第 11 步（手工 SQL 置 `verified`）本期**不执行**，条目保留，下一期给到实例时照做。
+
+口径全文见 `docs/pre-launch-checklist.md` 第三节“owner 已确认的交付口径（2026-12-30）”。
+
+## 9. 本块应做但未做的项
 
 1. **真实 MinIO 验证**（blocker）：`minio/minio` / `minio/mc` 在 Docker Hub/Quay 均 403，未启动过真实 MinIO；
    预签名 15 分钟未在真实实例验证。
@@ -117,7 +139,7 @@
    multipart 三文件表单、表/字段页面级 CRUD、真实浏览器 E2E）不在本块范围，均已在
    `docs/m3-acceptance.md` 列明。
 
-## 9. 本块实际执行的验证
+## 10. 本块实际执行的验证
 
 - `make ci` 全绿（见 §5）。
 - `podman build -f deploy/docker/backend.Dockerfile` 成功；容器内 `id` = uid 10001、
