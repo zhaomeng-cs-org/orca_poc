@@ -48,7 +48,7 @@
 
 1. [ ] **迁移 Job 完成**：`kubectl apply -f deploy/k8s/migrate-job.yaml`，等
    `condition=complete`。判据：`SELECT version_num FROM alembic_version;` 只有**一行**，
-   且等于 `alembic heads` 的单一 head（`202612291600`）；多行即失败，不得继续滚动。
+   且等于 `alembic heads` 的单一 head（`202612301000`）；多行即失败，不得继续滚动。
 2. [ ] **seed 与登录**：启动 admin-svc 后确认默认租户、`super_admin` 角色、26 个权限点已
    seed；用 bootstrap 管理员登录。判据：`POST /api/v1/admin/auth/login` 返回 200；
    `/api/v1/admin/permissions` 条数为 26；管理员能看到 `datasource:write` 等权限。
@@ -74,6 +74,15 @@
 10. [ ] **内网 npm 安装（构建机，首次部署必做）**：`cd frontend && npm ci --no-audit --no-fund`。
     判据：退出码 0，`npm ls --depth=0` 无 missing/invalid，`git status --porcelain -- frontend/package-lock.json`
     为空。CI 只验证公网源（见 4-4），这一步不能省。
+11. [ ] **Doris 置 `verified`（仅在启用 Doris 前；M3 无对应 API）**：先完成五项 smoke（见
+    `m3-acceptance.md` 第 4 节），再用**手工 SQL** 写库：
+    `UPDATE cp_datasource SET verification_status='verified' WHERE code='<doris-code>';`。
+    判据：执行前 `SELECT verification_status, config_fingerprint FROM cp_datasource WHERE code=...;`
+    为 `unverified` 且指纹非空；执行后为 `verified`；问数数据源读取模型
+    `query_available=true`；变更单附真实 smoke 证据（实例版本、五项请求/响应、耗时）与执行人。
+    **不得**用 `POST /datasources/{id}/test` 代替：探测只写 `status/last_tested_at`，从不写
+    `verification_status`。PG 不需要这一步（PG 是已验方言），但改过 host/secret_ref 的 PG 也
+    必须重新探测，否则 `query_available=false`。
 
 ## 三、owner 期限式提问（可直接原文发出）
 

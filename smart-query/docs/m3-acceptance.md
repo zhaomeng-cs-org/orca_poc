@@ -4,7 +4,7 @@
 与**证据文件路径**（可点开复核）。本文件是**交付验收**，不是运维上线检查单
 （后者见 [`pre-launch-checklist.md`](pre-launch-checklist.md)）。
 
-- 基线：`origin/smq-m3` 合并管理面（二）后的 head，迁移单 head `202612291600`。
+- 基线：`origin/smq-m3` 合并管理面（二）后的 head，迁移单 head `202612301000`。
 - 本地结果（2026-12-30，真实 PostgreSQL 16.13 + Redis 7，隔离测试库）：
   `pytest -n 4` → **453 passed**；装了 `mq` extra 时 9 skipped，`make ci` 的
   `uv sync --locked` 不装 extra 时 4 skipped（passed 数不变）；`make ci` 全绿。
@@ -154,8 +154,10 @@ CI 变绿而勾选。需要 owner 提供真实 Doris 2.1 后按本节“怎么�
 **缺什么**：owner 提供一个可连的 Doris 2.1 实例（host/port/只读账号），以及五项 smoke 的
 预期结果定义（探活、元数据读取、受限 SELECT、超时/取消、错误码映射）。
 
-**怎么复验**：在 owner 环境用只读账号注册数据源 → 执行 `POST /api/v1/admin/datasources/{id}/verify`
-→ 按五项逐条记录请求、响应与耗时；把输出附在本节后勾选。**不得**用 mock 结果代替。
+**怎么复验**：在 owner 环境用只读账号注册数据源 → 执行 `POST /api/v1/admin/datasources/{id}/test`
+记录探活结果 → 完成五项 smoke 后按 `docs/pre-launch-checklist.md` 第二节第 11 步用**手工 SQL**
+把 `verification_status` 置 `verified`（M3 没有写该字段的 API；测试直接改库不算证据）→
+按五项逐条记录请求、响应与耗时；把输出与变更单附在本节后勾选。**不得**用 mock 结果代替。
 
 ## 5. Temporal/MinIO/Nginx 真实拓扑导出 — [ ]
 
