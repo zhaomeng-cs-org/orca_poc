@@ -74,6 +74,20 @@ describe('DatasourcesView', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('新建数据源')
   })
+
+  it('marks each row query-available or not and shows the unavailable reason', async () => {
+    vi.mocked(listDatasources).mockResolvedValueOnce({
+      items: [datasourceFixture('available-1', true), datasourceFixture('unavailable-1', false)],
+      total: 2,
+      limit: 50,
+      offset: 0,
+    })
+    const wrapper = mountWith(['datasource:read'], DatasourcesView)
+    await flushPromises()
+    expect(wrapper.findAll('span.badge.ok').map((badge) => badge.text())).toEqual(['可用'])
+    expect(wrapper.findAll('span.badge.failed').map((badge) => badge.text())).toEqual(['不可用'])
+    expect(wrapper.text()).toContain('未通过真实实例校验，问答不可用')
+  })
 })
 
 describe('SemanticModelsView', () => {
