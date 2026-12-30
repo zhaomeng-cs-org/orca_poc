@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.db import get_session
 from app.core.rbac import Principal, require_permission
 from app.datasources.base import ProbeResult
-from app.schemas.common import ERROR_RESPONSES
+from app.schemas.common import ERROR_RESPONSES, ErrorEnvelope
 from app.schemas.datasources import (
     DatasourceCreate,
     DatasourceList,
@@ -60,7 +60,7 @@ async def list_datasources(
         status=status_filter,
     )
     return DatasourceList(
-        items=[DatasourceRead.model_validate(item) for item in page.items],
+        items=[DatasourceRead.from_datasource(item) for item in page.items],
         total=page.total,
         limit=page.limit,
         offset=page.offset,
@@ -79,7 +79,7 @@ async def create_datasource(
     session: SessionDep,
 ) -> DatasourceRead:
     datasource = await service.create_datasource(session, principal.tenant_id, payload.model_dump())
-    return DatasourceRead.model_validate(datasource)
+    return DatasourceRead.from_datasource(datasource)
 
 
 @router.post(
@@ -104,10 +104,23 @@ async def get_datasource(
     session: SessionDep,
 ) -> DatasourceRead:
     datasource = await service.get_datasource(session, principal.tenant_id, datasource_id)
-    return DatasourceRead.model_validate(datasource)
+    return DatasourceRead.from_datasource(datasource)
 
 
-@router.patch("/{datasource_id}", response_model=DatasourceRead, responses=ERROR_RESPONSES)
+@router.patch(
+    "/{datasource_id}",
+    response_model=DatasourceRead,
+    responses={
+        **ERROR_RESPONSES,
+        409: {
+            "model": ErrorEnvelope,
+            "description": (
+                "修改 dialect 时，若该数据源已被任一 release 快照引用则拒绝"
+                "（SMQ-DS-006，error.details.reason = datasource_referenced_by_release）"
+            ),
+        },
+    },
+)
 async def update_datasource(
     datasource_id: uuid.UUID,
     payload: DatasourceUpdate,
@@ -118,7 +131,7 @@ async def update_datasource(
     changes = payload.model_dump(exclude_unset=True)
     if changes:
         datasource = await service.update_datasource(session, datasource, changes)
-    return DatasourceRead.model_validate(datasource)
+    return DatasourceRead.from_datasource(datasource)
 
 
 @router.delete(

@@ -178,6 +178,21 @@ class DbPoolTimeoutError(ServiceUnavailableError):
     }
 
 
+class DependencyUnavailableError(ServiceUnavailableError):
+    """A required system dependency (Temporal, storage) is unreachable.
+
+    Uses the system-capacity code ``SMQ-SYS-001`` (HTTP 503): the request was
+    valid, capacity/dependency is the problem, and the client may retry.
+    """
+
+    code = ErrorCode.DB_POOL_TIMEOUT
+    default_message = "A required system dependency is unavailable"
+    default_details: ClassVar[dict[str, Any]] = {
+        "reason": "dependency_unavailable",
+        "retryable": True,
+    }
+
+
 class ImportConcurrencyLimitError(AppError):
     code = ErrorCode.IMPORT_CONCURRENCY_LIMIT
     http_status = status.HTTP_429_TOO_MANY_REQUESTS
@@ -228,6 +243,18 @@ class DatasourceProbeError(AppError):
     code = ErrorCode.DATASOURCE_PROBE_FAILED
     http_status = status.HTTP_502_BAD_GATEWAY
     default_message = "Datasource read-only probe failed"
+
+
+class DatasourceUnavailableError(AppError):
+    """The datasource exists but may not serve queries (no new error code).
+
+    Reuses the generic 422 envelope; callers put the machine-readable cause in
+    ``details.reason`` (``datasource_unverified`` / ``datasource_probe_failed``).
+    """
+
+    code = ErrorCode.VALIDATION_FAILED
+    http_status = status.HTTP_422_UNPROCESSABLE_CONTENT
+    default_message = "Datasource is not available for queries"
 
 
 class DatasourceConflictError(AppError):

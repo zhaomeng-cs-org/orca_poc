@@ -1,0 +1,126 @@
+# M3 第七块交付回报
+
+日期：2026-12-30　分支：`smq-m3`　范围：部署骨架 + 最小 CI + 验收清单 + 上线前检查单。
+本块**未改业务逻辑**；只新增交付物、配置与文档。
+
+## 1. 镜像
+
+| 镜像 | 构建文件 | 角色/内容 | 端口 | 用户 |
+| --- | --- | --- | --- | --- |
+| `smq/backend:${VERSION}` | `deploy/docker/backend.Dockerfile` | 一个镜像四种角色，运行时由 command 区分：`app.admin` / `app.query` / `app.export.worker` / `app.outbox.relay` | 8001 / 8002 | uid 10001（非 root） |
+| `smq/frontend:${VERSION}` | `deploy/docker/frontend.Dockerfile` | Node 22 构建 → `nginx:1.27-alpine` 静态托管（不再跑 dev server） | 8080 | nginx 官方镜像（master root，worker 降权） |
+
+- 后端多阶段：builder `uv sync --frozen --no-dev`，runtime 只拷 `.venv` + `app/` + `alembic/`，
+  无编译器、无 uv、无 dev 依赖；`HEALTHCHECK` 调 `/app/healthcheck.py live`（打 `/healthz`）。
+- 标签统一为 `smq/backend:${VERSION}` / `smq/frontend:${VERSION}`；compose 与 K8s 使用同一组名字，
+  示例 `VERSION=1.0.0`（`Makefile` 的 `VERSION ?= 1.0.0`、K8s `kustomization.yaml` 的 `images:`）。
+- 构建前置：`backend/uv.lock` 不入库，构建前需 `cd backend && uv lock`；`.dockerignore` 排除
+  `.env`、`.venv`、`node_modules`、`dist`、tests/perf。
+
+## 2. 端口
+
+| 组件 | 容器内 | compose 宿主 | K8s |
+| --- | --- | --- | --- |
+| admin-svc | 8001 | 8001 | Service 8001 |
+| query-svc | 8002 | 8002 | Service 8002 |
+| frontend/Nginx | 8080 | 8080 | Service 8080 + Ingress |
+| PostgreSQL 16 | 5432 | 5433 | `smq-postgres.smq.svc:5432` |
+| Redis 7 | 6379 | 6380 | `smq-redis.smq.svc:6379` |
+| Temporal / UI | 7233 / 8088 | 7233 / 8088 | `smq-temporal.smq.svc:7233` |
+| RocketMQ proxy (gRPC) | 8081 | 8081 | `smq-rocketmq-proxy.smq.svc:8081` |
+| RocketMQ namesrv | 9876 | 9876 | `smq-rocketmq-namesrv.smq.svc:9876` |
+| MinIO | 9000 / 9001 | 9000 / 9001 | `smq-minio.smq.svc:9000` |
+| LiteLLM | 4000 | 4000 | `smq-litellm.smq.svc:4000` |
+
+## 3. 环境变量清单
+
+完整分组见 README §17.3；K8s 非敏感项在 `deploy/k8s/configmap.yaml`，敏感项在
+`deploy/k8s/secret.example.yaml`（仅占位符）。关键项：
+
+- Secret：`SMQ_DATABASE_URL`、`SMQ_REDIS_URL`、`SMQ_JWT_SECRET`、
+  `SMQ_BOOTSTRAP_ADMIN_PASSWORD`、`SMQ_STORAGE_SECRET`、`SMQ_LITELLM_API_KEY`。
+- ConfigMap/环境：`SMQ_ENVIRONMENT`、`SMQ_LOG_*`、`SMQ_*_DB_POOL_*`、
+  `SMQ_RBAC_FINGERPRINT_MODE`、`SMQ_MQ_*`、`SMQ_TEMPORAL_*`、`SMQ_STORAGE_*`
+  （含 `SMQ_STORAGE_SECRET_REF=env:SMQ_STORAGE_SECRET`）、`SMQ_LITELLM_API_BASE`、
+  `SMQ_TURN_*`、`SMQ_SSE_*`、`SMQ_EXPORT_*`、`SMQ_IMPORT_*`。
+- 探针：`SMQ_HEALTHCHECK_PORT`（compose 设为 8001/8002）。
+
+## 4. compose ↔ K8s 差异表
+
+完整表在 README §17.6。结论：**镜像名、进程端口、`SMQ_*` 变量名完全一致**；
+差异仅为编排层内容：
+
+| 项 | Compose | K8s |
+| --- | --- | --- |
+| 中间件地址 | `postgres` / `redis` / `temporal` / `mqproxy` / `minio` / `litellm` | `smq-*.smq.svc`（端口一致） |
+| 配置来源 | `environment:` + 开发默认值 | ConfigMap + Secret |
+| 健康检查 | `healthcheck:` | `livenessProbe` + `readinessProbe` |
+| 资源/副本 | 不限制 / 各 1 | requests+limits / 2-2-1-1-2 |
+| 入口 | 宿主 8080 | Ingress + TLS → frontend |
+| 迁移 | 手动 `make migrate` | `migrate-job.yaml` |
+| 中间件生命周期 | compose 管理 | 平台提供，本目录只引用 |
+
+权威：**compose 为本地开发权威，K8s 为部署权威**；上表“编排差异”之外的任何不同都算缺陷。
+
+## 5. CI
+
+- 实现：`smart-query/Makefile` 的 `ci`（及 `ci-lock` / `ci-lint` / `ci-frontend` /
+  `ci-test` / `ci-contract`）；工作流 `.github/workflows/ci.yml` 四个 job 只调用这些目标。
+- 本地结果（2026-12-30）：`make ci` **全绿**；`pytest -n 4` → **453 passed**
+  （未装 `mq` extra 时 4 skipped；装 extra 时 9 skipped），满足 452+ 基线；
+  ruff/mypy、前端 lint/typecheck/test/build、OpenAPI+SSE 契约漂移全部通过。
+- 记录：`docs/ci-first-run.md`。GitHub Actions **尚未首次运行**，README 措辞为
+  “本地 make ci 通过，CI 待首次运行验证”。（2026-12-30 补记：run `52663947650` 已四个
+  job 全绿，README 与验收清单已按该 run 更新。）
+
+## 6. 验收清单五项状态
+
+`docs/m3-acceptance.md`：
+
+1. `dp_query_sql` 四态与导出 `turn_id` — **[x]**，证据 3 个测试文件，真实 PG16/Redis、隔离库、只测不改，
+   定向复跑 `35 passed`，全量 `453 passed`。
+2. 真实 RocketMQ 主链路 — **[x]**，证据 `docs/verification-m3-brokers.md` +
+   `docs/verification-m3-brokers/healthz-query-svc.json`。
+3. MinIO 真实实例 + 预签名 15 分钟 — **[ ] BLOCKER**，镜像拉取 403，当前仅 FakeStorage/moto。
+4. Doris 五项真实 smoke — **[ ] BLOCKER**，需 owner 提供 Doris 2.1 实例。
+5. Temporal/MinIO/Nginx 真实拓扑导出 — **[ ]**，仅 ASGI + FakeStorage；Nginx 已过 `nginx -t`。
+
+## 7. 上线前检查单三段覆盖
+
+`docs/pre-launch-checklist.md`：
+
+1. **环境前提**：Doris、MinIO 镜像来源（离线 tar/私有仓库）、代理与镜像源、Temporal/namespace、
+   RocketMQ topic 与 DLQ 7 天、PG 独立 temporal 库、PG 备份与恢复演练、监控/告警接线、
+   TLS 与域名、Redis 指纹键空间、密钥、镜像标签。
+2. **必须人工确认的操作**：首次发布+激活、首次导出（手动点预签名链接）、DLQ 重放
+   （统一 `mqadmin` 只读盘点 + 人工重投，先 dry-run；M3 不提供自造 CLI）、
+   权限变更后指纹刷新、导出审计表增长、版本回滚演练（只加不删的迁移策略）。
+3. **已知未验证项及风险后果**：13 条（4-1…4-13），逐条写“没验什么 → 可能出什么问题 → 怎么发现”。
+
+## 8. 本块应做但未做的项
+
+1. **真实 MinIO 验证**（blocker）：`minio/minio` / `minio/mc` 在 Docker Hub/Quay 均 403，未启动过真实 MinIO；
+   预签名 15 分钟未在真实实例验证。
+2. **Doris 五项真实 smoke**（blocker）：无实例，仅 mock。
+3. **真实 Temporal + MinIO + Nginx 端到端导出**：未做；Nginx 只做了 `nginx -t` 语法验证。
+4. **DLQ 重放 CLI**：M3 不做 CLI（运维已认 `mqadmin`，自造 CLI 多一份维护成本）；上线前检查单统一按 `mqadmin` 只读盘点 + 人工重投（先 dry-run）描述。
+5. **前端镜像构建未在本环境完成**：容器内 `npm ci` 长时间无进展（依赖源不可达/极慢），
+   构建被终止；宿主机 `npm ci && npm run build` 与后端镜像构建均通过。
+6. **K8s 清单未 apply/dry-run**：环境无 kubectl；已用 YAML 解析校验，compose 用
+   `podman compose config` 渲染校验。
+7. **GitHub Actions 首次运行**：~~未触发~~（2026-12-30 补记：已运行，run `52663947650`
+   四个 job 全部 success，过程与修复记录见 `docs/ci-first-run.md`）。
+8. **前端镜像 HEALTHCHECK**：Podman 默认 OCI 格式忽略 `HEALTHCHECK`；Docker 构建会写入，K8s 探针不依赖它。
+9. 验收清单“已知缺口”中的业务侧项（前端未展示 `re_guarded`、`dp_export_sql` 无清理作业、
+   multipart 三文件表单、表/字段页面级 CRUD、真实浏览器 E2E）不在本块范围，均已在
+   `docs/m3-acceptance.md` 列明。
+
+## 9. 本块实际执行的验证
+
+- `make ci` 全绿（见 §5）。
+- `podman build -f deploy/docker/backend.Dockerfile` 成功；容器内 `id` = uid 10001、
+  `import app.admin.main, app.query.main` 成功、`alembic --version` = 1.20.1。
+- `nginx:1.27-alpine nginx -t` 对 `deploy/nginx/{nginx.conf,conf.d/*}` 语法通过。
+- `podman compose -f deploy/docker-compose.full.yml config` 渲染成功，镜像为
+  `smq/backend:1.0.0` / `smq/frontend:1.0.0`。
+- 全部 K8s YAML 与 `.github/workflows/ci.yml` 通过 YAML 解析。

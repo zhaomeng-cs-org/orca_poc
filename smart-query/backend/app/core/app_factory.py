@@ -22,7 +22,18 @@ from app.core.config import Settings
 from app.core.db import create_engine, create_session_factory, ping_database, pool_usage
 from app.core.errors import install_exception_handlers
 from app.core.logging import bind_request_id, clear_request_context, configure_logging, get_logger
+from app.core.preload import preload_background_thread_imports
 from app.core.redis import PermissionCache, RefreshTokenStore, create_redis, ping_redis
+from app.export.activities import ExportDependencies
+from app.export.gateway import TemporalGateway
+from app.export.storage import build_storage
+from app.mq.config import MqClientConfig
+from app.mq.metrics import MQ_METRICS
+from app.mq.producer import RocketMqProducer
+from app.mq.publisher import DirectEventPublisher
+from app.mq.runtime import ConsumerRuntime, start_consumer_watchdog
+from app.outbox.metrics import outbox_health
+from app.query.release_sync import ReleaseSyncService
 
 logger = get_logger(__name__)
 
@@ -80,12 +91,30 @@ def build_health_router(service_name: str) -> APIRouter:
                 datasource_verification["available"] = False
         # Degraded (not fatal): the process is alive, the DB is the critical
         # dependency. Redis loss is tolerated per SMQ_RBAC_FINGERPRINT_MODE.
+        runtime: ConsumerRuntime | None = getattr(request.app.state, "mq_runtime", None)
+        mq_consumer = (
+            runtime.watchdog.healthz_fragment()
+            if runtime is not None
+            else {"status": "disabled", "live": True}
+        )
+        outbox = await outbox_health(
+            request.app.state.session_factory,
+            alert_threshold=settings.outbox_alert_threshold,
+        )
+        release_sync: ReleaseSyncService | None = getattr(request.app.state, "release_sync", None)
+        release_sync_fragment = (
+            release_sync.healthz_fragment() if release_sync is not None else {"status": "disabled"}
+        )
         return {
             "status": "ok" if db_ok else "degraded",
             "service": service_name,
             "version": request.app.version,
             "capabilities": _turn_capabilities(settings),
             "database_pool": pool_usage(request.app.state.engine, settings, service_name),
+            "mq_consumer": mq_consumer,
+            "mq_metrics": MQ_METRICS.snapshot(),
+            "outbox": outbox,
+            "release_sync": release_sync_fragment,
             "checks": {
                 "database": "ok" if db_ok else "unavailable",
                 "redis": "ok" if redis_ok else "unavailable",
@@ -145,6 +174,10 @@ def create_service_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         configure_logging(level=settings.log_level, json_logs=settings.log_json)
+        # Third-party modules first used by background threads are imported
+        # here, on the startup thread, before any thread exists. Rule and
+        # rationale: docs/adr/ADR-0007-background-thread-import-preload.md.
+        preload_background_thread_imports()
         engine = create_engine(settings, service_name=service_name)
         session_factory = create_session_factory(engine)
         redis = create_redis(settings)
@@ -154,6 +187,52 @@ def create_service_app(
         app.state.redis = redis
         app.state.permission_cache = PermissionCache(redis, settings)
         app.state.refresh_store = RefreshTokenStore(redis, settings)
+        # Only the data plane consumes events in M3; enable with
+        # SMQ_MQ_CONSUMER_TOPIC (point it at SMQ_MQ_EVENT_TOPIC). The handler
+        # applies cp.release.activated / cp.agent.activated / cp.semantic.changed to the in-memory
+        # release cache; the watchdog exposes liveness via /healthz.
+        release_sync: ReleaseSyncService | None = None
+        mq_runtime: ConsumerRuntime | None = None
+        business_producer: RocketMqProducer | None = None
+        business_publisher: DirectEventPublisher | None = None
+        if service_name == "query-svc":
+            release_sync = ReleaseSyncService(session_factory)
+            release_sync.start()
+            mq_runtime = start_consumer_watchdog(settings, handler=release_sync.handle_event)
+            if settings.mq_business_events_enabled:
+                producer = RocketMqProducer(
+                    MqClientConfig(
+                        endpoints=settings.mq_endpoints,
+                        namespace=settings.mq_namespace,
+                        request_timeout_seconds=settings.mq_request_timeout_seconds,
+                    ),
+                    (settings.mq_event_topic,),
+                )
+
+                def _send(envelope: Any) -> str:
+                    return producer.send_event(envelope, topic=settings.mq_event_topic)
+
+                business_producer = producer
+                business_publisher = DirectEventPublisher(_send)
+        app.state.release_sync = release_sync
+        app.state.mq_runtime = mq_runtime
+        app.state.business_event_publisher = business_publisher
+        # Export needs object storage; without a secret_ref the endpoints
+        # answer 503 instead of failing at request time. Temporal connects
+        # lazily on the first handoff, so query-svc never blocks on it at boot.
+        export_deps: ExportDependencies | None = None
+        if service_name == "query-svc" and settings.storage_secret_ref:
+            try:
+                export_deps = ExportDependencies(
+                    settings=settings,
+                    session_factory=session_factory,
+                    storage=build_storage(settings),
+                )
+            except Exception:
+                logger.exception("export_storage_not_configured")
+        app.state.export_deps = export_deps
+        temporal_gateway = TemporalGateway(settings) if service_name == "query-svc" else None
+        app.state.temporal_gateway = temporal_gateway
 
         if seed_on_startup and settings.bootstrap_on_startup:
             try:
@@ -166,6 +245,14 @@ def create_service_app(
         try:
             yield
         finally:
+            if mq_runtime is not None:
+                mq_runtime.stop()
+            if release_sync is not None:
+                await release_sync.stop()
+            if business_producer is not None:
+                business_producer.shutdown()
+            if temporal_gateway is not None:
+                await temporal_gateway.close()
             await redis.aclose()
             await engine.dispose()
             logger.info("service_stopped", service=service_name)

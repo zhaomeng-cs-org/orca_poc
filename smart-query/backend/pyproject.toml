@@ -23,6 +23,16 @@ dependencies = [
     "sqlglot==30.41.0",
     "agentscope==2.0.13",
     "litellm==1.115.1",
+    "temporalio==1.38.0",
+    "boto3==1.45.9",
+]
+
+[project.optional-dependencies]
+# The official RocketMQ 5.x gRPC Python client is not published on PyPI
+# (`rocketmq-client` 0.1.0 there is an unusable stub). It is installed from
+# the pinned Apache commit. Install with: uv sync --extra mq
+mq = [
+    "rocketmq-python-client @ git+https://github.com/apache/rocketmq-clients.git@22971d39f07736af41dc96e8e84cc2e64ff81a58#subdirectory=python",
 ]
 
 [dependency-groups]
@@ -40,15 +50,31 @@ dev = [
 ]
 
 # AgentScope runs the agent loop and LiteLLM is the only model gateway; both
-# are installed above. Still reserved for later milestones, kept here as
+# are installed above. Temporal (1.38.0) drives the export workflow and boto3
+# talks to MinIO/S3; both are pinned above. Still reserved for later milestones, kept here as
 # documentation of the approved stack so the dependency set does not drift:
-#   temporalio   -> durable orchestration (M2)
 #   rocketmq     -> async event bus (M2)
 # Vendor SDKs (openai/anthropic/dashscope/...) are explicitly forbidden.
 
 [tool.uv]
 package = false
 default-groups = ["dev"]
+# The RocketMQ 5.x client is installed from a pinned git commit (the official
+# package is not on PyPI; see ADR-0005/ADR-0009). Its `setup.py` reads
+# SDK_VERSION by importing `rocketmq`, whose package __init__ pulls in the
+# generated protobuf modules and the gRPC/OpenTelemetry runtime. uv builds
+# sdists in an isolated environment, so without these declarations even
+# `uv lock` dies with `ModuleNotFoundError: No module named 'google'`.
+# Declaring the imports as build dependencies keeps fresh CI lock generation
+# working; the versions mirror the package's install_requires.
+extra-build-dependencies = { "rocketmq-python-client" = [
+    "grpcio>=1.5.0",
+    "grpcio-tools>=1.5.0",
+    "protobuf>=6.33.5",
+    "opentelemetry-api>=1.33.0",
+    "opentelemetry-sdk>=1.33.0",
+    "opentelemetry-exporter-otlp>=1.33.0",
+] }
 
 [tool.ruff]
 target-version = "py312"
@@ -68,6 +94,7 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["S105", "S106"]  # hardcoded test passwords/tokens
+"tests/test_mq_spike.py" = ["S603"]  # container CLI invocations in the opt-in spike tests
 "app/core/errors.py" = ["S105"]  # TOKEN_* error-code constants
 "app/schemas/auth.py" = ["S105"]  # "bearer" token type literal
 "app/core/security.py" = ["S106"]  # token_type keyword is not a secret
@@ -86,6 +113,10 @@ plugins = ["pydantic.mypy"]
 exclude = ["^alembic/versions/", "^\\.venv/"]
 
 [[tool.mypy.overrides]]
+module = ["rocketmq", "rocketmq.*", "grpc", "grpc.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
 module = ["asyncpg", "asyncpg.*"]
 ignore_missing_imports = true
 
@@ -101,7 +132,10 @@ warn_return_any = false
 ignore_errors = false
 
 [tool.pytest.ini_options]
-markers = ["llm: live LiteLLM gateway smoke tests (opt-in)"]
+markers = [
+    "llm: live LiteLLM gateway smoke tests (opt-in)",
+    "mq: live RocketMQ 5.x gRPC spike tests (opt-in, needs the compose MQ stack)",
+]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "session"
 asyncio_default_test_loop_scope = "session"

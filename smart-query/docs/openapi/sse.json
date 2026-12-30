@@ -1,0 +1,79 @@
+{
+  "version": 1,
+  "description": "Ordered per-turn SSE contract for POST /api/v1/query/sessions/{session_id}/turns. Mirrors app/core/contracts.py; tests/test_sse_contract_artifact.py fails on drift.",
+  "event_order": [
+    "accepted",
+    "intent",
+    "semantic_hits",
+    "sql_draft",
+    "sql_checked",
+    "rows_preview",
+    "chart_spec",
+    "done",
+    "error",
+    "clarify"
+  ],
+  "terminal_events": [
+    "done",
+    "error",
+    "clarify"
+  ],
+  "ping": {
+    "event": "ping",
+    "has_data": false,
+    "purpose": "heartbeat; refreshes the client liveness timer and carries no seq"
+  },
+  "envelope": {
+    "fields": [
+      "seq",
+      "turn_id"
+    ],
+    "seq_start": 0,
+    "seq_monotonic": true,
+    "turn_id_matches_current_turn": true
+  },
+  "required_fields": {
+    "accepted": [
+      "release_id"
+    ],
+    "intent": [
+      "intent",
+      "confidence"
+    ],
+    "semantic_hits": [],
+    "sql_draft": [
+      "sql",
+      "dialect"
+    ],
+    "sql_checked": [
+      "sql_rewritten"
+    ],
+    "rows_preview": [
+      "row_count"
+    ],
+    "chart_spec": [
+      "chart_type"
+    ],
+    "done": [
+      "latency_ms"
+    ],
+    "error": [
+      "code",
+      "message",
+      "recoverable"
+    ],
+    "clarify": [
+      "question",
+      "field"
+    ]
+  },
+  "terminal_semantics": {
+    "exactly_one_terminal": true,
+    "no_frames_after_terminal": true
+  },
+  "disconnect": {
+    "server_marks_turn": "cancelled",
+    "client_may_replay_turn": false,
+    "client_action": "ask_again_as_a_new_turn"
+  }
+}

@@ -27,16 +27,28 @@ smart-query/
 ├── README.md
 ├── docs/perf-m2.md          # M2 压测一页报告（环境、参数、P95/P99、瓶颈）
 ├── docs/m2-report.md        # 确定性 intent / format 通过率与阈值判断
+├── docs/m3-acceptance.md    # M3 五项验收（勾选式，含证据与已知缺口）
+├── docs/pre-launch-checklist.md  # 运维上线前检查单（环境/人工操作/未验证风险）
+├── docs/m3-delivery-report.md    # 第七块交付回报（镜像/端口/差异表/未做项）
+├── docs/ci-first-run.md     # 本地 make ci 结果与 CI 首次运行记录
 ├── docs/adr/                # 架构决策记录（ADR-0001 起）
+├── docs/openapi/            # 入库的契约产物：admin.json / query.json / sse.json
 ├── scripts/demo_query.py    # 登录 → 建会话 → 一轮 SSE 的端到端 Demo
-├── deploy/docker-compose.yml# PostgreSQL 16 + Redis 7（带 healthcheck）
+├── deploy/
+│   ├── docker-compose.yml   # 轻量开发栈：PostgreSQL 16 + Redis 7（带 healthcheck）
+│   ├── docker-compose.mq.yml      # + RocketMQ 5.x namesrv/broker/proxy
+│   ├── docker-compose.export.yml  # + Temporal + MinIO
+│   ├── docker-compose.full.yml    # 全栈：以上全部 + 四个后端角色 + Nginx + LiteLLM
+│   ├── docker/              # backend.Dockerfile / frontend.Dockerfile / healthcheck.py
+│   ├── nginx/               # nginx.conf + conf.d/{smq.conf,proxy_common.inc}
+│   └── k8s/                 # Deployment/Service/ConfigMap/Secret 示例/Ingress/kustomization
 ├── backend/
 │   ├── pyproject.toml       # uv 管理；依赖精确固定；ruff / mypy(strict) / pytest 配置
 │   ├── perf/                # Locust 场景（ImportScenario / QueryScenario）与结果 CSV
 │   ├── alembic.ini
 │   ├── alembic/
 │   │   ├── env.py           # 异步 Alembic，SMQ_DATABASE_URL 注入
-│   │   └── versions/        # 0001–0009（RBAC、语义层、会话审计、权限码归一化、username、数据源、语义层整改、发布/配额/审计/Agent 版本、Agent 单 active 版本）+ 202612291100/202612291200（轮次澄清与查询索引、按角色 usage）
+│   │   └── versions/        # 0001–0009（RBAC、语义层、会话审计、权限码归一化、username、数据源、语义层整改、发布/配额/审计/Agent 版本、Agent 单 active 版本）+ 202612291100/202612291200（轮次澄清与查询索引、按角色 usage）+ 202612291300（Tier A cp_outbox）
 │   ├── app/
 │   │   ├── core/            # config / db / redis / security / rbac / errors / contracts / logging / bootstrap / app_factory
 │   │   ├── models/          # base(mixins) / rbac / semantic / query
@@ -46,11 +58,15 @@ smart-query/
 │   │   ├── sqlguard/        # 统一 IR、PG/Doris 解析回写、行过滤/脱敏与唯一执行入口
 │   │   ├── admin/           # admin-svc：main.py + api/v1/{auth,rbac,datasources,semantic}.py
 │   │   └── query/           # query-svc：sessions + orchestrator/AgentScope + semantic_tools + formatting + charting + sse + mock
+│   ├── scripts/             # dump_openapi.py（导出 docs/openapi/*.json）
 │   └── tests/               # pytest-asyncio + httpx AsyncClient + 增量 SSE ASGI transport + fixtures/（YAML/CSV 样例）
-└── frontend/                # Vue 3 + TS + Vite + Pinia + Vue Router（空壳）
+└── frontend/                # Vue 3 + TS + Vite + Pinia + Vue Router
+    ├── scripts/             # gen-contracts.mjs（sse.json / permissions.py → 生成常量）
     └── src/
-        ├── api/             # client.ts（统一信封解析）、auth.ts（契约类型）
+        ├── api/             # client.ts、auth.ts、query.ts、sse.ts；generated/ 由 npm run gen:api 生成（不入库）
         ├── stores/          # auth.ts、permission.ts（Set<string> + has(code)）
+        ├── composables/     # useTurnStream.ts（SSE 状态机）
+        ├── components/      # 表格、SQL、错误面板、自绘 SVG bar/line/pie
         ├── router/ views/ assets/
 ```
 
@@ -75,13 +91,17 @@ cd frontend && npm run dev           # http://127.0.0.1:5173（/api/v1/* 已代�
 
 > 宿主端口使用 **5433 / 6380**（而非 5432 / 6379），compose、`.env.example` 与测试代码保持一致，便于与机器上其它 PostgreSQL/Redis 共存。
 
+> 需要**完整拓扑**（Temporal + RocketMQ + MinIO + Nginx 前端 + LiteLLM）时，用
+> `make stack-up` 起 `deploy/docker-compose.full.yml`，然后访问 `http://localhost:8080`。
+> 镜像、端口、环境变量与 K8s 清单的对应关系见 §17 部署。
+
 启动 `admin-svc` 时执行幂等 seed：默认租户、**26 个权限点**（`resource:action`）、`super_admin` 角色、超级管理员用户（邮箱/密码来自 `SMQ_BOOTSTRAP_ADMIN_*`）。seed 对已存在的权限行做 upsert（同步名称/描述/资源/动作），因此重复启动安全。`query-svc` 不 seed、不写 RBAC。
 
 ```bash
 # 登录：tenant_code 可省略（默认 default），只在登录时解析一次并写入 token
 curl -s http://127.0.0.1:8001/api/v1/admin/auth/login \
   -H 'Content-Type: application/json' \
-  -d '{"email":"admin@smq.io","password":"ChangeMe123!"}'
+  -d '{"username":"admin@smq.io","password":"ChangeMe123!"}'
 # -> {"access_token":"...","refresh_token":"...","token_type":"bearer","expires_in":1800,
 #     "user":{"id":"...","username":"admin@smq.io","display_name":"Super Admin"},
 #     "tenant":{"id":"...","code":"default"}}
@@ -128,6 +148,12 @@ curl -s http://127.0.0.1:8001/api/v1/admin/auth/me/permissions \
 | `SMQ_TURN_MAX_TOOL_CALLS` | `20` | 单轮工具调用硬上限，由 toolkit 包装层强制执行；超限以既有 `SMQ-DP-004` 终态返回 |
 | `SMQ_LITELLM_API_BASE` | 空 | LiteLLM 网关地址 |
 | `SMQ_LITELLM_API_KEY` | 空 | LiteLLM 网关密钥（SecretStr） |
+| `SMQ_MQ_EVENT_TOPIC` | `smq-events` | Tier A outbox relay 投递主题 |
+| `SMQ_MQ_CONSUMER_TOPIC` | 空 | query-svc 拉取消费的主题；主链路需与 `SMQ_MQ_EVENT_TOPIC` 一致 |
+| `SMQ_MQ_BUSINESS_EVENTS_ENABLED` | `false` | Tier B（`query.completed/failed/slow`）直发开关 |
+
+事件主链路（生产者位置、消费注册点、30s 轮询常量、`/healthz.release_sync` 样例、
+测试名与真实 broker 手工验证状态）见 `docs/mq-mainlink.md`。
 
 后端从 `.env` 读取（在 `backend/` 下运行时也会尝试 `../.env`）。前端使用 `VITE_ADMIN_API_BASE` / `VITE_QUERY_API_BASE`，默认走相对路径由 Vite 代理。
 
@@ -367,7 +393,7 @@ try {
 
 ### 6.8 SSE
 
-M0/M1 固定了命名常量（`app/core/contracts.py`），M2 在此基础上落地完整事件序（`accepted / intent / semantic_hits / sql_draft / sql_checked / rows_preview / chart_spec / done|error|clarify`，外加无 `seq` 的 `ping` 心跳），详见 §8.9。所有 `error` 事件的 `data` 复用统一错误信封：
+M0/M1 固定了命名常量（`app/core/contracts.py`），M2 在此基础上落地完整事件序（`accepted / intent / semantic_hits / sql_draft / sql_checked / rows_preview / chart_spec / done|error|clarify`，外加无 `seq` 的 `ping` 心跳），详见 §8.9。M3 第四块把同一份契约落成 `docs/openapi/sse.json`（有序事件名、终态集合、`ping` 无 data、`seq` 从 0 单调 + `turn_id`、断连语义、各事件必填字段），`tests/test_sse_contract_artifact.py` 断言它与 `contracts.py`、payload 构造器一致；前端事件名由该 JSON 生成，不在页面里散落字符串。所有 `error` 事件的 `data` 复用统一错误信封：
 
 ```
 event: error
@@ -692,15 +718,141 @@ uv run --directory backend python ../scripts/demo_query.py \
 - 两个服务合计最多 `(10+5)+(25+10)=50` 条连接；PostgreSQL `max_connections` 100 仍留出维护余量。多副本时按副本数线性放大，需同步调大数据库上限或接 PgBouncer。
 - 调整并发目标时重新套公式：`pool_size ≈ 1.25 × N × H / L`，overflow 取 `pool_size` 的 30%～40%。
 
+### 8.13 CSV 导出与 Temporal 工作流（M3 第二块）
+
+**接口（query-svc）**
+
+| 方法 | 路径 | 权限 | 说明 |
+| --- | --- | --- | --- |
+| `POST` | `/api/v1/query/exports` | `query:export` | `{turn_id, format=csv, page_size}`；20 s 内完成则直接 `succeeded`，否则 202 + `workflow_id` |
+| `GET` | `/api/v1/query/exports/{task_id}` | `query:export` | `{status, pages_done, pages_total, bytes, re_guarded, policy_diff?, download_url?, error_code?, error_message?}`；他人任务 404 |
+
+- 请求体**只收 `turn_id`**（`format`/`page_size` 可选）。携带 `sql_text`/`sql_ir_hash` 等旧字段直接 422（`details.field_errors`），没有兼容分支。服务端从该 turn 的 `dp_query_sql` 行取 draft/rewritten SQL 与 `release_id`，用**当前**快照与权限重新走 IR 安全层；turn 不存在或不属于当前用户 → 404，turn 未成功、SQL 行非 `ok` → 422（`reason=turn_not_exportable`），绝不回退到任何客户端输入。
+- 任务写入 `dp_export_task`（迁移 `202612291500` 起列名为 `guarded_sql`：turn 记录中的改写 SQL；另有 `source_sql`：turn 的 draft，供每个活动重新过安全层），状态 `pending → running → succeeded|failed`；创建时同事务写审计 `query.export.requested`，完成/失败在同一状态事务写 `query.export.completed` / `query.export.failed`（审计不走 MQ）。
+- **再守卫可见性（迁移 `202612291600`，ADR-0008）**：任务创建时用当前快照重新守卫 turn 的 draft，与 turn 的 `rewritten_sql` 归一化比较；不同则 `dp_export_task.re_guarded=true`，`policy_diff` 记录 before/after、`applied_policies` 与 token diff，**导出照常执行**。响应与轮询都返回这两个字段。
+
+**唯一执行入口与同步上限**
+
+- 导出同样只调用 `app.sqlguard.execute.execute_guarded_sql`：行过滤/脱敏在包装 CTE 内部生效，外层由安全层强制 `LIMIT`（页大小被 `MAX_LIMIT=5000` 夹紧，满足"每页 ≤50k"），并带 `OFFSET`。`tests/test_sqlguard.py::test_no_sql_execution_bypasses_the_guard` 的 AST 白名单覆盖 `app/export/**`。
+- 同步路径硬上限是**模块常量** `app/export/service.py::SYNC_EXECUTION_HARD_TIMEOUT_SECONDS = 20`，不在 `Settings`/环境变量中，不能被运维调大；注释要求它必须小于 Nginx `proxy_read_timeout`（60 s）。超时、或遇到可重试的瞬时失败，一律把整单交给 Temporal（202），**没有灰区**；权限/校验类不可重试失败直接返回错误并标记 `failed`。
+- Temporal 不可用（连接/启动工作流失败）→ 任务标 `failed`，HTTP **503**，错误码 `SMQ-SYS-001`（`DependencyUnavailableError`；该系统容量码现有默认语义是 DB 池超时，此处 message/details 明确写 `temporal_unavailable`，不新增错误码），不是 500。
+
+**工作流与活动**
+
+- Workflow：`ExportQueryWorkflow`（`app/export/workflow.py`）；活动：`plan_pages` → `fetch_page` → `write_csv_chunk` → `finalize`，另加 `mark_failed`。工作流只做控制流，不访问网络/DB/对象存储/时钟；`workflow.unsafe.imports_passed_through()` 隔离活动实现。
+- `plan_pages`：起始权限复核 → 载入 turn 记录绑定的 release 快照 → 用当前快照重新改写 `source_sql` 并比对 `sql_ir_hash` → `COUNT(*)`（包装 CTE，外层 `LIMIT 1`）→ 超过 `SMQ_EXPORT_MAX_ROWS`（默认 100 万）拒绝 → 写 `pages_total`。
+- **两处权限复核**：任务开始（`plan_pages`）和**每一页**（`fetch_page`）都调用 `load_principal_snapshot`（直接读 RBAC 表，不走 Redis 缓存），要求账号 active 且仍有 `query:export`；撤销 → `ApplicationError(non_retryable=True, type="SMQ-AUTH-006")`，工作流立即 `mark_failed`，已写分片**保留**（便于排查），不生成最终文件。
+- 分页：`WITH __smq_export_page AS (<sql>) SELECT * FROM __smq_export_page`，由安全层加 `LIMIT page_size OFFSET (n-1)*page_size`；行值统一格式化为字符串（Decimal 定点、时间为 ISO、NULL 空串），页载荷 >1.5 MB 时以 `SMQ-COMMON-422`（`reason=export_page_too_large`）失败，提示减小 `page_size`（Temporal 默认 2 MB 载荷限制）。
+- 幂等：分片对象键 `.../{export_id}.csv.parts/turn-{turn_id}/page-00001.csv`（逻辑键 `turn_id + page_no`，export id 隔离不同任务），重试覆盖同一对象；`pages_done` 只前进，`bytes` 用 `head` 差值累计；`finalize` 先 `head` 最终对象，存在则直接复用（整单重跑安全，**不支持断点续传**）。
+- CSV：分片写入不含 BOM，`finalize` 组合 `UTF-8 BOM + header + 各分片`；空结果产出仅 BOM 的合法 CSV。对象键 `{tenant_id}/yyyy-mm/{export_id}.csv`；上传后删除分片（删除失败只告警）。
+- 可重试分类：DB 连接/超时、对象存储错误 → 可重试（Temporal 最多 4 次，指数退避）；权限撤销、SQL 校验/越权、hash 变化、页过大、release 丢失 → 不可重试。
+- 下载：`ObjectStorage`（`put/get/put_file/head/presign/delete`），默认 S3/MinIO（boto3，path-style + s3v4）；凭据来自 `secret_ref`（复用数据源 `env:`/`k8s-file:` 解析器，JSON 的 `username/password` 即 access/secret key），**不落库、不进日志、不回显**。`download_url` 每次轮询重新签名，TTL 15 分钟（`SMQ_STORAGE_PRESIGN_TTL_SECONDS=900`）。
+
+**本地 Temporal / MinIO**
+
+```bash
+make export-up        # PostgreSQL + Redis + Temporal(auto-setup/UI) + MinIO
+cd backend && uv sync # temporalio==1.38.0、boto3==1.45.9 已固定
+cp ../.env.example ../.env   # 填 SMQ_STORAGE_SECRET_REF / SMQ_STORAGE_SECRET
+make export-worker    # 轮询 smq-export；namespace smart-query
+make export-down
+```
+
+- Temporal 与业务共用 PostgreSQL 实例，但数据库独立：`deploy/postgres/init-temporal.sql` 建 `temporal` / `temporal_visibility`；该脚本只在**全新** `smq_pgdata` 卷执行，已有卷需手工 `createdb`（见 compose 注释）。命名空间 `smart-query` 由一次性 `temporal-init` 创建，任务队列 `smq-export`，UI 在 `:8088`。
+- **验证记录（如实）**：`temporalio/auto-setup:1.25.2` 与 `temporalio/ui:2.31.2` 镜像可拉取并实际运行（本环境用 podman `--network host` 启动，指向本地 5433 的 `temporal` 库）；`temporalio/admin-tools:1.25.2` 标签不存在，compose 已改用 `latest` 并需在正式环境改回可复核的固定 tag。启动 `app.export.worker` 后，对一条真实 `dp_export_task`（快照指向本地 PostgreSQL 的 `demo_orders`，5 行、`page_size=2`）执行 `ExportQueryWorkflow`，结果为 `succeeded`、3 页、48 字节，对象内容为 BOM + header + 5 行，presigned URL 可生成——即 **Temporal 工作流/活动/真实数据源链路已实测通过**。
+- **MinIO 未能启动（发布阻塞项）**：本环境拉取 `minio/minio` 与 `minio/mc`（Docker Hub 及 Quay）均返回 `requested access to the resource is denied`（官方镜像需登录/已限制匿名拉取）。上述实测改用 **moto S3 兼容服务**（`python -m moto.server -p 9000`，仅验证用、不加入依赖）完成 put/head/get/presign 的真实 S3 API 路径；`deploy/docker-compose.export.yml` 中的 MinIO 服务与 `minio-init` 建桶逻辑**未在本环境验证**。放行前必须：可匿名/已授权拉取 MinIO 镜像 → `make export-up` → 用真实 MinIO 重跑同一导出并检查 `:9001` 控制台与 presigned 下载。
+- 已知限制：分页依赖 turn SQL 自身的 `ORDER BY`（跨页无一致性快照，导出期间数据变化可能出现重复/缺失）；`page_size` 上限 5000（安全层硬上限）而非规格的 50k；Temporal 2 MB 载荷限制；空结果无表头。每页的执行审计见 §8.13.2。
+
+### 8.13.1 问数 SQL 留痕（`dp_query_sql`，迁移 `202612291500`）
+
+- 每个 turn 一行（`turn_id` 唯一）。执行前先插入 `status=running` 的行（含 draft/改写 SQL、release、datasource、耗时/尝试号），因此进程在查询中途崩溃也能看到“当时打算执行什么”；终态（`ok` / `blocked` / `failed` / `clarify`）与 turn 终态在**同一事务**里写定（`finish_turn`），保证有终态的 turn 一定有审计行。
+- 字段：`draft_sql`（模型产出原文）、`rewritten_sql`（安全层输出、真正执行的那条）、`release_id`、`datasource_id`、`duration_ms`、`row_count`、`status`、`error_code`、`error_message`、`details`（clarify 的意图/候选口径/澄清问题，或 blocked 的具体 `rule` 名/命中项）、`perm_fp` 与 `role_snapshot`（**当时**的权限快照，事后审计不得用今天的权限表回推）。
+- 安全层拒绝：`status=blocked`，保存原始 draft，`details.rule` 写具体规则（如 `column_not_allowed`），**零执行**；执行失败：`status=failed` + `error_code`；clarify：SQL 列为空，`details` 记录为何不确定。
+- **陈旧引用净化**：发布快照引用的 datasource/release 可能在 turn 结束前被删除。写 `dp_query_sql` 前统一调用 `drop_unknown_refs` 校验属主，不存在则置 NULL 并把原 id 写进 `details.stale_refs`；否则外键会让终态事务整体回滚、turn 永远停在 running/pending。done 但生成器没留记录时兜底写一行（`status=ok`，`details.reason=missing_generator_record`）。所有写入点由 `tests/test_query_sql_write_guard.py` 做 AST 结构断言（防回退启发式，能力边界见 §9），新增未净化路径直接红。
+- 索引：`turn_id` 唯一 + `(tenant_id, created_at)`。保留策略未定，**M3 不做清理作业**（只在模型/迁移注释与表 COMMENT 中说明，不加定时任务）。
+- `dp_query_sql` 只存 SQL 文本，凭据仍只在 `secret_ref`；写库前后都不记录解析后的凭据或连接串。
+
+### 8.13.2 导出逐页审计（`dp_export_sql`，迁移 `202612291600`）
+
+- append-only：每次页执行（成功或失败）追加一行，重试再追加；`executed_sql` 是实际传给 adapter 的语句（含 `__smq_export_page` 包装器与 `LIMIT/OFFSET`），成功页记 `row_count`/`duration_ms`，失败页记 `error_code`/`error_message`（执行前失败时 `executed_sql=NULL`）。行上冗余 `re_guarded`/`policy_diff`，不依赖任务行是否仍存在。
+- `plan_pages` 的 `COUNT(*)` 也是一次真实查询：写一行 `page_no=0`、`details.audit_kind=count`、`executed_sql=实际 COUNT 语句`、`row_count=计数结果`（失败也留痕）；其余行 `audit_kind=page`。
+- 写入点：`app/export/activities.py::_record_page_audit`，由 `plan_pages`（count 成功/失败）与 `fetch_page`（成功、执行失败、页过大、权限/身份复核失败）调用。写前校验 `export_id`（FK RESTRICT）与 `turn_id`（FK SET NULL）是否存在，缺失写 NULL 并记 `details.stale_refs`。
+- **审计边界（有意为之，不要改）**：`dp_export_sql` 只存 SQL 文本与占位参数（PG `$n` / Doris `?`），**不存绑定值**。参数化的价值正是“能证明查了什么结构、不复制数据”：行过滤绑定的租户/用户标识或业务值不会进入审计库。需要查具体值时走业务数据库自己的审计/日志，不要给 `dp_export_sql` 增加参数值列。
+- `policy_diff` 只在详情接口 `GET /query/exports/{task_id}` 返回；创建/列表响应只给 `re_guarded`。`before_sql`/`after_sql` 各截断到 4 KiB，任一被截断时 `truncated=true`。
+- 保留期未定：与 `dp_query_sql` 一致，**M3 不运行清理任务**；表注释与 ADR-0008 写明。
+
+### 8.14 前端问答页与契约产物（M3 第四块）
+
+- **OpenAPI 入库**：`make openapi`（`backend/scripts/dump_openapi.py`）从 `app.openapi()` 导出 `docs/openapi/admin.json` 与 `query.json`，序列化固定为排序键 + 2 空格缩进，可重复执行。`tests/test_openapi_artifacts.py` 断言仓库 JSON 与当前 app 逐字节一致 —— 改路由/字段/错误信封却忘记导出时红。前端类型 **不入库**：`npm run gen:api` 用 openapi-typescript 生成到 `frontend/src/api/generated/`（已 gitignore），`typecheck`/`lint`/`build`/`test` 前自动执行。
+- **SSE 契约**：`docs/openapi/sse.json` 是事件名/顺序/终态/心跳/必填字段的唯一可读来源；`npm run gen:api` 同时生成 `SSE_EVENTS`、`SSE_EVENT_ORDER`、`SSE_TERMINAL_EVENTS`、`SSE_REQUIRED_FIELDS` 与 26 个权限码常量。
+- **`/query` 页面**：`fetch` + `ReadableStream` 手写解析（不用 EventSource，因为要 POST + `Authorization`）。逐帧校验 `seq` 从 0 递增且 `turn_id` 与首帧一致；乱序/重复/缺字段就地显示协议错误并把该轮标红、立即关流。`ping` 只刷新活跃时间，超过 3 个心跳周期（45 s）提示“可能已断线”。`done|error|clarify` 后立即停止读取；`clarify` 将选项回填下一轮输入；`sql_checked` 展示改写 SQL 与 `applied_policies`；`rows_preview` 最多渲染 200 行，NULL 灰色占位、Decimal 保持字符串；`chart_spec` 用自绘 SVG（bar/line/pie），其余回退表格。取消/卸载调用 `AbortController.abort()`，不自动重放断连轮次。
+- **RBAC**：路由守卫要求 `query:run`，历史按钮要求 `session:read:self`；权限码来自后端 `app/core/permissions.py` 的 26 个码（生成 + 单测断言，无硬编码新码）。页面挂载重新拉取 `/auth/me/permissions`，`perm_fingerprint` 变化时提示并刷新。
+- **本地跑通（fake LLM）**：
+
+```bash
+cd smart-query
+make compose-up && make migrate
+# 终端 1：控制面；终端 2：数据面，用 mock 生成器，无需模型网关
+make dev-admin
+SMQ_TURN_GENERATOR=mock make dev-query
+# 终端 3：
+cd frontend && npm run dev    # 打开 http://127.0.0.1:5173/login，用 bootstrap 管理员登录后进入“问数”
+```
+
+登录后 `/query` 会自动建会话并可用 `POST /api/v1/query/sessions/{id}/turns` 的完整事件流；也可用 `scripts/demo_query.py --question '最近7天订单量'` 逐帧核对 SSE 输出。截图未入库，按上述步骤可复现同一页面。
+
+
+### 8.15 管理面页面：数据源、语义层、发布与门禁（M3 第五块）
+
+| 路由 | 页面 | 路由守卫 | 按钮级权限 |
+| --- | --- | --- | --- |
+| `/admin/datasources` | 数据源列表/新建/编辑/删除、只读探测 | `datasource:read` | `datasource:write`（增改删）、`datasource:test`（探测） |
+| `/admin/semantic` | 语义模型列表/新建/编辑 | `semantic:read` | `semantic:write` |
+| `/admin/semantic/:modelId` | 表列表、指标列表/新建/编辑、YAML/CSV 导入、validate、关系图 | `semantic:read` | 指标写 `metric:write`；导入 `semantic:write` |
+| `/admin/releases` | 发布草稿列表、创建快照、发布并激活、回滚、当前激活查询 | `release:read` | `release:publish`、`release:rollback` |
+
+- **权限来源**：全部权限码来自 `src/api/generated/permissions.ts`（由后端 26 个码生成），`src/constants/permissions.ts` 只做命名常量；导航由 `ADMIN_NAV` 按权限过滤，路由守卫与按钮使用同一 `has(code)`，不会先渲染再 403。
+- **统一错误渲染**：`ApiErrorAlert` 展示 `code / message / trace_id / field_errors`；断网、超时、429、503 显示“重试”，`trace_id` 即使响应缺失也保留占位。`apiRequest` 默认 20 s 超时，网络/超时归一为 `SMQ-CLIENT-NETWORK`（status 0）。
+- **数据源 secret 红线**：表单只收 `secret_ref`（env:/k8s-file:），列表与编辑页只显示“已配置”+ ref，编辑留空表示保持原引用；接口返回体本身无密码字段。探测结果完整展示 `ok / latency_ms / server_version / probe{select_ok,write_rejected,tx_readonly}`。
+- **导入传输与错误分级**：multipart（单个 `file` 分片 + `dry_run`）与 JSON（`ImportRequest`：`format/content` 或 `tables/columns/metrics`）打到同一 URL。413 提示大小上限与 `max_bytes/size`，415 提示支持的 Content-Type，422 同时渲染 `details.field_errors` 与 `details.errors[]`（路径按 `tables.csv[n].field` 定位到“第 n+1 行 · 字段”）。
+- **门禁全量展示**：`GateReport` 固定渲染 gate_1…gate_5 五类汇总，并按 rule 分组列出全部 `resource_type / identifier / rule / message` 与 warnings，不只显示第一条；`SMQ-REL-003`（422）与 `SMQ-REL-004`（409）分别处理。409 冲突展示 `conflict_on{target_type,target_key,attempted,current_release_id}` 与“重新加载后再试”；后端字段名为 `release_id`（前端将其显示为 attempted）。
+- **发布快照展示**：版本号、`semantic_version/agent_version/prompt_version`、`snapshot_hash`（canonical hash，悬停看全文）。
+- **已知契约缺口（未改后端）**：`ImportRequest` 是路由内手工解析，未出现在 `docs/openapi/admin.json`，因此前端 `ImportJsonBody` 是对该私有请求体的最小镜像；`conflict_on` 使用 `release_id` 而非文档口径的 `attempted`。生成类型缺失的 `SemanticModelRead.display_name` 等字段以实际生成契约为准（模型显示 `name`，表显示 `grain`）。
+
+
+### 8.16 管理面（二）：历史问答、审计、配额与 Agent 版本（M3 第六块）
+
+| 方法 | 路径 | 权限 | 说明 |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/admin/query-history` | `session:read:self` 或 `audit:read` | 历史问答列表；键集分页，`limit ≤ 100`（默认 20） |
+| `GET` | `/api/v1/admin/query-history/{turn_id}` | 同上 | 轮次详情（SQL 对照、策略、权限快照、错误码/trace） |
+
+- **两个独立检查**：`session:read:self` 只允许本人会话，`audit:read` 允许本租户全部。没有 `audit:read` 时服务端把 `user_id` 硬性限定为调用者，传 `user_id` 参数不会扩大范围；他人 turn 详情返回 **404**（不泄露存在性）。前端隐藏过滤条件只是 UX，不是安全边界。
+- **键集分页**：`WHERE (created_at, id) < (:cursor_created_at, :cursor_id) ORDER BY created_at DESC, id DESC LIMIT n+1`；`next_cursor` 是 `(created_at, id)` 的 base64 不透明串，同一 `created_at` 下仍不跳行、不重复。非法游标返回 `422 SMQ-COMMON-422`。
+- **租户强制来自 Principal**：不接受 `tenant` 入参。
+- **只读红线**：两个接口（以及管理面前端）没有删除/修改入口；历史清理只能走整租户合规后台作业，不属于交互界面。
+- **权限快照语义**：详情返回 `role_snapshot` + `perm_fp`，并显式带 `role_snapshot_scope = "at_turn"`；页面固定标注“当时的权限（turn-time RBAC，不是当前权限）”。
+- **SQL 展示前置条件（写死）**：`dp_query_sql` 的 SQL 必须是参数化/受控改写的语句。行过滤由安全层绑定参数（PG `$n` / Doris `?`），但模型仍可能输出 `WHERE city = 'beijing'` 这类内联字符串。详情接口因此在出口处做**纵深过滤**：逐个字符串字面量替换为 `?`，无法 token 化的语句整条不返回（fail closed），并返回 `sql_redacted=true`。任何未来把“用户值拼进 SQL 文本”的改动都会在历史页暴露——这里就是数据泄露点，必须保持参数化。
+- **命中指标/表**：新轮次把 `metrics`/`tables` 写入 `dp_query_sql.details`；历史遗留行没有时，表名从 draft SQL 的 IR 解析回退，指标为空。
+- **页面**：`/admin/query-history`（列表 + 详情抽屉 + 导出；`status != ok` 的轮次禁用导出并说明原因，导出只传 `turn_id`）、`/admin/audit`（复用既有审计 API，只读）、`/admin/quota`（策略列表 + 生效值来源）、`/admin/agents`（Agent/提示词版本，`agent:publish` 才显示激活按钮，错误复用 `ApiErrorAlert`）。导出按钮另外需要 `query:export`。
+- **无新迁移**：本块复用 `dp_query_turn` / `dp_query_sql`，数据库保持单 head。
+
 ## 9. 测试
 
 ```bash
-make test
+make test          # uv run pytest -n 4 —— CI 与本地主跑法
+make test-serial   # uv run pytest —— 仅排查用
 ```
 
-- `pytest` + `pytest-asyncio` + `httpx.AsyncClient` + `asgi-lifespan`，真实走 ASGI 与 PostgreSQL/Redis；共 **299 条**。
-- `pytest -n 4`（pytest-xdist）可用：每个 worker 使用独立测试库 `smq_test_gwN` 与 Redis 逻辑 DB（从配置的 15 向下分配），互不 DROP/flush 干扰；本块连跑 3 次均为 `296 passed, 3 skipped`。
+- **CI 与本地的主跑法都是 `pytest -n 4`（`make test`）**。串行（`make test-serial`）
+  只用于定位单个失败，**串行绿不能作为测试隔离性的证据**：顺序依赖、共享状态、
+  未隔离的 fixture 只有在并行/打乱顺序时才会暴露。
+- `pytest` + `pytest-asyncio` + `httpx.AsyncClient` + `asgi-lifespan`，真实走 ASGI 与 PostgreSQL/Redis；当前全量 `-n 4` 为 **453 passed, 9 skipped**（含导出 17 条、导出逐页审计/再守卫 7 条、管理面 query-history 6 条、SQL 留痕 13 条、写入点结构守卫 5 条、`/healthz.outbox` 4 条、OpenAPI 漂移 4 条、SSE 契约 13 条、迁移回放 6 条）。9 个 skip 为 6 条真实 MQ spike（未加 `--run-mq`）+ 3 条 LiteLLM live smoke；**未安装可选 `mq` extra 时**（`make ci` 的 `uv sync --locked` 就是这种情况）整个 `test_mq_spike` 模块只记 1 个 skip，表现为 **453 passed, 4 skipped**，`passed` 数不变。
+- `pytest -n 4`（pytest-xdist）：每个 worker 使用独立测试库 `smq_test_gwN` 与 Redis 逻辑 DB（xdist 下固定为 1..N），互不 DROP/flush 干扰。
 - 会话开始时 DROP/CREATE 独立测试库 `smq_test`，执行 `alembic upgrade head`，并 flush Redis DB 15 —— 可重复运行。`tests/test_migration_0004.py` 另建临时库，在 0003 上灌入旧权限/角色/用户数据后升级到 head，断言旧授权直接映射为新码、无重复 link、孤立码被删。
+- **并行 worktree 必须换独立测试库**：默认测试库 `smq_test`（以及 xdist 的 `smq_test_gwN`）是**整机共享**的；两个 worktree 同时跑 pytest 时，会话开始的 `DROP DATABASE ... WITH (FORCE)` 会互相打断（表现为迁移版本错乱、表突然消失）。并行工作区请各自指定独立库名，例如
+  `SMQ_TEST_DATABASE_URL=postgresql+asyncpg://smq:smq@localhost:5433/smq_test_m3 make test`。
+  同理 Redis 逻辑 DB 在 xdist 下固定占用 1..N，多个 worktree 同时跑会互相 `flushdb`，需要各自的 Redis 实例或端口。
 - 验证环境：Podman（`postgres:16-alpine`、`redis:7`），与 compose 文件、`.env.example` 的端口/账号一致。
 - 覆盖（共 299 条）：
   - 登录成功（字段集合/1800 秒/用户与租户）、密码错误、未知租户、显式/默认 tenant_code；
@@ -729,25 +881,79 @@ make test
   - `202612291100` 迁移：`0009` 上无 `clarification`/索引，升级后存在；降级删除后再次升级，`alembic check` 通过。
   - AgentScope 编排（53 条，含 3 条默认跳过的 live smoke）：30 条中文 golden question 以假模型替换 SQL 文本，真实走快照/工具/提示词/IR 校验/`execute_guarded_sql`，按 AST 断言表、聚合、时间过滤与维度，并断言事件序；6 条未登记指标/字段走 `clarify` 且零模型调用；自纠 1→2 次成功、3 次非法 SQL `SMQ-DP-003` 且零执行、执行错误重试后成功/耗尽 `SMQ-DP-005`、调用预算 `SMQ-DP-004`、慢模型超时 `SMQ-DP-004`；提示词缺失零调用、模板来自快照而非内联；工具过滤隐藏表/列/指标、模型请求隐藏列在执行层 `SMQ-DP-006`；`usage` 按角色写入 `dp_query_turn`；源码扫描无厂商 SDK 导入/具体模型 id。`@pytest.mark.llm` 3 条真实网关 smoke 默认跳过（`SMQ_RUN_LLM_TESTS=1` + `SMQ_LITELLM_API_BASE/API_KEY`）。
   - `202612291200` 迁移：空库/`202612291100` 上 `usage` 列升级、降级删除、再次升级，`alembic check` 通过。
+  - `202612291300` 迁移：空库升级建 `cp_outbox`（JSONB/状态/唯一 event_id/索引）、降级删除、再次升级，`alembic check` 通过。
+  - `202612291400` 迁移：空库升级建 `dp_export_task`（状态/格式 CHECK、外键、租户+创建时间索引）、`downgrade base` 后再次升级，`alembic check` 通过。
+  - CSV 导出（17 条）：3 页导出 BOM/表头/5 行、同页重试不重复计数、整单重跑复用最终对象；每页 `LIMIT/OFFSET` 由安全层产生；起始无 `query:export` 直接失败且零分片；第 3 页前撤销权限 → 1–2 页分片保留、第 3 页不写、`failed` 且错误信息无凭据；`monkeypatch` 在第 3 页翻转权限判定（断言每页各一次 RBAC 查询）；20 s 上限是模块常量且 `Settings` 无对应字段、超时转工作流而非抛错；presign TTL/重复签名；同步完成 202 + 进度接口每次重签且他人任务 404/无权限 403、Temporal 不可用 503 `SMQ-SYS-001`；新契约：只传 `turn_id` 成功、携带 `sql_text`/`sql_ir_hash` → 422 `field_errors`、他人 turn 404、`blocked` turn 422 且零执行、执行 SQL 来自 turn 记录（任务行 `guarded_sql`/`source_sql` 与 turn 行一致）、导出前撤销权限 → 失败且零执行。
+  - SQL 留痕（13 条）：成功 turn 落 `status=ok` 且 `rewritten_sql` 等于 `sql_checked`、`row_count`/`duration_ms`/release/perm_fp/role 快照齐全；执行器执行瞬间库内已是 `running` 行（证明先落库再执行）；恶意 SQL → `blocked` + `details.rule` 且适配器零调用；执行失败 → `failed` + `SMQ-DP-005`；clarify → `clarify` 且 SQL 列为空、`details` 含意图/澄清问题/字段；`DROP TABLE` 原文入库但零执行；blocked/ok/failed 终态在数据源与 release 已被删除时不再触发外键回滚，引用置 NULL 并在 `details.stale_refs` 留证；ok/failed 路径 `finish` 合并而非重建 details，`prepare` 阶段记下的 stale 注解会保留；`upsert_sql_record` 更新时同样合并 details（旧键不丢、同键新值覆盖，见 §16.1）；done 但无生成器记录时兜底写 `status=ok` + `missing_generator_record`。
+  - SQL 写入点结构守卫（5 条）：AST 扫描 `app/`，所有 `upsert_sql_record` 调用点必须先调用 `drop_unknown_refs`（含 import 别名解析），且 `dp_query_sql` 只能由该 helper 构造/更新；另扫描 `text()` 里出现 `dp_query_sql` 的 INSERT/UPDATE/DELETE 原生写入并直接判红。**能力边界（防回退启发式，不是结构保证）**：它只证明“同一函数内更早行号存在净化调用”，无法识别 `if False` 死分支、对另一个 record 净化、`getattr`/局部函数别名间接调用、非 `text()` 包裹的原生 SQL（如 `conn.execute("INSERT ...")`）、`QuerySql.__table__`/`bulk_insert_mappings` 等写法；当前生产代码没有这些用法，新增终态写入路径仍需人工评审。
+  - `202612291500` 迁移：空库 `upgrade head` 单一 head、`dp_query_sql` 新列/唯一 `turn_id`、`dp_export_task` 改为 `guarded_sql|source_sql`、降级回 `202612291400` 恢复旧列名后再次升级，`alembic check` 通过。
+  - `202612291600` 迁移：`dp_export_sql` 列/外键/COMMENT 与 `dp_export_task.re_guarded|policy_diff`；降级回 `202612291500` 删表删列、再升级，`alembic check` 通过，单 head。
+  - `/healthz.outbox`（4 条）：3 条 2 分钟前 + 2 条新 pending → `pending_total/+5`、`pending_stuck_over_2m/+3`；超过 100 条旧 pending → `degraded=true` 但 HTTP 200 且其它字段正常；admin/query 两个服务都有该片段；查询失败只把 outbox 片段变成 `{error}`，不影响 `checks.database`。
+  - M3 outbox/审计：发布在同一事务写 activation + `cp_outbox` + `dp_audit_query_log`；agent publish 写入 `event_type=cp.agent.activated` 的 `cp_outbox` 行，relay（假 sender，无 broker）能取到同一 event id/type/payload 并置 `sent`；语义 CRUD 写 `cp.semantic.changed`；relay 仅在 sender 成功后标 `sent`、失败保持 pending/attempts 增长、达上限标 failed、已 sent 不重发；Tier B 3 次重试后丢弃并计数；审计与 outbox 随业务事务回滚；backlog 解析 mqadmin offset 差值；`/healthz` 设置与 engine 池不一致时 `mismatch=true` 且仍 200。
+  - M3 看门狗/canary：连续 receive 错误与 canary 静默分别打 `receive_error`/`silent` 标签并各自重建；canary 超时触发静默重建且重建后不连环重建；canary 到达或发送端失联均不误判；消费者在 dedupe 与业务 handler 之前丢弃 canary（不占去重键、不 ack 失败重投）；心跳按 topic 各发一条、单 topic 发送失败不影响其余 topic。
   - 结果格式化与图表（13 条）：250 行结果截断为 200 行且 `row_count=250`/`truncated=true`、执行器截断标记、Decimal 保留标度字符串（`"123.4500"`/`"100"`）、naive 时间补 UTC、带偏移时间保留偏移、NULL 保持 `null`；单维度+单度量 `bar`、时间维度 `line`、双维度 `table`、占比且 ≤8 类 `pie`、>8 类不用 `pie`；LLM 建议在 `table` 规则下被采纳、非法建议回退 `table` 且 `reason` 含拒绝原因、非 `table` 规则忽略建议。
   - 容量与闸门（3 条）：池设为 1 并占满后请求 `503 SMQ-SYS-001`（`retryable`）；同一 model 两个并发导入一个成功、一个 `409 SMQ-SEM-002`（带 `model_id`）；占满唯一全局槽后另一 model 导入 `429 SMQ-SYS-002`。`/healthz.database_pool` 断言大小/借出/等待/利用率字段与 `capacity = size + max_overflow`。
+  - 契约产物（4 条）：`docs/openapi/{admin,query}.json` 与当前 app 逐字节一致、导出可重复；`docs/openapi/sse.json` 的事件顺序/终态/心跳/envelope 与 `app/core/contracts.py` 一致，各事件必填字段覆盖 payload 构造器的必需键，且 schema 注册表与常量同名同序。
+  - 前端（`npm test`，45 条）：权限码生成物与后端 26 个码完全一致且 UI 不引用未知码；SSE 生成常量与 `sse.json` 一致、事件名不在源码内联；SSE 解析跨分片/CRLF/尾帧；bar/line/pie 的 0 行、单点、极值（1 vs 1e6，含负数）、40+ 字符标签截断边界；管理面四个新页面的路由守卫/按钮权限/降级渲染 smoke。
 - 依赖 compose 中的 PostgreSQL（5433）与 Redis（6380）；默认使用测试库 `smq_test` 与 Redis DB 15，可用 `SMQ_TEST_DATABASE_URL` / `SMQ_TEST_REDIS_URL` 覆盖（会话开始会 DROP/CREATE 测试库，切勿指向真实库）。
 
-## 10. 依赖版本
+## 10. 事件总线（RocketMQ 5.x，M3 第一块）
 
-- 后端直接依赖已在 `pyproject.toml` 中**精确固定**（`==`）到本轮验证通过的版本（fastapi 0.169.1、sqlalchemy 2.0.59、alembic 1.20.1、pydantic 2.14.4、redis 6.4.0、pyjwt 2.15.1、aiomysql 0.3.2、PyYAML 6.0.5、python-multipart 0.0.20、pglast 8.9、sqlglot 30.41.0、agentscope 2.0.13、litellm 1.115.1 等）；压测依赖 `locust==2.43.1` 仅在 `dev` 组，不进入运行时镜像。
-- `backend/uv.lock` **不入库**：仓库所在网络的 git 代理限制单次上传约 100KB，`uv.lock`（约 364KB）推送被拒（`OversizedFiles`）。本地/CI 需要时用 `uv lock` 自行生成。
-- **CI 方案（M1 落地流水线时启用）**：CI 中先执行 `uv lock` 生成锁文件，缓存 key 使用 `pyproject.toml` 的哈希；安装阶段使用 `uv sync --locked`，随后运行 `uv lock --check` 校验锁文件与 `pyproject.toml` 一致。锁文件只在 CI/本地生成，不提交到仓库，避免与 `pyproject.toml` 双写漂移。
-- 前端 `frontend/package-lock.json` 已入库，`npm ci` 可复现安装。
-
-## 11. lint / 类型检查
+采用 **RocketMQ 5.3.2 + 官方 gRPC Python 客户端**（`rocketmq-python-client` 5.1.2，按 commit 安装，不在 PyPI），实测与选型见 [`docs/mq-spike.md`](docs/mq-spike.md) 与 [ADR-0005](docs/adr/ADR-0005-rocketmq-client.md)。M3 已接入 **Tier A outbox + relay、Tier B 直发、pull 消费者看门狗**；业务事件处理器（`query.completed` 等）在后续块接。
 
 ```bash
-make lint        # ruff check + ruff format --check + eslint + prettier
-make typecheck   # mypy(strict, app/tests/alembic env) + vue-tsc --noEmit
+make mq-up        # PostgreSQL + Redis + namesrv/broker/proxy（gRPC localhost:8081）
+cd backend && uv sync --extra mq
+python -m app.outbox.relay            # Tier A relay（独立进程；--once 只跑一批）
+make mq-test      # pytest tests/test_mq_spike.py --run-mq（默认无 MQ 时 skip）
+make mq-down
 ```
 
-## 12. 契约确认点 / 已知限制
+- 主题由 compose 的一次性 `mqinit` 在 proxy 启动前创建；proxy 对未建主题会缓存 40402。
+- **Tier A 同事务 outbox**：`cp.release.activated` / `cp.semantic.changed` 在状态变更的同一事务写入 `cp_outbox`（`event_id` 唯一），提交成功即不会丢事件；`app.outbox.relay` 轮询 pending → 发送 → 仅 broker ack 后标 `sent`，失败 `attempts+1` + 指数退避，达上限标 `failed` 并计数告警（不静默删除）。relay 用 `FOR UPDATE SKIP LOCKED`，可多副本；已 `sent` 的行不会重发。数据面另有 30 s `release_version` 轮询作为兜底（后续块接）。
+- **Tier B 直发**：`query.completed` / `query.slow` 走 `DirectEventPublisher`，进程内 3 次指数退避后丢弃，WARN + `mq_send_dropped_total{event_type}`。
+- **消费用 pull（`SimpleConsumer`）+ 看门狗**：proxy 重启后 push/pull 实例都不能自愈，但 pull 重建便宜且可从 offset 续消费（实测约 2 s 恢复），broker 重启对 pull 透明。停滞按原因分开：`stall_receive_error`（连续 3 次 receive 失败，查网络/代理）与 `stall_silent`（超 3 分钟未收到 canary，或空闲 ≥300 s 且 backlog ≥1，查订阅/路由），指标 `mq_consumer_stalled_total{reason}` / `mq_consumer_rebuild_total{reason}` 与 ERROR 日志分开；连续 3 次重建失败退出容器。**canary 心跳**（`app/mq/canary.py`）每 60 s 往消费 topic 发一条 `event_type=canary`，消费者在 dedupe/业务处理前直接 ack 丢弃（不占去重键、不写审计），是无需 broker admin 的静默停滞主探针。`/healthz.mq_consumer` 暴露 `status=ok|stalled|fatal`、`stall_reason`、canary 快照（disabled 表示未配置消费者），`/healthz.mq_metrics` 暴露 `mq_send_dropped_total`/`mq_outbox_*`/重建计数。设置 `SMQ_MQ_CONSUMER_TOPIC` 启用；`SMQ_MQ_BACKLOG_COMMAND` 为可选补充探针（mqadmin offset 差值，gRPC `QueryOffset`/`GetOffset` 在 5.3.2 proxy 上未实现，见 `docs/mq-spike.md` §5.3）。
+- **重试与 DLQ**：消费组显式 `retryMaxTimes=3`（最多 4 次投递，约 20 s/跳），超限进 `%DLQ%<group>` 并告警；DLQ 保留约 7 天（`fileReservedTime=168`），到期前日巡检输出条数/event_type 汇总；重放仅限人工、先 dry-run，统一走 `mqadmin` 只读盘点 + 人工重投（二次确认，绝不自动），M3 不自造 CLI。
+
+### 10.1 审计与事件红线（M3）
+
+- **审计绝不走 MQ**：`dp_audit_query_log`（006 越权、导出、发布/激活等）必须在业务事务内**同步**写库，使用 `app.services.audit.record_audit()` 只 `session.add`，由调用方与业务变更一起提交。禁止把审计包装成 MQ 事件或后台任务：MQ 是 at-least-once，可能丢/延迟/重放，审计要求“业务成功则记录必然存在”。
+- 发布/激活在同一事务内写 activation、`cp_outbox` 与审计行；任一步失败则三者一起回滚（`tests/test_outbox.py` 覆盖）。
+- 006 拒绝路径没有业务事务可依附，仍用独立会话同步写库并 `commit`；写失败只记日志，不改变查询终态（这是唯一的“审计失败不影响业务”例外）。
+
+## 11. 依赖版本
+
+- 后端直接依赖已在 `pyproject.toml` 中**精确固定**（`==`）到本轮验证通过的版本（fastapi 0.169.1、sqlalchemy 2.0.59、alembic 1.20.1、pydantic 2.14.4、redis 6.4.0、pyjwt 2.15.1、aiomysql 0.3.2、PyYAML 6.0.5、python-multipart 0.0.20、pglast 8.9、sqlglot 30.41.0、agentscope 2.0.13、litellm 1.115.1、temporalio 1.38.0、boto3 1.45.9 等）；压测依赖 `locust==2.43.1` 仅在 `dev` 组，不进入运行时镜像。
+- `backend/uv.lock` **不入库**：仓库所在网络的 git 代理限制单次上传约 100KB，`uv.lock`（约 364KB）推送被拒（`OversizedFiles`）。本地/CI 需要时用 `uv lock` 自行生成。
+- **CI 已落地**：`make ci` 是唯一实现，`.github/workflows/ci.yml` 的四个 job（ruff+mypy / 前端 lint+typecheck+test+build / `pytest -n 4` / 契约漂移）各自只调用对应的 `make ci-*` 子目标，不再重写命令。CI 先执行 `uv lock` 生成锁文件，再 `uv sync --locked` 安装，最后 `uv lock --check` 校验；锁文件仍不入库（同上一条代理限制）。**CI 已首次运行并通过**（run 52663947650，四个 job 全绿），本地 `make ci` 亦通过，记录见 [`docs/ci-first-run.md`](docs/ci-first-run.md)。
+- 前端 `frontend/package-lock.json` 已入库，`npm ci` 可复现安装。
+- **npm 两套源（必须知道）**：lock 里的 `resolved` 指向内网镜像
+  `https://mirrors.tools.huawei.com/npm/`（334 条）。GitHub 托管 runner 解析不到该域名，
+  所以 CI 在 runner 工作区把 URL 临时重写为 `https://registry.npmjs.org/`，并用
+  `scripts/ci-lock-integrity.mjs` 逐包比对重写前后的 integrity（不一致即失败并列出差异包），
+  安装后从 git 还原 lock 并断言干净。因此：
+  - **CI 验证的是“公网源安装”；内网源安装在 CI 没有覆盖。**
+  - 首次在内网构建机/部署环境安装前，必须人工执行一次
+    `cd frontend && npm ci --no-audit --no-fund`（使用 lock 里的内网镜像）。
+  - 失败时按顺序回退：① `npm cache clean --force` 后重试 `npm ci`；② 确认镜像域名可达、
+    lock 未被改动（`git status --porcelain frontend/package-lock.json` 应为空）；
+    ③ 仍失败则**不要**改 lock 绕过，记录 npm debug log
+    （`~/.npm/_logs/*-debug-0.log`）并联系运维处理镜像，或临时用可访问的公网源
+    `npm install --no-audit --no-fund` 完成构建并在变更记录中写明（产物不可作为发布基准）。
+  - 中期收口见 `docs/adr/ADR-0009-...`“中期收口”一节：镜像白名单或 vendor，二者都不做则
+    两套源会一直存在。
+
+## 12. lint / 类型检查
+
+```bash
+make lint        # ruff check + ruff format --check + eslint + prettier（前端先生成契约常量）
+make typecheck   # mypy(strict, app/tests/alembic env) + vue-tsc --noEmit
+make openapi     # 重新导出 docs/openapi/{admin,query}.json（契约漂移测试会校验）
+make gen-api     # docs/openapi/*.json + permissions.py → 前端类型/常量（generated/ 不入库）
+cd frontend && npm test   # Vitest：图表边界态、权限码、SSE 生成物与解析
+```
+
+## 13. 契约确认点 / 已知限制
 
 **ADR 规则**：凡偏离外部契约、修改数据模型（新增/修改 Alembic 迁移）或引入新组件/依赖/基础设施，必须先在 `docs/adr/` 新增 ADR（背景/决策/后果/何时重评），再实现；编号从 ADR-0001 连续递增，索引见 [`docs/adr/README.md`](docs/adr/README.md)。已记录四项 M2 决策：确定性 intent/plan/format、工具确定性调用与次数硬限、越权 SQL 使用 `SMQ-DP-006`、语义导入并发闸门。
 
@@ -777,12 +983,194 @@ make typecheck   # mypy(strict, app/tests/alembic env) + vue-tsc --noEmit
 - 审计本块只提供只读查询；管理面不写审计，查询审计写入随数据面 SQL 执行落地。
 - Doris 仅 mock 验证，目标版本 2.1；M3 部署前必须完成 §7.3 的五项真实实例 smoke，通过前 `verification_status` 保持 `unverified`。
 - 用户禁用 / 角色变更目前没有管理接口（M1），失效依赖调用 `invalidate_permissions()`；access token 30 分钟内仍可能命中缓存，显式失效后立即生效。
-- LiteLLM / AgentScope 已接入且业务代码禁止任何厂商 SDK；Temporal / RocketMQ 尚未接入。`app/` 中不出现具体模型 id，角色别名到模型组的映射只在 `deploy/litellm-config.yaml`。
+- LiteLLM / AgentScope 已接入且业务代码禁止任何厂商 SDK；RocketMQ 5.x gRPC 客户端已完成 spike 与最小封装（`app/mq/`）但**未接入**主链路；Temporal 1.38.0 已接入导出工作流（本地实测通过），MinIO 镜像拉取受限见 §8.13。`app/` 中不出现具体模型 id，角色别名到模型组的映射只在 `deploy/litellm-config.yaml`。
 - **迁移编号冲突（M1 变基后已解决）**：M1 分支的 `0009_agent_active_unique` 保留 `0009`；原分支的 `0009_query_turn_clarification` 已重编号为 `202612291100_query_turn_clarification`（文件前缀与 revision 同为日期串），`down_revision` 指向 M1 的 `0009`；`202612291200_query_turn_usage` 的 `down_revision` 指向 `202612291100`。合并后迁移链为 `0008 → 0009 → 202612291100 → 202612291200`，`alembic heads` 只有一个 head（`202612291200`）。两个 M2 迁移的顺序按语义先后排列：先补 `clarification` 列与查询索引，再补按角色汇总的 `usage`。
 
-## 13. 里程碑
+## 14. 里程碑
 
 - **M0**：骨架、双服务、七版迁移、JWT + RBAC + 权限指纹、refresh 轮换吊销、测试、compose、前端空壳。
 - **M1**：数据源注册 CRUD + PG/Doris 适配器 + 只读探活（第一块）；语义层 / 指标 CRUD + YAML/CSV 导入 + validate + graph（第二块）；发布快照/门禁/激活/回滚、配额策略与生效值、审计查询、Agent/提示词版本（第三块，本次）；角色/用户管理留待后续。
 - **M2**：SQL 安全层（统一 IR、PG/Doris 解析回写、校验与行过滤/脱敏）、数据面会话/SSE 骨架（事件序、终态、心跳、断连取消、配额预检）、AgentScope + LiteLLM 问数编排（固定五工具、自纠、预算、按角色 usage），以及结果格式化（200 行预览、Decimal/时间/NULL 精度）、规则优先图表与可选 LLM 建议、Demo 脚本和 Locust 压测基线（`docs/perf-m2.md`）；Temporal / RocketMQ 编排与正式配额计量在后续块。
-- **M3**：SQL 执行、配额计量与审计闭环。
+- **M3**：SQL 执行、配额计量与审计闭环，全部七块已交付：
+  - **第一块（事件总线）**：`/healthz` 池指标以 engine 为准（不一致标 `mismatch`）、`cp_outbox` 同事务 Tier A 事件与独立 relay、Tier B 直发、pull 消费者看门狗与 `/healthz.mq_consumer`、canary 心跳、审计同事务红线。
+  - **第二块（SQL 执行与导出骨架）**：唯一执行入口 `execute_guarded_sql`（SELECT 白名单/强制 LIMIT/只读事务/语句超时）、`/healthz.outbox` 积压指标与 `degraded`、Temporal `ExportQueryWorkflow`（两处权限复核、分页幂等、CSV+BOM、S3 预签名）、`dp_export_task` 与 20 s 同步硬上限。
+  - **第三块（业务事件与配额）**：`query.completed/failed/slow` 业务事件、按角色 usage 汇总与配额计量预检落地。
+  - **第四块（前端问答页与契约）**：问答页、SSE 状态机、契约产物（OpenAPI + SSE）与生成类型。
+  - **第五块（管理面一）**：数据源、语义层、发布与门禁页面。
+  - **第六块（管理面二）**：只读历史问答、审计、配额与 Agent 版本页面。
+  - **第七块（交付骨架）**：一镜像四角色的多阶段镜像、Nginx（SSE/5 MiB/路由）、全栈 compose 与 K8s 清单（liveness/readiness、资源、`envFrom`、占位 Secret）、最小 CI（`make ci` + 四 job）、验收清单 [`docs/m3-acceptance.md`](docs/m3-acceptance.md) 与上线前检查单 [`docs/pre-launch-checklist.md`](docs/pre-launch-checklist.md)。仍有两个 release blocker（真实 MinIO 镜像拉取受限、Doris 实例未提供），状态以验收清单为准。
+
+## 15. M3 验收与发布阻塞项
+
+M3 验收共五项（`dp_query_sql` 四态与导出 `turn_id`、真实 RocketMQ、真实 MinIO 预签名、
+Doris 五项 smoke、Temporal/MinIO/Nginx 真实拓扑），逐项验证方式、证据文件与“已知缺口”见
+[`docs/m3-acceptance.md`](docs/m3-acceptance.md)。其中两项仍是 release blocker：
+**MinIO 对象存储**与 **Doris 真实实例**。状态以现场记录为准，不接受“应该可以”：
+
+| 验收项 | 当前状态 | 证据 / 下一步 |
+| --- | --- | --- |
+| **`dp_query_sql` 四态 + 导出 `turn_id`** | **已验证（2026-12-29）** | 真实 PG16/Redis、隔离库、只测不改；`35 passed`（三个证据文件），全量 `453 passed / 9 skipped`。见 [`docs/m3-acceptance.md`](docs/m3-acceptance.md) 第 1 项。 |
+| **真实 RocketMQ 主链路** | **已验证（2026-12-29，可放行）** | 生产 activation→`cp_outbox` 同事务、relay→真实 broker、消费→Redis 去重与 `release_sync`、同 `event_id` 幂等、broker 停机 30–60s 时 30s 轮询兜底（实测 17.4s）、canary 恢复（51.8s）、`outbox.pending_stuck_over_2m` 2 分钟后 0→3、Tier B 断链不阻塞 SSE。逐条命令、输出与耗时见 [`docs/verification-m3-brokers.md`](docs/verification-m3-brokers.md)；`/healthz` 完整快照见 [`docs/verification-m3-brokers/healthz-query-svc.json`](docs/verification-m3-brokers/healthz-query-svc.json)。现场发现并修复了 Python 3.12 下后台线程竞争首次 import 的 `_DeadlockError`（统一启动预热 `app/core/preload.py` + [ADR-0007](docs/adr/ADR-0007-background-thread-import-preload.md) + 回归测试）。未单独验证项（agent activate、Doris）在文档 §10 列明。 |
+| **MinIO 真实实例导出 + 预签名 15 分钟** | **仍未验证（阻塞）** | 本环境无法拉取 `minio/minio` / `minio/mc`（Docker Hub 与 Quay 均 `access denied`）；自动化用 `FakeStorage`，交付中曾用 moto 手工跑通，但无仓库内证据。放行前必须：可拉取镜像 → 起 MinIO → 导出并手动打开预签名链接、验证 15 分钟后 403，详见 [`docs/m3-acceptance.md`](docs/m3-acceptance.md) 第 3 项与 §8.13。 |
+| **Doris 五项真实 smoke** | **仍未验证（阻塞）** | 无 Doris 实例，现有仅 aiomysql mock。需 owner 提供 Doris 2.1 只读账号后逐项执行，见 [`docs/m3-acceptance.md`](docs/m3-acceptance.md) 第 4 项。 |
+| **Temporal/MinIO/Nginx 真实拓扑导出** | **未验证** | 仅 ASGI + FakeStorage；真实拓扑依赖 MinIO 镜像，见 [`docs/m3-acceptance.md`](docs/m3-acceptance.md) 第 5 项。 |
+
+可复用的连续主链路验证脚本：[`scripts/verify-mq-mainlink.sh`](scripts/verify-mq-mainlink.sh)（不要求 CI 运行）。
+
+
+## 16. 代码规约
+
+### 16.1 审计与详情类 JSON 一律合并写入（项目规约）
+
+**审计与详情类 JSON 字段一律合并写入，禁止整体重建。** 适用于 `details` / `detail` / `trace` / 事件 payload 等会被多次写入的 JSON 列：更新已有行时不得写 `details=details or {}`、`row.details = new_dict` 这类整体替换，必须用 `{**old, **new}` 或按字段合并，同键以较新的值为准。原因：`prepare` 阶段写入的 `stale_refs`、`attempt` 等注解会被终态写入静默覆盖；今天丢的是注解，明天丢的可能是审计证据。`dp_query_sql` 已按此实现：`upsert_sql_record` 在更新时合并 `details`，`SqlTurnRecorder.finish` 以 `prepare` 的 details 为基底合并。
+
+### 16.2 终态写入与引用净化（项目规约）
+
+- 写 `dp_query_sql` 前必须调用 `drop_unknown_refs`；只允许 `upsert_sql_record` 作为唯一底层写入 helper，禁止用原生 SQL 或 `QuerySql.__table__` 直写。
+- `tests/test_query_sql_write_guard.py` 是**防回退启发式，不是结构保证**：它检查“同一函数内、更早行号存在净化调用”，模块级 `import ... as` 别名会被解析；`if False` 死分支、对另一个 record 净化、`getattr`/局部函数等运行时间接别名、非 `text()` 包裹的原生 SQL（如 `conn.execute("INSERT ...")`）、`QuerySql.__table__` / bulk 写入**均不在覆盖范围**。**新增终态写入路径必须人工确认。**
+
+### 16.3 导出审计（项目规约）
+
+- 导出**永远**把 `dp_query_sql.draft_sql` 交给当前安全层重新守卫（当前发布快照 + 当前 RBAC），不直接回放 `rewritten_sql`；守卫结果与轮次审计语句不同时只记 `re_guarded=true` + `policy_diff`，**不得因此拒绝导出**。
+- `dp_export_sql` 是 append-only：每执行一页（成功或失败）追加一行，重试再追加，禁止 UPDATE/DELETE 审计行；`executed_sql` 必须是实际传给 adapter 的语句（含分页包装器与 `LIMIT/OFFSET`），不是轮次记录里的 SQL。
+- 写 `dp_export_sql` 前先校验 `export_id` / `turn_id` 是否存在，不存在写 NULL 并记入 `details.stale_refs`；不要把清理/级联删除变成外键报错。M3 不运行该表的清理任务（保留策略未定）。
+- **审计只存 SQL 文本与占位参数，不存绑定值**（有意为之，不要改设计）：这样能证明“查了什么结构”而不复制租户/用户标识或业务数据；要查具体值请走业务库自己的审计。`COUNT(*)` 也按真实查询记一行（`page_no=0`、`audit_kind=count`）。
+
+## 17. 部署
+
+本节是 M3 交付骨架的说明。**compose 是本地开发权威，K8s 是部署权威**；两套使用同一组
+镜像名、端口和环境变量名，差异只允许出现在注释性/编排性内容（见 §17.6）。验收状态见
+[`docs/m3-acceptance.md`](docs/m3-acceptance.md)，上线操作见
+[`docs/pre-launch-checklist.md`](docs/pre-launch-checklist.md)。
+
+### 17.1 一个后端镜像，四种角色
+
+`deploy/docker/backend.Dockerfile` 多阶段构建（builder `uv sync --frozen --no-dev` →
+runtime 仅拷贝 `.venv` 与代码），**非 root（uid 10001）**，只带运行期依赖。
+角色不在镜像里区分，由启动命令决定：
+
+| 角色 | 命令 | 进程 |
+| --- | --- | --- |
+| admin-svc | `uvicorn app.admin.main:app --host 0.0.0.0 --port 8001` | 控制面 HTTP |
+| query-svc | `uvicorn app.query.main:app --host 0.0.0.0 --port 8002` | 数据面 HTTP + SSE + consumer |
+| export-worker | `python -m app.export.worker` | Temporal worker |
+| outbox-relay | `python -m app.outbox.relay` | `cp_outbox` → RocketMQ |
+
+前端 `deploy/docker/frontend.Dockerfile`：Node 22 构建（`npm ci && npm run build`，含
+`vue-tsc` 与契约生成）→ `nginx:1.27-alpine` 静态托管，**不再跑 Vite dev server**。
+镜像内已带 `deploy/nginx/{nginx.conf,conf.d/*}`。
+
+镜像名与标签统一：`smq/backend:${VERSION}`、`smq/frontend:${VERSION}`。
+compose 与 K8s 使用同一个 `VERSION`；仓库示例为 `1.0.0`。
+
+构建（上下文是 `smart-query/` 根目录）：
+
+```bash
+cd backend && uv lock            # uv.lock 不入库，构建前必须存在
+cd ..
+VERSION=1.0.0 docker build -f deploy/docker/backend.Dockerfile  -t smq/backend:1.0.0  .
+VERSION=1.0.0 docker build -f deploy/docker/frontend.Dockerfile -t smq/frontend:1.0.0 .
+```
+
+> 后端镜像的 `HEALTHCHECK` 调用 `/app/healthcheck.py`（打 `/healthz`）；worker/relay 没有
+> HTTP 端口，compose 用 `pgrep` 覆盖，K8s 用 exec 探针。
+
+### 17.2 端口
+
+| 组件 | 容器内 | compose 宿主 | K8s |
+| --- | --- | --- | --- |
+| admin-svc | 8001 | 8001 | Service 8001（ClusterIP） |
+| query-svc | 8002 | 8002 | Service 8002（ClusterIP） |
+| frontend/Nginx | 8080 | 8080 | Service 8080 + Ingress |
+| PostgreSQL 16 | 5432 | 5433 | 由平台提供（`smq-postgres.smq.svc:5432`） |
+| Redis 7 | 6379 | 6380 | `smq-redis.smq.svc:6379` |
+| Temporal | 7233 / UI 8088 | 7233 / 8088 | `smq-temporal.smq.svc:7233` |
+| RocketMQ proxy (gRPC) | 8081 | 8081 | `smq-rocketmq-proxy.smq.svc:8081` |
+| RocketMQ namesrv | 9876 | 9876 | `smq-rocketmq-namesrv.smq.svc:9876` |
+| MinIO | 9000 / 9001 | 9000 / 9001 | `smq-minio.smq.svc:9000` |
+| LiteLLM | 4000 | 4000 | `smq-litellm.smq.svc:4000` |
+
+### 17.3 环境变量清单
+
+全部后端变量 `SMQ_` 前缀，完整样例在 [`.env.example`](.env.example)；K8s 的非敏感部分在
+`deploy/k8s/configmap.yaml`，敏感部分在 `deploy/k8s/secret.example.yaml`（仅占位符）。
+按组：
+
+| 组 | 变量 |
+| --- | --- |
+| 运行时 | `SMQ_ENVIRONMENT` `SMQ_DEBUG` `SMQ_LOG_LEVEL` `SMQ_LOG_JSON` |
+| 数据库/池 | `SMQ_DATABASE_URL`(Secret) `SMQ_ADMIN_DB_POOL_SIZE` `SMQ_ADMIN_DB_MAX_OVERFLOW` `SMQ_QUERY_DB_POOL_SIZE` `SMQ_QUERY_DB_MAX_OVERFLOW` `SMQ_DB_POOL_TIMEOUT_SECONDS` `SMQ_DB_HEALTH_TIMEOUT_SECONDS` |
+| Redis/RBAC | `SMQ_REDIS_URL`(Secret) `SMQ_RBAC_FINGERPRINT_MODE` `SMQ_REDIS_PERM_TTL_SECONDS` `SMQ_REDIS_KEY_PREFIX` |
+| 鉴权 | `SMQ_JWT_SECRET`(Secret) `SMQ_ACCESS_TOKEN_TTL_MINUTES` `SMQ_REFRESH_TOKEN_TTL_HOURS` |
+| 引导 | `SMQ_BOOTSTRAP_ON_STARTUP` `SMQ_BOOTSTRAP_TENANT_CODE` `SMQ_BOOTSTRAP_ADMIN_EMAIL` `SMQ_BOOTSTRAP_ADMIN_PASSWORD`(Secret) |
+| 导入闸门 | `SMQ_IMPORT_MAX_CONCURRENCY` `SMQ_IMPORT_LOCK_TTL_SECONDS` |
+| 数据源 | `SMQ_DATASOURCE_*`（pool/超时/行数上限） |
+| 问数/SSE | `SMQ_TURN_GENERATOR` `SMQ_TURN_LLM_MAX_CALLS` `SMQ_TURN_LLM_TIMEOUT_SECONDS` `SMQ_TURN_CHART_LLM_SUGGESTION` `SMQ_TURN_MAX_TOOL_CALLS` `SMQ_SSE_HEARTBEAT_SECONDS` `SMQ_SSE_TURN_TIMEOUT_SECONDS` `SMQ_LITELLM_API_BASE` `SMQ_LITELLM_API_KEY`(Secret) |
+| 事件总线 | `SMQ_MQ_ENDPOINTS` `SMQ_MQ_NAMESPACE` `SMQ_MQ_EVENT_TOPIC` `SMQ_MQ_CONSUMER_GROUP` `SMQ_MQ_CONSUMER_TOPIC` `SMQ_MQ_BUSINESS_EVENTS_ENABLED` `SMQ_MQ_BACKLOG_NAMESRV` `SMQ_MQ_CANARY_*` |
+| Temporal/导出 | `SMQ_TEMPORAL_HOST` `SMQ_TEMPORAL_NAMESPACE` `SMQ_TEMPORAL_TASK_QUEUE` `SMQ_EXPORT_PAGE_SIZE_DEFAULT` `SMQ_EXPORT_PAGE_SIZE_MAX` `SMQ_EXPORT_MAX_ROWS` |
+| 对象存储 | `SMQ_STORAGE_ENDPOINT_URL` `SMQ_STORAGE_BUCKET` `SMQ_STORAGE_REGION` `SMQ_STORAGE_SECRET_REF` `SMQ_STORAGE_PRESIGN_TTL_SECONDS`；凭据用 `SMQ_STORAGE_SECRET`(Secret，JSON) |
+
+### 17.4 Compose
+
+- 轻量开发栈：`make compose-up`（PostgreSQL + Redis）、`make mq-up`（+ RocketMQ）、
+  `make export-up`（+ Temporal + MinIO）。
+- 全栈：`make stack-up` → `deploy/docker-compose.full.yml`，包含 PostgreSQL、Redis、
+  Temporal（auto-setup + UI + namespace init + 独立 database）、RocketMQ
+  （namesrv/broker/proxy，proxy 暴露 gRPC 8081）、MinIO、admin-svc、query-svc、
+  export-worker、outbox-relay、frontend/Nginx、LiteLLM 网关。访问 `http://localhost:8080`。
+
+### 17.5 K8s
+
+`deploy/k8s/` 提供 Deployment/Service/ConfigMap/Secret 示例、Ingress（指向 Nginx）、迁移 Job
+与 kustomization。要点：
+
+- **liveness** 只看进程：admin/query 用 `tcpSocket`，worker/relay 用 `pgrep`，Nginx 用 `/healthz`。
+- **readiness** 看依赖：`healthcheck.py readiness` 解析 `/healthz` 的
+  `checks.database` / `checks.redis`，任一不可用即移出 Service。
+- 每个容器都有 `resources.requests/limits`；配置通过 `envFrom` 注入 ConfigMap + Secret。
+- **Secret 只用占位符**（`change-me`），`secret.example.yaml` 不在 kustomization 中；
+  真实凭据不进 git。
+
+### 17.6 compose ↔ K8s 差异表（权威说明）
+
+**权威**：本地开发以 compose（`docker-compose.full.yml` 与轻量叠加文件）为准；
+部署以 `deploy/k8s/` 为准。以下差异都是编排层差异，**镜像名、进程端口、`SMQ_*` 变量名完全一致**。
+
+| 项 | Compose（本地权威） | K8s（部署权威） | 性质 |
+| --- | --- | --- | --- |
+| 镜像 | `smq/backend:${VERSION}` / `smq/frontend:${VERSION}`，可 `build:` | 同名同标签，由 `kustomization.yaml` 的 `images:` 统一改 tag | 一致 |
+| 进程端口 | 8001 / 8002 / 8080 | 相同（Service `targetPort`） | 一致 |
+| 环境变量名 | `SMQ_*` | `SMQ_*`（ConfigMap + Secret） | 一致 |
+| Nginx upstream | `admin-svc:8001` / `query-svc:8002` | 同名 Service | 一致 |
+| 中间件地址 | `postgres` / `redis` / `temporal` / `mqproxy` / `minio` / `litellm` | `smq-*.smq.svc` | 主机名不同，端口一致 |
+| 中间件生命周期 | compose 负责启停 | 平台/独立清单提供，本目录只引用 | 编排差异 |
+| 配置来源 | `environment:` + `x-backend-env` 锚点 + dev 默认值 | ConfigMap + Secret | 编排差异 |
+| 凭据 | dev 默认值（`change-me` 级），仅本地 | Secret 占位符，真实值在密钥管理 | 编排差异 |
+| 健康检查 | `healthcheck:`（readiness 脚本 / pgrep） | `livenessProbe` + `readinessProbe` | 语义一致，字段不同 |
+| 资源限制 | 未设置（本地不限制） | requests/limits 全量 | 编排差异 |
+| 副本数 | 各 1 | admin/query/frontend 2，worker/relay 1 | 编排差异 |
+| 外部入口 | 宿主端口 8080 | Ingress + TLS → frontend Service | 编排差异 |
+| 迁移 | 手动 `make migrate` | `migrate-job.yaml`（单独 apply） | 编排差异 |
+| LiteLLM | compose 启网关并挂 `litellm-config.yaml` | 只配 `SMQ_LITELLM_API_BASE`，网关由平台提供 | 编排差异 |
+
+> 差异只允许是上表“编排差异”列的内容；任何镜像名、端口或 `SMQ_*` 变量名的不同都算缺陷。
+
+### 17.7 Nginx 关键配置（不能动的行）
+
+`deploy/nginx/conf.d/smq.conf` 逐行注释；最容易被误删的三处：
+
+- `proxy_buffering off;` / `proxy_cache off;`：SSE 不能被缓冲或缓存，否则事件成批到达或重放。
+- `proxy_read_timeout 60s;`：后端同步执行硬上限 20 s，**本值必须大于 20 s**；调小会让 Nginx
+  先于后端掐断连接，客户端收不到终态事件。
+- `proxy_next_upstream off;`：SSE 请求绝不重试，否则会起第二个轮次、重复审计与模型调用。
+- `client_max_body_size 5m;`：与后端 5 MiB 导入上限对齐，先在最外层挡掉超大请求。
+
+### 17.8 CI
+
+`make ci` 是唯一实现；`.github/workflows/ci.yml` 四个 job 分别调用
+`make ci-lint`（ruff + mypy）、`make ci-frontend`（lint + vue-tsc + test + build）、
+`make ci-test`（`pytest -n 4`，services 起 PG16 + Redis7）、`make ci-contract`
+（OpenAPI + SSE 契约漂移）。不做镜像构建、不做部署。**本地 `make ci` 已通过
+（453 passed / 4 skipped，未装 `mq` extra；装 extra 时 9 skipped，passed 数不变），
+GitHub Actions 已首次运行并通过（run 52663947650，四个 job 全绿）**；记录见
+[`docs/ci-first-run.md`](docs/ci-first-run.md)。

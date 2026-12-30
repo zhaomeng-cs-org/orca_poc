@@ -84,7 +84,27 @@ def apply_limit(
     query: Query,
     *,
     warnings: list[str],
+    row_limit: int | None = None,
+    offset: int | None = None,
 ) -> list[AppliedPolicy]:
+    """Force a LIMIT (default 200, hard cap 5000) and an optional export OFFSET.
+
+    ``row_limit`` is the page size chosen by a controlled caller (export); it
+    is clamped to ``MAX_LIMIT`` rather than trusted. ``offset`` is only used by
+    paged export jobs and is written on the outer query.
+    """
+    policies: list[AppliedPolicy] = []
+    if offset is not None:
+        if offset < 0:
+            raise ValueError("offset must be >= 0")
+        query.offset = offset
+    if row_limit is not None:
+        cap = max(1, min(int(row_limit), MAX_LIMIT))
+        query.limit = cap
+        policies.append(
+            AppliedPolicy("limit", {"limit": cap, "reason": "row_limit", "requested": row_limit})
+        )
+        return policies
     current = query.limit
     if current is None:
         query.limit = DEFAULT_LIMIT

@@ -1,8 +1,10 @@
 """Import every model module so ``Base.metadata`` is always complete."""
 
 from app.models.base import Base
+from app.models.outbox import OutboxEvent
 from app.models.query import (
     AuditQueryLog,
+    ExportTask,
     QueryFeedback,
     QuerySession,
     QuerySql,
@@ -33,8 +35,10 @@ __all__ = [
     "Datasource",
     "EvalCase",
     "EvalSet",
+    "ExportTask",
     "Metric",
     "MetricLineage",
+    "OutboxEvent",
     "Permission",
     "PromptTemplate",
     "QueryFeedback",

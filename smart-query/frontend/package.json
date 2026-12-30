@@ -3,14 +3,26 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
+  "engines": {
+    "node": ">=22.0.0 <23",
+    "npm": ">=10.0.0 <12"
+  },
   "scripts": {
-    "dev": "vite",
+    "dev": "npm run gen:api && vite",
     "build": "npm run typecheck && vite build",
     "preview": "vite preview",
     "typecheck": "vue-tsc --noEmit -p tsconfig.app.json",
     "lint": "eslint . --max-warnings 0 && prettier --check .",
     "lint:fix": "eslint . --fix && prettier --write .",
-    "format": "prettier --write ."
+    "format": "prettier --write .",
+    "predev": "npm run gen:api",
+    "pretypecheck": "npm run gen:api",
+    "prelint": "npm run gen:api",
+    "prebuild": "npm run gen:api",
+    "pretest": "npm run gen:api",
+    "gen:api": "npm run gen:openapi && node scripts/gen-contracts.mjs",
+    "gen:openapi": "openapi-typescript ../docs/openapi/admin.json -o src/api/generated/admin.ts && openapi-typescript ../docs/openapi/query.json -o src/api/generated/query.ts",
+    "test": "vitest run"
   },
   "dependencies": {
     "pinia": "^2.3.0",
@@ -21,15 +33,19 @@
     "@eslint/js": "^9.17.0",
     "@types/node": "^22.10.5",
     "@vitejs/plugin-vue": "^5.2.1",
+    "@vue/test-utils": "^2.6.0",
     "@vue/tsconfig": "^0.7.0",
     "eslint": "^9.17.0",
     "eslint-config-prettier": "^10.0.1",
     "eslint-plugin-vue": "^9.32.0",
     "globals": "^15.14.0",
+    "jsdom": "^29.1.1",
+    "openapi-typescript": "^7.13.0",
     "prettier": "^3.4.2",
     "typescript": "~5.7.2",
     "typescript-eslint": "^8.18.0",
     "vite": "^6.0.5",
+    "vitest": "^4.1.12",
     "vue-tsc": "^2.2.0"
   }
 }

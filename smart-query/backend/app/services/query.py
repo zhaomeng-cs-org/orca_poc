@@ -15,6 +15,7 @@ from app.models.query import QuerySession, QueryTurn
 from app.models.semantic import Release
 from app.query.generators import TurnHistory
 from app.schemas.query import TurnCreate
+from app.services.query_audit import SqlAuditRecord, drop_unknown_refs, upsert_sql_record
 from app.services.quota import effective_quota
 from app.services.release import active_activation
 
@@ -224,6 +225,74 @@ async def list_turns(
     return rows, int(total or 0)
 
 
+async def _apply_sql_audit(
+    session: AsyncSession,
+    turn: QueryTurn,
+    sql_record: dict[str, Any] | None,
+) -> None:
+    """Write the turn's ``dp_query_sql`` row in the caller's transaction."""
+    if sql_record is None:
+        # Unexpected early failure: still leave explicit evidence rather than a
+        # terminal turn with no audit row at all.
+        if turn.status == "clarify":
+            sql_record = {
+                "status": "clarify",
+                "details": {"reason": "clarify_without_generator_record"},
+            }
+        elif turn.status in {"error", "cancelled"}:
+            sql_record = {
+                "status": "failed",
+                "error_code": turn.error_code,
+                "details": {"reason": "terminal_error_without_generator_record"},
+            }
+        elif turn.status == "done":
+            # A done turn must still own an audit row. This path is currently
+            # unreachable (a done turn always has a generator record) but the
+            # fallback keeps "terminal turn implies an audit row" true if a
+            # future generator forgets to call the recorder.
+            sql_record = {
+                "status": "ok",
+                "details": {
+                    "reason": "missing_generator_record",
+                    "turn_status": turn.status,
+                },
+            }
+        else:
+            sql_record = {
+                "status": "unknown",
+                "details": {
+                    "reason": "missing_generator_record",
+                    "turn_status": turn.status,
+                },
+            }
+    record = SqlAuditRecord(
+        status=str(sql_record.get("status") or "failed"),
+        draft_sql=sql_record.get("draft_sql"),
+        rewritten_sql=sql_record.get("rewritten_sql"),
+        dialect=str(sql_record.get("dialect") or "postgresql"),
+        datasource_id=sql_record.get("datasource_id"),
+        release_id=sql_record.get("release_id"),
+        duration_ms=sql_record.get("duration_ms"),
+        row_count=sql_record.get("row_count"),
+        error_code=sql_record.get("error_code"),
+        error_message=sql_record.get("error_message"),
+        details=dict(sql_record.get("details") or {}),
+        explain=dict(sql_record.get("explain") or {}),
+    )
+    # The generator may have captured a datasource/release that was deleted
+    # before this terminal transaction. Never let a stale audit reference roll
+    # the turn back; null it and annotate details.stale_refs instead.
+    await drop_unknown_refs(session, turn.tenant_id, record)
+    await upsert_sql_record(
+        session,
+        turn_id=turn.id,
+        tenant_id=sql_record.get("tenant_id") or turn.tenant_id,
+        record=record,
+        perm_fp=sql_record.get("perm_fp"),
+        roles=tuple(sql_record.get("roles") or ()),
+    )
+
+
 async def finish_turn(
     session_factory: async_sessionmaker[AsyncSession],
     turn_id: uuid.UUID,
@@ -234,6 +303,7 @@ async def finish_turn(
     error_code: str | None = None,
     event_names: list[str] | None = None,
     usage: dict[str, Any] | None = None,
+    sql_record: dict[str, Any] | None = None,
 ) -> None:
     async with session_factory() as session:
         row = await session.get(QueryTurn, turn_id)
@@ -259,6 +329,9 @@ async def finish_turn(
                 row.completion_tokens = completion_tokens
             trace["usage"] = usage
         row.trace = trace
+        # Same transaction as the terminal turn state: a finished turn always
+        # has its SQL audit row (ok / blocked / failed / clarify).
+        await _apply_sql_audit(session, row, sql_record)
         await session.commit()
 
 
@@ -267,6 +340,7 @@ async def cancel_turn(
     turn_id: uuid.UUID,
     *,
     event_names: list[str],
+    sql_record: dict[str, Any] | None = None,
 ) -> None:
     await finish_turn(
         session_factory,
@@ -274,6 +348,12 @@ async def cancel_turn(
         status="cancelled",
         error_code="client_disconnected",
         event_names=event_names,
+        sql_record=sql_record
+        or {
+            "status": "failed",
+            "error_code": "client_disconnected",
+            "details": {"reason": "client_disconnected"},
+        },
     )
 
 
@@ -293,9 +373,11 @@ class TurnStateStore:
         self,
         session_factory: async_sessionmaker[AsyncSession],
         turn_id: uuid.UUID,
+        recorder: Any = None,
     ) -> None:
         self.session_factory = session_factory
         self.turn_id = turn_id
+        self.recorder = recorder
 
     async def finish(
         self,
@@ -316,13 +398,26 @@ class TurnStateStore:
             error_code=error_code,
             event_names=event_names,
             usage=usage,
+            sql_record=self.recorder.snapshot() if self.recorder is not None else None,
         )
 
     async def cancel(self, *, event_names: list[str]) -> None:
+        record = self.recorder.snapshot() if self.recorder is not None else None
+        if record is not None:
+            record = {
+                **record,
+                "status": "failed",
+                "error_code": "client_disconnected",
+                "details": {
+                    **(record.get("details") or {}),
+                    "reason": "client_disconnected",
+                },
+            }
         await cancel_turn(
             self.session_factory,
             self.turn_id,
             event_names=event_names,
+            sql_record=record,
         )
 
 

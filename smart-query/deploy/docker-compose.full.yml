@@ -1,0 +1,411 @@
+# Smart Query — full local stack (all services, same images and env names as K8s).
+#
+# This is the "everything" compose file: infrastructure + the four backend
+# roles + Nginx/frontend + LiteLLM. The smaller docker-compose.yml (+ .mq/.export
+# overlays) stays the lightweight developer stack; this file is the end-to-end
+# topology reviewers and operators run before a release.
+#
+#   cp ../.env.example ../.env        # then edit secrets
+#   COMPOSE_PROJECT_NAME=smq VERSION=1.0.0 \
+#     docker compose -f deploy/docker-compose.full.yml up -d --build
+#   open http://localhost:8080
+#
+# Build context is the smart-query/ directory (`..`), because both Dockerfiles
+# read backend/ and docs/openapi/ from there. `backend/uv.lock` must exist
+# (run `cd backend && uv lock`) before building the backend image.
+#
+# Authority: this compose file is the local-development authority; deploy/k8s/
+# is the deployment authority. README "部署" lists every intentional difference.
+
+x-backend-env: &backend-env
+  # -- identity / runtime --
+  SMQ_ENVIRONMENT: ${SMQ_ENVIRONMENT:-local}
+  SMQ_DEBUG: ${SMQ_DEBUG:-false}
+  SMQ_LOG_LEVEL: ${SMQ_LOG_LEVEL:-INFO}
+  SMQ_LOG_JSON: ${SMQ_LOG_JSON:-true}
+  # -- shared PostgreSQL 16 / Redis 7 (service DNS, not host ports) --
+  SMQ_DATABASE_URL: postgresql+asyncpg://smq:smq@postgres:5432/smq
+  SMQ_REDIS_URL: redis://redis:6379/0
+  SMQ_RBAC_FINGERPRINT_MODE: ${SMQ_RBAC_FINGERPRINT_MODE:-degrade}
+  # Dev-only defaults; every non-local deployment must override these two.
+  SMQ_JWT_SECRET: ${SMQ_JWT_SECRET:-dev-only-secret-change-me-0123456789abcdef}
+  SMQ_BOOTSTRAP_ADMIN_PASSWORD: ${SMQ_BOOTSTRAP_ADMIN_PASSWORD:-ChangeMe123!}
+  SMQ_BOOTSTRAP_TENANT_CODE: ${SMQ_BOOTSTRAP_TENANT_CODE:-default}
+  SMQ_BOOTSTRAP_ADMIN_EMAIL: ${SMQ_BOOTSTRAP_ADMIN_EMAIL:-admin@smq.io}
+  # -- RocketMQ 5.x gRPC proxy --
+  SMQ_MQ_ENDPOINTS: mqproxy:8081
+  SMQ_MQ_NAMESPACE: ${SMQ_MQ_NAMESPACE:-}
+  SMQ_MQ_EVENT_TOPIC: ${SMQ_MQ_EVENT_TOPIC:-smq-events}
+  SMQ_MQ_CONSUMER_GROUP: ${SMQ_MQ_CONSUMER_GROUP:-smq-event-consumer}
+  SMQ_MQ_BACKLOG_NAMESRV: mqnamesrv:9876
+  SMQ_MQ_BACKLOG_COMMAND: ${SMQ_MQ_BACKLOG_COMMAND:-}
+  # -- Temporal + object storage --
+  SMQ_TEMPORAL_HOST: temporal:7233
+  SMQ_TEMPORAL_NAMESPACE: ${SMQ_TEMPORAL_NAMESPACE:-smart-query}
+  SMQ_TEMPORAL_TASK_QUEUE: ${SMQ_TEMPORAL_TASK_QUEUE:-smq-export}
+  SMQ_STORAGE_ENDPOINT_URL: http://minio:9000
+  SMQ_STORAGE_BUCKET: ${SMQ_STORAGE_BUCKET:-smq-exports}
+  SMQ_STORAGE_REGION: ${SMQ_STORAGE_REGION:-us-east-1}
+  SMQ_STORAGE_SECRET_REF: env:SMQ_STORAGE_SECRET
+  # Local dev credentials matching the minio service below. Never reuse.
+  SMQ_STORAGE_SECRET: '{"username": "smq", "password": "smq-minio-secret"}'
+  # -- LiteLLM gateway (role aliases are defined in deploy/litellm-config.yaml) --
+  SMQ_LITELLM_API_BASE: http://litellm:4000
+  SMQ_LITELLM_API_KEY: ${SMQ_LITELLM_API_KEY:-sk-smq-local}
+  # Local stack defaults to the deterministic generator: the sample LiteLLM
+  # config points at upstream models with placeholder credentials. Set
+  # SMQ_TURN_GENERATOR=agentscope and provide SMQ_LITELLM_UPSTREAM_KEY to exercise
+  # the real model path.
+  SMQ_TURN_GENERATOR: ${SMQ_TURN_GENERATOR:-mock}
+  SMQ_TURN_CHART_LLM_SUGGESTION: ${SMQ_TURN_CHART_LLM_SUGGESTION:-false}
+
+services:
+  # ======================================================================
+  # Infrastructure
+  # ======================================================================
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: smq
+      POSTGRES_PASSWORD: smq
+      POSTGRES_DB: smq
+    ports:
+      - "5433:5432"
+    volumes:
+      - smq_pgdata:/var/lib/postgresql/data
+      # Creates the Temporal databases on a fresh volume only.
+      - ./postgres/init-temporal.sql:/docker-entrypoint-initdb.d/10-temporal.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U smq -d smq"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6380:6379"
+    volumes:
+      - smq_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  temporal:
+    image: temporalio/auto-setup:1.25.2
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB: postgres12
+      DB_PORT: 5432
+      POSTGRES_USER: smq
+      POSTGRES_PWD: smq
+      POSTGRES_SEEDS: postgres
+      DBNAME: temporal
+      VISIBILITY_DBNAME: temporal_visibility
+    ports:
+      - "7233:7233"
+
+  # auto-setup creates only the `default` namespace; the export workflow asks
+  # for `smart-query` (SMQ_TEMPORAL_NAMESPACE).
+  temporal-init:
+    image: temporalio/admin-tools:1.25.2
+    depends_on:
+      - temporal
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        for i in $$(seq 1 60); do
+          if temporal operator cluster health --address temporal:7233 >/dev/null 2>&1; then
+            break
+          fi
+          sleep 2
+        done
+        temporal operator namespace create \
+          --namespace ${SMQ_TEMPORAL_NAMESPACE:-smart-query} --address temporal:7233 --retention 24h || true
+    restart: "no"
+
+  temporal-ui:
+    image: temporalio/ui:2.31.2
+    depends_on:
+      - temporal
+    environment:
+      TEMPORAL_ADDRESS: temporal:7233
+      TEMPORAL_CORS_ORIGINS: http://localhost:8088
+    ports:
+      - "8088:8080"
+
+  mqnamesrv:
+    image: apache/rocketmq:5.3.2
+    command: sh mqnamesrv
+    environment:
+      JAVA_OPT_EXT: -server -Xms256m -Xmx256m -Xmn128m
+    ports:
+      - "9876:9876"
+    volumes:
+      - smq_mqnamesrv_logs:/home/rocketmq/logs
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9876"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+
+  mqbroker:
+    image: apache/rocketmq:5.3.2
+    command: sh mqbroker -c /home/rocketmq/rocketmq-5.3.2/conf/broker.conf
+    depends_on:
+      mqnamesrv:
+        condition: service_healthy
+    environment:
+      NAMESRV_ADDR: mqnamesrv:9876
+      JAVA_OPT_EXT: -server -Xms512m -Xmx512m -Xmn256m
+    ports:
+      - "10909:10909"
+      - "10911:10911"
+    volumes:
+      - ./rocketmq/broker.conf:/home/rocketmq/rocketmq-5.3.2/conf/broker.conf:ro
+      - smq_mqbroker_store:/home/rocketmq/store
+      - smq_mqbroker_logs:/home/rocketmq/logs
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/10911"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  # Topics must exist before the proxy starts: the proxy caches a "no route"
+  # answer for a topic it queried too early (see docs/mq-spike.md).
+  mqinit:
+    image: apache/rocketmq:5.3.2
+    depends_on:
+      mqbroker:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        cd /home/rocketmq/rocketmq-5.3.2/bin
+        for topic in ${SMQ_MQ_EVENT_TOPIC:-smq-events}; do
+          ./mqadmin updateTopic -n mqnamesrv:9876 -c DefaultCluster \
+            -t "$$topic" -r 4 -w 4 >/dev/null 2>&1 || true
+        done
+        # retry policy 10s/20s/30s, then the broker moves the message to
+        # %DLQ%<group>; fileReservedTime=168h bounds DLQ retention.
+        for group in ${SMQ_MQ_CONSUMER_GROUP:-smq-event-consumer}; do
+          ./mqadmin updateSubGroup -n mqnamesrv:9876 -c DefaultCluster \
+            -g "$$group" -r 3 \
+            -p '{"type":"CUSTOMIZED","customizedRetryPolicy":{"next":[10000,20000,30000]}}' \
+            >/dev/null 2>&1 || true
+        done
+        echo "rocketmq topics/groups provisioned"
+    restart: "no"
+
+  mqproxy:
+    image: apache/rocketmq:5.3.2
+    command: sh mqproxy -n mqnamesrv:9876
+    depends_on:
+      mqinit:
+        condition: service_completed_successfully
+    environment:
+      NAMESRV_ADDR: mqnamesrv:9876
+      JAVA_OPT_EXT: -server -Xms256m -Xmx256m -Xmn128m
+    ports:
+      # gRPC proxy for the RocketMQ 5.x clients.
+      - "8081:8081"
+    volumes:
+      - smq_mqproxy_logs:/home/rocketmq/logs
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8081"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  minio:
+    image: minio/minio:RELEASE.2024-10-13T13-34-11Z
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: smq
+      MINIO_ROOT_PASSWORD: smq-minio-secret
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - smq_miniodata:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  minio-init:
+    image: minio/mc:RELEASE.2024-10-08T09-37-26Z
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        mc alias set local http://minio:9000 smq smq-minio-secret
+        mc mb --ignore-existing local/${SMQ_STORAGE_BUCKET:-smq-exports}
+        # Private bucket: downloads only through 15-minute presigned URLs.
+        mc anonymous set none local/${SMQ_STORAGE_BUCKET:-smq-exports}
+    restart: "no"
+
+  litellm:
+    image: ${LITELLM_IMAGE:-ghcr.io/berriai/litellm:main-stable}
+    command:
+      ["--config", "/etc/litellm/config.yaml", "--host", "0.0.0.0", "--port", "4000"]
+    environment:
+      SMQ_LITELLM_UPSTREAM_KEY: ${SMQ_LITELLM_UPSTREAM_KEY:-replace-me}
+      SMQ_LITELLM_API_KEY: ${SMQ_LITELLM_API_KEY:-sk-smq-local}
+    volumes:
+      - ./litellm-config.yaml:/etc/litellm/config.yaml:ro
+    ports:
+      - "4000:4000"
+
+  # ======================================================================
+  # Application roles — one image, four commands
+  # ======================================================================
+  admin-svc:
+    image: smq/backend:${VERSION:-1.0.0}
+    build:
+      context: ..
+      dockerfile: deploy/docker/backend.Dockerfile
+      args:
+        VERSION: ${VERSION:-1.0.0}
+    command:
+      ["uvicorn", "app.admin.main:app", "--host", "0.0.0.0", "--port", "8001",
+       "--proxy-headers", "--no-access-log"]
+    environment:
+      <<: *backend-env
+      SMQ_HEALTHCHECK_PORT: "8001"
+    ports:
+      - "8001:8001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "/app/healthcheck.py", "readiness"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 30s
+
+  query-svc:
+    image: smq/backend:${VERSION:-1.0.0}
+    build:
+      context: ..
+      dockerfile: deploy/docker/backend.Dockerfile
+      args:
+        VERSION: ${VERSION:-1.0.0}
+    command:
+      ["uvicorn", "app.query.main:app", "--host", "0.0.0.0", "--port", "8002",
+       "--proxy-headers", "--no-access-log"]
+    environment:
+      <<: *backend-env
+      # Consumer enabled here (the data plane owns the release cache).
+      SMQ_MQ_CONSUMER_TOPIC: ${SMQ_MQ_CONSUMER_TOPIC:-smq-events}
+      SMQ_MQ_BUSINESS_EVENTS_ENABLED: ${SMQ_MQ_BUSINESS_EVENTS_ENABLED:-true}
+      SMQ_SSE_HEARTBEAT_SECONDS: ${SMQ_SSE_HEARTBEAT_SECONDS:-15}
+      SMQ_HEALTHCHECK_PORT: "8002"
+    ports:
+      - "8002:8002"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mqproxy:
+        condition: service_healthy
+      temporal:
+        condition: service_started
+      minio-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "/app/healthcheck.py", "readiness"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 30s
+
+  export-worker:
+    image: smq/backend:${VERSION:-1.0.0}
+    build:
+      context: ..
+      dockerfile: deploy/docker/backend.Dockerfile
+      args:
+        VERSION: ${VERSION:-1.0.0}
+    command: ["python", "-m", "app.export.worker"]
+    environment:
+      <<: *backend-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      temporal:
+        condition: service_started
+      minio-init:
+        condition: service_completed_successfully
+    # No HTTP server: the process check replaces the image HEALTHCHECK.
+    healthcheck:
+      test: ["CMD", "pgrep", "-f", "app.export.worker"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 20s
+
+  outbox-relay:
+    image: smq/backend:${VERSION:-1.0.0}
+    build:
+      context: ..
+      dockerfile: deploy/docker/backend.Dockerfile
+      args:
+        VERSION: ${VERSION:-1.0.0}
+    command: ["python", "-m", "app.outbox.relay"]
+    environment:
+      <<: *backend-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mqproxy:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "pgrep", "-f", "app.outbox.relay"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 20s
+
+  frontend:
+    image: smq/frontend:${VERSION:-1.0.0}
+    build:
+      context: ..
+      dockerfile: deploy/docker/frontend.Dockerfile
+      args:
+        VERSION: ${VERSION:-1.0.0}
+    ports:
+      # 8080 (not 80) keeps the container unprivileged.
+      - "8080:8080"
+    depends_on:
+      admin-svc:
+        condition: service_healthy
+      query-svc:
+        condition: service_healthy
+
+volumes:
+  smq_pgdata:
+  smq_redisdata:
+  smq_miniodata:
+  smq_mqnamesrv_logs:
+  smq_mqbroker_store:
+  smq_mqbroker_logs:
+  smq_mqproxy_logs:

@@ -1,9 +1,17 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import { RouterLink, RouterView } from 'vue-router'
 
+import { ADMIN_NAV, QUERY_RUN } from '@/constants/permissions'
 import { useAuthStore } from '@/stores/auth'
+import { usePermissionStore } from '@/stores/permission'
 
 const auth = useAuthStore()
+const permission = usePermissionStore()
+
+const adminNav = computed(() =>
+  ADMIN_NAV.filter((item) => auth.isAuthenticated && permission.hasAny(...item.permissions)),
+)
 </script>
 
 <template>
@@ -12,6 +20,10 @@ const auth = useAuthStore()
       <RouterLink class="brand" to="/">智能问数 <span>M0</span></RouterLink>
       <nav class="nav">
         <RouterLink to="/">概览</RouterLink>
+        <RouterLink v-if="auth.isAuthenticated && auth.has(QUERY_RUN)" to="/query">问数</RouterLink>
+        <RouterLink v-for="item in adminNav" :key="item.to" :to="item.to">
+          {{ item.label }}
+        </RouterLink>
         <RouterLink v-if="!auth.isAuthenticated" to="/login">登录</RouterLink>
         <button v-else type="button" class="link-button" @click="auth.logout()">退出</button>
       </nav>

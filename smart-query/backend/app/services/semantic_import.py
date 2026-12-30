@@ -23,6 +23,7 @@ from app.models.semantic import (
     SemanticModel,
     SemanticTable,
 )
+from app.outbox.service import enqueue_semantic_changed
 from app.schemas.semantic import (
     ImportCreated,
     ImportRequest,
@@ -172,6 +173,13 @@ class ParsedImport:
 
 def _error(code: str, path: str, message: str) -> ValidationIssue:
     return ValidationIssue(code=code, path=path, message=message, severity="error")
+
+
+def _kind_counts(items: list[ImportCreated] | list[ImportUpdated]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for item in items:
+        counts[item.kind] = counts.get(item.kind, 0) + 1
+    return counts
 
 
 def _raise(errors: list[ValidationIssue]) -> NoReturn:
@@ -831,6 +839,24 @@ async def import_semantic(
             created=created,
             updated=updated,
             unchanged=unchanged,
+        )
+
+    if created or updated:
+        await enqueue_semantic_changed(
+            session,
+            tenant_id=tenant_id,
+            model_id=model.id,
+            action="imported",
+            resource="semantic_import",
+            resource_id=model.id,
+            details={
+                "format": payload.format,
+                "created": len(created),
+                "updated": len(updated),
+                "unchanged": len(unchanged),
+                "created_kinds": _kind_counts(created),
+                "updated_kinds": _kind_counts(updated),
+            },
         )
 
     try:

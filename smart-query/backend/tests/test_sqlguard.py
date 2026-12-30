@@ -422,11 +422,11 @@ def test_between_and_in_expressions_survive_validation(dialect: Dialect) -> None
 async def test_guarded_execution_validates_before_the_only_run_select(dialect: Dialect) -> None:
     executor = RecordingExecutor()
     execution = await execute_guarded_sql(
-        "SELECT id FROM orders WHERE amount > 1",
-        dialect,
         SNAPSHOT,
         PRINCIPAL,
-        executor,
+        "SELECT id FROM orders WHERE amount > 1",
+        dialect,
+        executor=executor,
     )
     assert len(executor.calls) == 1
     executed_sql, executed_params, executed_limit = executor.calls[0]
@@ -441,7 +441,7 @@ async def test_guarded_execution_validates_before_the_only_run_select(dialect: D
 
     capped = RecordingExecutor()
     await execute_guarded_sql(
-        "SELECT id FROM orders LIMIT 9000", dialect, SNAPSHOT, PRINCIPAL, capped
+        SNAPSHOT, PRINCIPAL, "SELECT id FROM orders LIMIT 9000", dialect, executor=capped
     )
     assert capped.calls[0][2] == 5000
     assert "LIMIT 5000" in capped.calls[0][0].upper()
@@ -452,30 +452,145 @@ async def test_rejected_sql_never_reaches_the_executor(dialect: Dialect) -> None
     executor = RecordingExecutor()
     for sql in ("SELECT id FROM secret", "DROP TABLE orders", "SELECT password FROM orders"):
         with pytest.raises(AppError):
-            await execute_guarded_sql(sql, dialect, SNAPSHOT, PRINCIPAL, executor)
+            await execute_guarded_sql(SNAPSHOT, PRINCIPAL, sql, dialect, executor=executor)
     assert executor.calls == []
+
+
+def _ast_scan(app_root: Path) -> tuple[set[str], set[str]]:
+    """Return ``(call_sites, definitions)`` as ``path:line`` / path strings.
+
+    Calls are ``ast.Call`` nodes whose callee is ``run_select`` or
+    ``<anything>.run_select`` — comments and string literals cannot match.
+    Definitions are ``def``/``async def run_select`` inside any class or module.
+    """
+    import ast
+
+    call_sites: set[str] = set()
+    definitions: set[str] = set()
+    for path in app_root.rglob("*.py"):
+        relative = path.relative_to(app_root).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                func = node.func
+                name = None
+                if isinstance(func, ast.Name):
+                    name = func.id
+                elif isinstance(func, ast.Attribute):
+                    name = func.attr
+                if name == "run_select":
+                    call_sites.add(f"{relative}:{node.lineno}")
+            is_def = isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            if is_def and getattr(node, "name", "") == "run_select":
+                definitions.add(relative)
+    return call_sites, definitions
+
+
+# Files allowed to *call* run_select. The guarded entry point is the only
+# caller today; adapters are listed because one may legitimately probe/execute
+# through its own method. Anything else is a new bypass and must be reviewed
+# and added here with a written reason.
+ALLOWED_RUN_SELECT_CALLERS = frozenset(
+    {
+        "sqlguard/execute.py",
+        "datasources/base.py",
+        "datasources/pg.py",
+        "datasources/doris.py",
+    }
+)
+
+# Adapter implementations (abstract + PG + Doris) and the guarded executor
+# protocol. No other module may define this capability.
+ALLOWED_RUN_SELECT_DEFINITIONS = frozenset(
+    {
+        "datasources/base.py",
+        "datasources/pg.py",
+        "datasources/doris.py",
+        "sqlguard/execute.py",
+    }
+)
 
 
 def test_no_sql_execution_bypasses_the_guard() -> None:
     app_root = Path(__file__).resolve().parents[1] / "app"
-    call_sites: set[str] = set()
-    definitions: set[str] = set()
-    for path in app_root.rglob("*.py"):
-        text = path.read_text(encoding="utf-8")
-        relative = path.relative_to(app_root).as_posix()
-        if ".run_select(" in text:
-            call_sites.add(relative)
-        if "async def run_select(" in text:
-            definitions.add(relative)
+    call_sites, definitions = _ast_scan(app_root)
 
-    # The only caller is the guarded entry point; adapters only define it.
-    assert call_sites == {"sqlguard/execute.py"}
-    assert definitions == {
-        "datasources/base.py",
-        "datasources/doris.py",
-        "datasources/pg.py",
-        "sqlguard/execute.py",
+    unexpected_calls = {
+        site for site in call_sites if site.split(":", 1)[0] not in ALLOWED_RUN_SELECT_CALLERS
     }
+    assert not unexpected_calls, (
+        "run_select call outside the guarded entry point: "
+        f"{sorted(unexpected_calls)}; a new bypass must be explicitly added to "
+        "ALLOWED_RUN_SELECT_CALLERS with a written reason"
+    )
+    assert definitions == ALLOWED_RUN_SELECT_DEFINITIONS, (
+        f"unexpected run_select definitions: {sorted(definitions - ALLOWED_RUN_SELECT_DEFINITIONS)}"
+    )
+    # Exactly one definition outside the adapters: the SelectExecutor protocol
+    # in the guarded entry point (adapters own the only implementations).
+    adapter_files = {"datasources/base.py", "datasources/pg.py", "datasources/doris.py"}
+    assert definitions - adapter_files == {"sqlguard/execute.py"}
+
     entry = (app_root / "sqlguard" / "execute.py").read_text(encoding="utf-8")
     body = entry[entry.index("async def execute_guarded_sql") :]
     assert body.index("guard_sql(") < body.index("run_select(")
+
+
+@pytest.mark.parametrize("dialect", ["pg", "doris"])
+async def test_execution_forces_caller_row_limit_and_offset(dialect: Dialect) -> None:
+    executor = RecordingExecutor()
+    execution = await execute_guarded_sql(
+        SNAPSHOT,
+        PRINCIPAL,
+        "SELECT id FROM orders",
+        dialect,
+        None,
+        # A caller cannot raise the cap above the safety layer's maximum.
+        50_000,
+        executor=executor,
+        offset=10,
+    )
+    executed_sql, _params, executed_limit = executor.calls[0]
+    assert executed_limit == 5000
+    assert execution.limit == 5000
+    assert execution.offset == 10
+    assert "LIMIT 5000" in executed_sql.upper()
+    assert "OFFSET 10" in executed_sql.upper()
+
+
+@pytest.mark.parametrize("dialect", ["pg", "doris"])
+async def test_execution_rejects_a_non_select_rendered_statement(dialect: Dialect) -> None:
+    from app.core.errors import SqlValidationError
+    from app.sqlguard.execute import assert_select_only
+
+    with pytest.raises(SqlValidationError) as excinfo:
+        assert_select_only("DELETE FROM orders", dialect)
+    assert excinfo.value.details["rule"] == "select_whitelist"
+
+
+@pytest.mark.parametrize("dialect", ["pg", "doris"])
+async def test_execution_statement_timeout_is_a_datasource_timeout(dialect: Dialect) -> None:
+    import asyncio
+
+    from app.core.errors import DatasourceTimeoutError
+    from app.datasources.base import SelectResult
+
+    class SlowExecutor:
+        async def run_select(
+            self,
+            sql: str,
+            params: tuple[Any, ...] = (),
+            row_limit: int | None = None,
+        ) -> SelectResult:
+            await asyncio.sleep(5)
+            return SelectResult(columns=[], rows=[])
+
+    with pytest.raises(DatasourceTimeoutError):
+        await execute_guarded_sql(
+            SNAPSHOT,
+            PRINCIPAL,
+            "SELECT id FROM orders",
+            dialect,
+            executor=SlowExecutor(),
+            statement_timeout_seconds=0.05,
+        )

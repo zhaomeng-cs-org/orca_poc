@@ -28,6 +28,7 @@ from app.models.semantic import (
     SemanticTable,
     Synonym,
 )
+from app.outbox.service import enqueue_semantic_changed
 from app.schemas.semantic import (
     ColumnCreate,
     ColumnRead,
@@ -74,6 +75,35 @@ async def _commit(session: AsyncSession, *, conflict_reason: str) -> None:
     except IntegrityError:
         await session.rollback()
         raise _conflict(conflict_reason) from None
+
+
+async def _changed(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    model_id: uuid.UUID | None,
+    action: str,
+    resource: str,
+    resource_id: uuid.UUID | None,
+    details: dict[str, Any] | None = None,
+) -> None:
+    """Stage the Tier A ``cp.semantic.changed`` row in the current transaction."""
+    await enqueue_semantic_changed(
+        session,
+        tenant_id=tenant_id,
+        model_id=model_id,
+        action=action,
+        resource=resource,
+        resource_id=resource_id,
+        details=details,
+    )
+
+
+async def _model_id_of_table(session: AsyncSession, table_id: uuid.UUID) -> uuid.UUID | None:
+    model_id: uuid.UUID | None = await session.scalar(
+        select(SemanticTable.model_id).where(SemanticTable.id == table_id)
+    )
+    return model_id
 
 
 # --------------------------------------------------------------------------
@@ -169,6 +199,14 @@ async def create_model(
     await _ensure_datasource(session, tenant_id, payload.datasource_id)
     model = SemanticModel(tenant_id=tenant_id, **payload.model_dump())
     session.add(model)
+    await _changed(
+        session,
+        tenant_id=tenant_id,
+        model_id=None,
+        action="created",
+        resource="semantic_model",
+        resource_id=None,
+    )
     await _commit(session, conflict_reason="duplicate_model_name")
     await session.refresh(model)
     return model
@@ -182,12 +220,29 @@ async def update_model(
         await _ensure_datasource(session, model.tenant_id, changes["datasource_id"])
     for field, value in changes.items():
         setattr(model, field, value)
+    await _changed(
+        session,
+        tenant_id=model.tenant_id,
+        model_id=model.id,
+        action="updated",
+        resource="semantic_model",
+        resource_id=model.id,
+        details={"fields": sorted(changes)},
+    )
     await _commit(session, conflict_reason="duplicate_model_name")
     await session.refresh(model)
     return model
 
 
 async def delete_model(session: AsyncSession, model: SemanticModel) -> None:
+    await _changed(
+        session,
+        tenant_id=model.tenant_id,
+        model_id=model.id,
+        action="deleted",
+        resource="semantic_model",
+        resource_id=model.id,
+    )
     await session.delete(model)
     await session.commit()
 
@@ -222,6 +277,14 @@ async def create_table(
 ) -> SemanticTable:
     table = SemanticTable(tenant_id=model.tenant_id, model_id=model.id, **payload.model_dump())
     session.add(table)
+    await _changed(
+        session,
+        tenant_id=model.tenant_id,
+        model_id=model.id,
+        action="created",
+        resource="semantic_table",
+        resource_id=None,
+    )
     await _commit(session, conflict_reason="duplicate_table_name")
     await session.refresh(table)
     return table
@@ -230,14 +293,32 @@ async def create_table(
 async def update_table(
     session: AsyncSession, table: SemanticTable, payload: TableUpdate
 ) -> SemanticTable:
-    for field, value in payload.model_dump(exclude_unset=True).items():
+    changes = payload.model_dump(exclude_unset=True)
+    for field, value in changes.items():
         setattr(table, field, value)
+    await _changed(
+        session,
+        tenant_id=table.tenant_id,
+        model_id=table.model_id,
+        action="updated",
+        resource="semantic_table",
+        resource_id=table.id,
+        details={"fields": sorted(changes)},
+    )
     await _commit(session, conflict_reason="duplicate_table_name")
     await session.refresh(table)
     return table
 
 
 async def delete_table(session: AsyncSession, table: SemanticTable) -> None:
+    await _changed(
+        session,
+        tenant_id=table.tenant_id,
+        model_id=table.model_id,
+        action="deleted",
+        resource="semantic_table",
+        resource_id=table.id,
+    )
     await session.delete(table)
     await session.commit()
 
@@ -274,6 +355,15 @@ async def create_column(
 ) -> SemanticColumn:
     column = SemanticColumn(tenant_id=table.tenant_id, table_id=table.id, **payload.model_dump())
     session.add(column)
+    await _changed(
+        session,
+        tenant_id=table.tenant_id,
+        model_id=table.model_id,
+        action="created",
+        resource="semantic_column",
+        resource_id=None,
+        details={"table_id": str(table.id)},
+    )
     await _commit(session, conflict_reason="duplicate_column_name")
     await session.refresh(column)
     return column
@@ -282,14 +372,32 @@ async def create_column(
 async def update_column(
     session: AsyncSession, column: SemanticColumn, payload: ColumnUpdate
 ) -> SemanticColumn:
-    for field, value in payload.model_dump(exclude_unset=True).items():
+    changes = payload.model_dump(exclude_unset=True)
+    for field, value in changes.items():
         setattr(column, field, value)
+    await _changed(
+        session,
+        tenant_id=column.tenant_id,
+        model_id=await _model_id_of_table(session, column.table_id),
+        action="updated",
+        resource="semantic_column",
+        resource_id=column.id,
+        details={"fields": sorted(changes)},
+    )
     await _commit(session, conflict_reason="duplicate_column_name")
     await session.refresh(column)
     return column
 
 
 async def delete_column(session: AsyncSession, column: SemanticColumn) -> None:
+    await _changed(
+        session,
+        tenant_id=column.tenant_id,
+        model_id=await _model_id_of_table(session, column.table_id),
+        action="deleted",
+        resource="semantic_column",
+        resource_id=column.id,
+    )
     await session.delete(column)
     await session.commit()
 
@@ -427,6 +535,14 @@ async def create_metric(
         **_metric_fields(payload),
     )
     session.add(metric)
+    await _changed(
+        session,
+        tenant_id=model.tenant_id,
+        model_id=model.id,
+        action="created",
+        resource="metric",
+        resource_id=None,
+    )
     await _commit(session, conflict_reason="duplicate_metric_code")
     await session.refresh(metric)
     for dimension in payload.dimensions:
@@ -470,12 +586,29 @@ async def update_metric(session: AsyncSession, metric: Metric, payload: MetricUp
                     is_default=dimension.is_default,
                 )
             )
+    await _changed(
+        session,
+        tenant_id=metric.tenant_id,
+        model_id=metric.model_id,
+        action="updated",
+        resource="metric",
+        resource_id=metric.id,
+        details={"fields": sorted(_metric_fields(payload))},
+    )
     await _commit(session, conflict_reason="duplicate_metric_code")
     await session.refresh(metric)
     return metric_read(metric, await dimensions_of(session, metric.id))
 
 
 async def delete_metric(session: AsyncSession, metric: Metric) -> None:
+    await _changed(
+        session,
+        tenant_id=metric.tenant_id,
+        model_id=metric.model_id,
+        action="deleted",
+        resource="metric",
+        resource_id=metric.id,
+    )
     await session.delete(metric)
     await session.commit()
 
@@ -524,6 +657,15 @@ async def create_synonym(
         weight=weight,
     )
     session.add(synonym)
+    await _changed(
+        session,
+        tenant_id=tenant_id,
+        model_id=None,
+        action="created",
+        resource="synonym",
+        resource_id=None,
+        details={"target_type": target_type, "target_id": str(target_id)},
+    )
     await _commit(session, conflict_reason="duplicate_synonym")
     await session.refresh(synonym)
     return synonym
@@ -556,12 +698,30 @@ async def update_synonym(
         synonym.term = term
     if weight is not None:
         synonym.weight = weight
+    await _changed(
+        session,
+        tenant_id=synonym.tenant_id,
+        model_id=None,
+        action="updated",
+        resource="synonym",
+        resource_id=synonym.id,
+        details={"target_type": synonym.target_type, "target_id": str(synonym.target_id)},
+    )
     await _commit(session, conflict_reason="duplicate_synonym")
     await session.refresh(synonym)
     return synonym
 
 
 async def delete_synonym(session: AsyncSession, synonym: Synonym) -> None:
+    await _changed(
+        session,
+        tenant_id=synonym.tenant_id,
+        model_id=None,
+        action="deleted",
+        resource="synonym",
+        resource_id=synonym.id,
+        details={"target_type": synonym.target_type, "target_id": str(synonym.target_id)},
+    )
     await session.delete(synonym)
     await session.commit()
 

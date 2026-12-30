@@ -15,14 +15,13 @@ import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from string import Template
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy.exc import TimeoutError as SqlAlchemyTimeoutError
 
 from app.core.config import Settings
 from app.core.errors import AppError, ErrorCode, SqlExecutionError
 from app.core.logging import get_logger
-from app.models.query import AuditQueryLog
 from app.query.agentscope_runtime import AgentScopeRoleRunner
 from app.query.charting import (
     ChartSuggester,
@@ -30,7 +29,11 @@ from app.query.charting import (
     finalize_chart,
     rule_chart,
 )
-from app.query.execution import DatasourceExecutorProvider, ExecutorProvider
+from app.query.execution import (
+    DatasourceExecutorProvider,
+    ExecutorProvider,
+    datasource_id_from_snapshot,
+)
 from app.query.formatting import format_preview
 from app.query.generators import TurnContext
 from app.query.llm import (
@@ -55,6 +58,8 @@ from app.schemas.query import (
     TableHit,
     TurnEvent,
 )
+from app.services.audit import record_audit
+from app.services.query_audit import SqlTurnRecorder
 from app.sqlguard.execute import SqlExecution, execute_guarded_sql
 from app.sqlguard.guard import Dialect, guard_sql
 
@@ -176,14 +181,21 @@ class AgentTurnGenerator:
         started = time.monotonic()
         yield AcceptedEvent(release_id=ctx.release_id or uuid.UUID(int=0))
         budget = max(1, int(self.settings.turn_llm_max_calls))
-        recorder = RecordingLlmClient(self.llm_client, budget)
-        runner = AgentScopeRoleRunner(recorder)
+        recorder = self._recorder(ctx)
+        recorder_inner = RecordingLlmClient(self.llm_client, budget)
+        runner = AgentScopeRoleRunner(recorder_inner)
         try:
             async with asyncio.timeout(self.settings.turn_llm_timeout_seconds):
-                async for event in self._run(ctx, runner, recorder, started):
+                async for event in self._run(ctx, runner, recorder_inner, started, recorder):
                     yield event
         except TimeoutError:
             logger.warning("turn_llm_timeout", turn_id=str(ctx.turn_id))
+            await self._record_error(
+                recorder,
+                ErrorCode.LLM_BUDGET_EXCEEDED,
+                "Question answering timed out",
+                {"reason": "timeout", "timeout_seconds": self.settings.turn_llm_timeout_seconds},
+            )
             yield _error(
                 ErrorCode.LLM_BUDGET_EXCEEDED,
                 "Question answering timed out",
@@ -193,6 +205,12 @@ class AgentTurnGenerator:
             )
         except LlmBudgetExceededError as exc:
             logger.warning("turn_llm_budget_exceeded", turn_id=str(ctx.turn_id), error=str(exc))
+            await self._record_error(
+                recorder,
+                ErrorCode.LLM_BUDGET_EXCEEDED,
+                "Turn exceeded its model-call budget",
+                {"reason": "llm_call_budget_exceeded", "max_calls": budget},
+            )
             yield _error(
                 ErrorCode.LLM_BUDGET_EXCEEDED,
                 "Turn exceeded its model-call budget",
@@ -204,6 +222,12 @@ class AgentTurnGenerator:
                 "turn_tool_budget_exceeded",
                 turn_id=str(ctx.turn_id),
                 max_calls=exc.max_calls,
+            )
+            await self._record_error(
+                recorder,
+                ErrorCode.LLM_BUDGET_EXCEEDED,
+                "Turn exceeded its tool-call budget",
+                {"reason": "tool_call_budget_exceeded", "max_calls": exc.max_calls},
             )
             yield _error(
                 ErrorCode.LLM_BUDGET_EXCEEDED,
@@ -220,6 +244,12 @@ class AgentTurnGenerator:
                 turn_id=str(ctx.turn_id),
                 prompt_code=exc.code,
             )
+            await self._record_error(
+                recorder,
+                ErrorCode.INTERNAL_ERROR,
+                "Release snapshot is missing a required prompt template",
+                {"reason": "prompt_template_missing", "prompt_code": exc.code},
+            )
             yield _error(
                 ErrorCode.INTERNAL_ERROR,
                 "Release snapshot is missing a required prompt template",
@@ -228,6 +258,12 @@ class AgentTurnGenerator:
             )
         except SqlAlchemyTimeoutError:
             logger.warning("turn_db_pool_timeout", turn_id=str(ctx.turn_id))
+            await self._record_error(
+                recorder,
+                ErrorCode.DB_POOL_TIMEOUT,
+                "Database connection pool exhausted",
+                {"reason": "db_pool_timeout", "retryable": True},
+            )
             yield _error(
                 ErrorCode.DB_POOL_TIMEOUT,
                 "Database connection pool exhausted",
@@ -236,6 +272,7 @@ class AgentTurnGenerator:
                 suggested_action="retry",
             )
         except AppError as exc:
+            await self._record_error(recorder, exc.code, exc.message, exc.details)
             yield _error(
                 exc.code,
                 exc.message,
@@ -244,6 +281,12 @@ class AgentTurnGenerator:
             )
         except Exception:
             logger.exception("turn_orchestration_failed", turn_id=str(ctx.turn_id))
+            await self._record_error(
+                recorder,
+                ErrorCode.INTERNAL_ERROR,
+                "Question answering failed",
+                {"reason": "orchestration_failed"},
+            )
             yield _error(
                 ErrorCode.INTERNAL_ERROR,
                 "Question answering failed",
@@ -252,17 +295,55 @@ class AgentTurnGenerator:
                 suggested_action="retry",
             )
 
+    def _recorder(self, ctx: TurnContext) -> SqlTurnRecorder | None:
+        if ctx.sql_recorder is not None:
+            return cast(SqlTurnRecorder, ctx.sql_recorder)
+        if self.session_factory is None:
+            return None
+        # Direct generator use (no SSE terminal writer): commit outcomes here.
+        return SqlTurnRecorder(
+            self.session_factory,
+            turn_id=ctx.turn_id,
+            tenant_id=ctx.tenant_id,
+            user_id=ctx.user_id,
+            release_id=ctx.release_id,
+            perm_fp=ctx.perm_fp,
+            roles=ctx.roles,
+            persist_now=True,
+        )
+
+    async def _record_error(
+        self,
+        recorder: SqlTurnRecorder | None,
+        code: ErrorCode,
+        message: str,
+        details: dict[str, Any],
+    ) -> None:
+        if recorder is None:
+            return
+        try:
+            await recorder.finish(
+                status="failed",
+                error_code=str(code),
+                error_message=message,
+                details={**details, "generator": "agentscope"},
+            )
+        except Exception:
+            logger.exception("turn_sql_record_failed")
+
     async def _run(
         self,
         ctx: TurnContext,
         runner: AgentScopeRoleRunner,
-        recorder: RecordingLlmClient,
+        recorder_inner: RecordingLlmClient,
         started: float,
+        recorder: SqlTurnRecorder | None = None,
     ) -> AsyncIterator[TurnEvent]:
         snapshot = ctx.release_snapshot or {}
         deadline = started + self.settings.turn_llm_timeout_seconds
         prompt = _prompt_template(snapshot, SQL_PROMPT_CODE)
         dialect = _dialect(snapshot)
+        datasource_id = datasource_id_from_snapshot(snapshot)
         tools = SemanticTools(snapshot)
         toolkit = tools.build_toolkit(max_calls=self.settings.turn_max_tool_calls)
         chart_suggester = self._chart_suggester(runner, snapshot)
@@ -275,10 +356,32 @@ class AgentTurnGenerator:
             ambiguity=intent.ambiguity,
         )
         if intent.clarify:
+            clarify_question = "请补充要查询的指标或业务对象"
+            clarify_options = [
+                str(item.get("name") or item.get("code")) for item in tools.metrics[:5]
+            ]
+            clarify_field = str(intent.ambiguity[0].get("field", "metric"))
+            if recorder is not None:
+                await recorder.finish(
+                    status="clarify",
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                    details={
+                        "reason": "clarify",
+                        "generator": "agentscope",
+                        "intent": intent.intent,
+                        "ambiguity": intent.ambiguity,
+                        "entities": intent.entities,
+                        "metrics": [str(item.get("code")) for item in intent.metrics],
+                        "tables": [str(item.get("table_name")) for item in intent.tables],
+                        "clarify_question": clarify_question,
+                        "options": clarify_options,
+                        "field": clarify_field,
+                    },
+                )
             yield ClarifyEvent(
-                question="请补充要查询的指标或业务对象",
-                options=[str(item.get("name") or item.get("code")) for item in tools.metrics[:5]],
-                field=str(intent.ambiguity[0].get("field", "metric")),
+                question=clarify_question,
+                options=clarify_options,
+                field=clarify_field,
             )
             return
 
@@ -343,6 +446,7 @@ class AgentTurnGenerator:
             if time.monotonic() >= deadline:
                 raise TimeoutError
             candidate = _parse_sql_output(raw)
+            attempt_started = time.monotonic()
             try:
                 guarded = guard_sql(
                     candidate.sql,
@@ -359,19 +463,53 @@ class AgentTurnGenerator:
                     attempt=attempt + 1,
                     code=str(exc.code),
                 )
+                if recorder is not None:
+                    await recorder.finish(
+                        status="blocked",
+                        draft_sql=candidate.sql,
+                        dialect=dialect,
+                        datasource_id=datasource_id,
+                        duration_ms=int((time.monotonic() - attempt_started) * 1000),
+                        error_code=str(exc.code),
+                        error_message=exc.message,
+                        details={
+                            "reason": exc.details.get("reason"),
+                            "rule": exc.details.get("rule"),
+                            "location": exc.details.get("location"),
+                            "identifiers": (
+                                [str(exc.details["location"])]
+                                if exc.details.get("location")
+                                else []
+                            ),
+                            "attempt": attempt + 1,
+                            "generator": "agentscope",
+                        },
+                    )
                 if exc.code == ErrorCode.SQL_FORBIDDEN:
                     await self._audit_forbidden(ctx, candidate.sql, exc, attempt + 1)
                 continue
 
             executor = None
+            exec_started = time.monotonic()
             try:
+                if recorder is not None:
+                    # Persist before the adapter is touched: a crash mid-query
+                    # still leaves the statement that was about to run.
+                    await recorder.prepare(
+                        draft_sql=candidate.sql,
+                        rewritten_sql=guarded.sql,
+                        dialect=dialect,
+                        datasource_id=datasource_id,
+                        attempt=attempt + 1,
+                    )
                 executor = await self.executor_provider.open(snapshot)
                 execution = await execute_guarded_sql(
-                    candidate.sql,
-                    dialect,
                     snapshot,
                     _GuardPrincipal(ctx.tenant_id),
-                    executor,
+                    candidate.sql,
+                    dialect,
+                    executor=executor,
+                    statement_timeout_seconds=self.settings.datasource_command_timeout_seconds,
                 )
             except AppError as exc:
                 last_error = exc
@@ -382,6 +520,18 @@ class AgentTurnGenerator:
                     attempt=attempt + 1,
                     code=str(exc.code),
                 )
+                if recorder is not None:
+                    await recorder.finish(
+                        status="failed",
+                        duration_ms=int((time.monotonic() - exec_started) * 1000),
+                        error_code=str(exc.code),
+                        error_message=exc.message,
+                        details={
+                            "reason": exc.details.get("reason") or "execution_failed",
+                            "attempt": attempt + 1,
+                            "generator": "agentscope",
+                        },
+                    )
                 if exc.code == ErrorCode.SQL_FORBIDDEN:
                     await self._audit_forbidden(ctx, candidate.sql, exc, attempt + 1)
                 continue
@@ -400,6 +550,18 @@ class AgentTurnGenerator:
                     turn_id=str(ctx.turn_id),
                     attempt=attempt + 1,
                 )
+                if recorder is not None:
+                    await recorder.finish(
+                        status="failed",
+                        duration_ms=int((time.monotonic() - exec_started) * 1000),
+                        error_code=str(last_error.code),
+                        error_message=last_error.message,
+                        details={
+                            "reason": last_error.details.get("reason"),
+                            "attempt": attempt + 1,
+                            "generator": "agentscope",
+                        },
+                    )
                 continue
             finally:
                 if executor is not None:
@@ -412,10 +574,25 @@ class AgentTurnGenerator:
                 warnings=list(execution.warnings),
                 execution=execution,
             )
+            if recorder is not None:
+                await recorder.finish(
+                    status="ok",
+                    rewritten_sql=effective.guarded_sql,
+                    duration_ms=int((time.monotonic() - exec_started) * 1000),
+                    row_count=execution.row_count,
+                    details={
+                        "reason": "executed",
+                        "attempt": attempt + 1,
+                        "applied_policies": effective.applied_policies,
+                        "metrics": [str(item.get("code")) for item in intent.metrics],
+                        "tables": [str(item.get("table_name")) for item in intent.tables],
+                        "generator": "agentscope",
+                    },
+                )
             for event in await self._success_events(
                 ctx,
                 effective,
-                recorder,
+                recorder_inner,
                 chart_suggester,
                 started,
             ):
@@ -428,6 +605,27 @@ class AgentTurnGenerator:
                 details={"reason": "sql_generation_failed"},
             )
         code = ErrorCode.SQL_EXECUTION_FAILED if last_was_execution else ErrorCode(last_error.code)
+        if recorder is not None:
+            blocked = not last_was_execution and last_error.code in {
+                ErrorCode.SQL_FORBIDDEN,
+                ErrorCode.SQL_VALIDATION_FAILED,
+            }
+            await recorder.finish(
+                status="blocked" if blocked else "failed",
+                duration_ms=int((time.monotonic() - started) * 1000),
+                error_code=str(last_error.code),
+                error_message=last_error.message,
+                details={
+                    "reason": last_error.details.get("reason")
+                    or ("execution_failed" if last_was_execution else "sql_generation_failed"),
+                    "rule": last_error.details.get("rule"),
+                    "location": last_error.details.get("location"),
+                    "attempts": MAX_SQL_ATTEMPTS,
+                    "metrics": [str(item.get("code")) for item in intent.metrics],
+                    "tables": [str(item.get("table_name")) for item in intent.tables],
+                    "generator": "agentscope",
+                },
+            )
         yield _error(
             code,
             last_error.message,
@@ -467,18 +665,17 @@ class AgentTurnGenerator:
         }
         try:
             async with self.session_factory() as session:
-                session.add(
-                    AuditQueryLog(
-                        tenant_id=ctx.tenant_id,
-                        user_id=ctx.user_id,
-                        session_id=ctx.session_id,
-                        turn_id=ctx.turn_id,
-                        action="query.sql_forbidden",
-                        status="denied",
-                        resource_type="sql",
-                        resource_id=str(ctx.turn_id),
-                        detail=detail,
-                    )
+                record_audit(
+                    session,
+                    tenant_id=ctx.tenant_id,
+                    user_id=ctx.user_id,
+                    session_id=ctx.session_id,
+                    turn_id=ctx.turn_id,
+                    action="query.sql_forbidden",
+                    status="denied",
+                    resource_type="sql",
+                    resource_id=str(ctx.turn_id),
+                    detail=detail,
                 )
                 await session.commit()
         except Exception:

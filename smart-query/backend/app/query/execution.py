@@ -8,7 +8,8 @@ from typing import Any, Protocol
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
-from app.core.errors import SqlExecutionError
+from app.core.errors import DatasourceUnavailableError, SqlExecutionError
+from app.datasources.availability import query_availability
 from app.datasources.base import DatasourceAdapter, DatasourceTarget
 from app.datasources.registry import create_adapter
 from app.models.semantic import Datasource
@@ -19,6 +20,45 @@ class ExecutorProvider(Protocol):
     async def open(self, snapshot: dict[str, Any]) -> SelectExecutor: ...
 
     async def close(self, executor: SelectExecutor) -> None: ...
+
+
+def _unavailable(datasource: Datasource, reason: str) -> DatasourceUnavailableError:
+    return DatasourceUnavailableError(
+        "Datasource is not available for queries",
+        details={
+            "reason": reason,
+            "datasource_id": str(datasource.id),
+            "dialect": datasource.dialect,
+        },
+    )
+
+
+async def ensure_snapshot_queryable(session: AsyncSession, snapshot: dict[str, Any]) -> None:
+    """Reject a turn before any work if the release datasource is unavailable.
+
+    Turn creation and the executor provider both call this, so neither the HTTP
+    entry point nor a directly constructed provider/request can reach a Doris
+    adapter while the datasource is unverified.
+    """
+    try:
+        chosen = _choose_datasource(snapshot)
+    except SqlExecutionError:
+        # No datasource in the snapshot: the generator decides what to do.
+        return
+    raw_id = chosen.get("id")
+    if not raw_id:
+        return
+    try:
+        datasource_id = uuid.UUID(str(raw_id))
+    except (TypeError, ValueError):
+        return
+    row = await session.get(Datasource, datasource_id)
+    if row is None:
+        # Execution reports datasource_not_found with its own error.
+        return
+    available, reason = query_availability(row)
+    if not available:
+        raise _unavailable(row, reason or "datasource_unverified")
 
 
 class DatasourceExecutorProvider:
@@ -47,6 +87,11 @@ class DatasourceExecutorProvider:
                     "Release datasource is unavailable",
                     details={"reason": "datasource_not_found"},
                 )
+            # Last line of defence: even a caller that bypasses turn creation
+            # cannot open an unverified/unhealthy datasource.
+            available, reason = query_availability(row)
+            if not available:
+                raise _unavailable(row, reason or "datasource_unverified")
             target = DatasourceTarget(
                 dialect=row.dialect,
                 host=row.host,
@@ -86,4 +131,17 @@ def _choose_datasource(snapshot: dict[str, Any]) -> dict[str, Any]:
     return dict(datasources[0])
 
 
-__all__ = ["DatasourceExecutorProvider", "ExecutorProvider"]
+def datasource_id_from_snapshot(snapshot: dict[str, Any]) -> uuid.UUID | None:
+    """Best-effort datasource id for audit; invalid ids are simply omitted."""
+    try:
+        return uuid.UUID(str(_choose_datasource(snapshot).get("id")))
+    except (ValueError, TypeError, SqlExecutionError):
+        return None
+
+
+__all__ = [
+    "DatasourceExecutorProvider",
+    "ExecutorProvider",
+    "datasource_id_from_snapshot",
+    "ensure_snapshot_queryable",
+]

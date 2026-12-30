@@ -6,12 +6,12 @@ import { useAuthStore } from '@/stores/auth'
 
 const auth = useAuthStore()
 const router = useRouter()
-const email = ref('')
+const username = ref('')
 const password = ref('')
 
 async function onSubmit(): Promise<void> {
   try {
-    await auth.login(email.value, password.value)
+    await auth.login(username.value, password.value)
     await router.push('/')
   } catch {
     // Error message is exposed through the store for the template.
@@ -26,8 +26,8 @@ async function onSubmit(): Promise<void> {
 
     <form class="form" @submit.prevent="onSubmit">
       <label>
-        邮箱
-        <input v-model="email" type="email" autocomplete="username" required />
+        邮箱 / 用户名
+        <input v-model="username" type="text" autocomplete="username" required />
       </label>
       <label>
         密码

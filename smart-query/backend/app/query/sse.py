@@ -18,6 +18,8 @@ from starlette.requests import ClientDisconnect
 
 from app.core.errors import AppError, ErrorCode
 from app.core.logging import get_logger
+from app.mq.business_events import QUERY_SLOW_THRESHOLD_MS, build_terminal_events
+from app.mq.envelope import EventEnvelope
 from app.query.generators import TurnContext, TurnGenerator
 from app.schemas.query import (
     EVENT_ORDER,
@@ -34,6 +36,12 @@ logger = get_logger(__name__)
 
 class SseProtocolError(RuntimeError):
     """The generator broke the event contract."""
+
+
+class BusinessEventPublisher(Protocol):
+    """Tier B publisher surface; ``DirectEventPublisher`` satisfies it."""
+
+    async def publish(self, envelope: EventEnvelope) -> object: ...
 
 
 class TurnStateSink(Protocol):
@@ -71,6 +79,8 @@ class SseTurnStream:
         heartbeat_seconds: float,
         turn_timeout_seconds: float,
         terminal_audit_seconds: float,
+        event_publisher: BusinessEventPublisher | None = None,
+        slow_threshold_ms: float = QUERY_SLOW_THRESHOLD_MS,
     ) -> None:
         self.request = request
         self.generator = generator
@@ -79,6 +89,9 @@ class SseTurnStream:
         self.heartbeat_seconds = max(heartbeat_seconds, 0.001)
         self.turn_timeout_seconds = max(turn_timeout_seconds, 0.001)
         self.terminal_audit_seconds = max(terminal_audit_seconds, 0.0)
+        self.event_publisher = event_publisher
+        self.slow_threshold_ms = slow_threshold_ms
+        self._background: set[asyncio.Task[None]] = set()
 
     async def stream(self) -> AsyncIterator[bytes]:
         seq = 0
@@ -303,6 +316,7 @@ class SseTurnStream:
         answer: str | None = None
         latency_ms: int | None = None
         error_code: str | None = None
+        error_message: str | None = None
         usage: dict[str, Any] | None = None
         if isinstance(event, DoneEvent):
             latency_ms = event.latency_ms
@@ -310,6 +324,7 @@ class SseTurnStream:
         elif isinstance(event, ErrorEvent):
             status = "error"
             error_code = event.code
+            error_message = event.message
         elif isinstance(event, ClarifyEvent):
             status = "clarify"
             answer = event.question
@@ -327,7 +342,57 @@ class SseTurnStream:
                 "sse_turn_finish_persist_failed",
                 turn_id=str(self.context.turn_id),
             )
-        return format_event(event.event_name, self._payload(len(event_names) - 1, event))
+        frame = format_event(event.event_name, self._payload(len(event_names) - 1, event))
+        # Tier B send is scheduled, never awaited: the frame above goes to the
+        # client first, and a dead broker cannot hold the stream open.
+        self._schedule_terminal_events(
+            status=status,
+            latency_ms=latency_ms,
+            error_code=error_code,
+            error_message=error_message,
+            usage=usage,
+        )
+        return frame
+
+    def _schedule_terminal_events(
+        self,
+        *,
+        status: str,
+        latency_ms: int | None,
+        error_code: str | None,
+        error_message: str | None,
+        usage: dict[str, Any] | None,
+    ) -> None:
+        if self.event_publisher is None:
+            return
+        events = build_terminal_events(
+            self.context,
+            status=status,
+            latency_ms=latency_ms,
+            error_code=error_code,
+            error_message=error_message,
+            usage=usage,
+            slow_threshold_ms=self.slow_threshold_ms,
+        )
+        if not events:
+            return
+        task = asyncio.create_task(self._publish_terminal_events(events))
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
+    async def _publish_terminal_events(self, events: list[EventEnvelope]) -> None:
+        assert self.event_publisher is not None
+        for envelope in events:
+            try:
+                await self.event_publisher.publish(envelope)
+            except Exception:
+                # The publisher already retries and counts drops; anything that
+                # escapes here is logged, never re-raised into the stream.
+                logger.exception(
+                    "sse_business_event_publish_failed",
+                    turn_id=str(self.context.turn_id),
+                    event_type=envelope.event_type,
+                )
 
     async def _audit_after_terminal(self, iterator: AsyncGenerator[TurnEvent, None]) -> None:
         if self.terminal_audit_seconds <= 0:
@@ -363,4 +428,11 @@ class SseTurnStream:
             await asyncio.sleep(0.02)
 
 
-__all__ = ["SseProtocolError", "SseTurnStream", "TurnStateSink", "format_event", "format_ping"]
+__all__ = [
+    "BusinessEventPublisher",
+    "SseProtocolError",
+    "SseTurnStream",
+    "TurnStateSink",
+    "format_event",
+    "format_ping",
+]

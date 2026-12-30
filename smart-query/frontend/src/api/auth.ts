@@ -41,15 +41,16 @@ export interface PermissionsResponse {
   perm_fingerprint: string | null
 }
 
+/** LoginRequest accepts only `username` (email-shaped values are allowed). */
 export async function login(
-  email: string,
+  username: string,
   password: string,
   tenantCode?: string,
 ): Promise<TokenResponse> {
   return apiRequest<TokenResponse>('admin', '/auth/login', {
     method: 'POST',
     body: {
-      email,
+      username,
       password,
       ...(tenantCode ? { tenant_code: tenantCode } : {}),
     },
