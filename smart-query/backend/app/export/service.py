@@ -21,6 +21,7 @@ from app.export import activities
 from app.export.activities import ExportDependencies, ExportPrincipal, guard_identity
 from app.models.query import ExportTask, QuerySession, QuerySql, QueryTurn
 from app.models.semantic import Release
+from app.query.execution import ensure_snapshot_queryable
 from app.schemas.export import ExportCreate
 from app.services.audit import record_audit
 from app.sqlguard.guard import Dialect
@@ -170,6 +171,10 @@ async def prepare_export(
             )
         )
         release_snapshot = dict(snapshot or {})
+    # Refuse an unavailable release datasource before any ExportTask/audit row
+    # exists (the activities also re-check, but that path has already persisted
+    # a pending task and, in Temporal mode, would leave it failed).
+    await ensure_snapshot_queryable(session, release_snapshot)
     dialect = normalize_dialect(sql_row.dialect)
     # Re-run the IR safety layer for the *current* snapshot/permissions; the
     # digest is what every activity re-verifies before executing.
@@ -344,10 +349,21 @@ def to_app_error(exc: BaseException) -> AppError:
     except ValueError:
         code = ErrorCode.SQL_EXECUTION_FAILED
     message = str(getattr(exc, "message", None) or exc)
+    # Preserve the activity's own reason (e.g. datasource_unverified) instead of
+    # flattening every failure to export_failed: the query plane already tells
+    # clients which reason is actionable, and exports must not lose it.
+    details: dict[str, Any] = {"reason": "export_failed"}
+    raw_details = getattr(exc, "details", None)
+    if isinstance(raw_details, (tuple, list)) and raw_details:
+        first = raw_details[0]
+        if isinstance(first, dict):
+            reason = first.get("reason")
+            if isinstance(reason, str) and reason:
+                details["reason"] = reason
     return AppError(
         message,
         code=code,
-        details={"reason": "export_failed"},
+        details=details,
         http_status=_HTTP_STATUS.get(code, status.HTTP_500_INTERNAL_SERVER_ERROR),
     )
 

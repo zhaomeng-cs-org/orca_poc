@@ -941,3 +941,20 @@ async def test_export_api_revoked_permission_fails_before_any_execution(
     )
     assert response.status_code in {401, 403}, response.text
     assert dataset.calls == []
+
+
+def test_to_app_error_preserves_the_activity_reason() -> None:
+    """A failed page's own reason must not be flattened to export_failed."""
+    unavailable = ApplicationError(
+        "Datasource is not available for queries",
+        {"code": str(ErrorCode.VALIDATION_FAILED), "reason": "datasource_unverified"},
+        non_retryable=True,
+        type=str(ErrorCode.VALIDATION_FAILED),
+    )
+    mapped = service.to_app_error(unavailable)
+    assert mapped.details["reason"] == "datasource_unverified"
+    assert mapped.code == ErrorCode.VALIDATION_FAILED
+
+    # Anything without a reason keeps the historical fallback.
+    fallback = service.to_app_error(RuntimeError("boom"))
+    assert fallback.details["reason"] == "export_failed"

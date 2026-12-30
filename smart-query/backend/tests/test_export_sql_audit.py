@@ -6,6 +6,7 @@ import uuid
 from typing import Any
 
 import pytest
+from app.core.errors import ErrorCode
 from app.export import activities, service
 from app.export.activities import ExportDependencies, ExportPrincipal
 from app.export.gateway import TemporalGateway
@@ -419,3 +420,51 @@ async def test_openapi_exposes_reguard_fields(query_client: AsyncClient) -> None
     assert {"re_guarded", "policy_diff"} <= set(detail_props)
     assert "re_guarded" in launch_props
     assert "policy_diff" not in launch_props
+
+
+class _ExplodingPageExecutor(FakeDatasetExecutor):
+    """COUNT succeeds; the page query raises a non-ApplicationError crash."""
+
+    async def run_select(
+        self,
+        sql: str,
+        params: tuple[Any, ...] = (),
+        row_limit: int | None = None,
+    ) -> Any:
+        if "__smq_count" in sql:
+            return await super().run_select(sql, params, row_limit)
+        raise RuntimeError("driver exploded outside the AppError mapping")
+
+
+async def test_non_application_error_page_crash_is_still_audited(
+    query_app: FastAPI,
+    audit_owner: uuid.UUID,
+) -> None:
+    release_id = await _create_release(query_app, SNAPSHOT)
+    deps = ExportDependencies(
+        settings=query_app.state.settings,
+        session_factory=query_app.state.session_factory,
+        storage=FakeStorage(),
+        executor_provider=FakeProvider(_ExplodingPageExecutor(_rows(5))),
+    )
+    activities.configure(deps)
+    task_id = await _create_task(
+        query_app,
+        user_id=audit_owner,
+        release_id=release_id,
+        page_size=2,
+    )
+    payload = {"task_id": str(task_id)}
+    await activities.plan_pages(payload)
+
+    with pytest.raises(RuntimeError, match="driver exploded"):
+        await activities.fetch_page({**payload, "page_no": 1, "page_size": 2})
+
+    rows = await _export_rows(query_app, task_id)
+    assert len(rows) == 2
+    assert rows[0].page_no == 0  # successful COUNT(*)
+    failed = rows[1]
+    assert failed.page_no == 1
+    assert failed.error_code == str(ErrorCode.SQL_EXECUTION_FAILED)
+    assert "RuntimeError: driver exploded" in (failed.error_message or "")
+    assert failed.executed_sql is None

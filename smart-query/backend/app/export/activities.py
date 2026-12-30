@@ -563,6 +563,19 @@ async def fetch_page(payload: dict[str, Any]) -> dict[str, Any]:
             error_message=str(exc)[:2000],
         )
         raise
+    except Exception as exc:
+        # Non-ApplicationError crashes (driver/programming errors) are not
+        # mapped by _execute_wrapper; they must still leave one append-only
+        # row, because every executed page is supposed to be audited.
+        await _record_failed_page(
+            deps,
+            task,
+            page_no=page_no,
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            error_code=str(ErrorCode.SQL_EXECUTION_FAILED),
+            error_message=f"{type(exc).__name__}: {exc}"[:2000],
+        )
+        raise
     duration_ms = int((time.perf_counter() - started) * 1000)
     columns = [str(column) for column in execution.columns]
     rows = [[format_cell(row.get(column)) for column in columns] for row in execution.rows]

@@ -55,6 +55,11 @@ class Datasource(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
     verification_status: Mapped[str] = mapped_column(
         String(16), nullable=False, server_default="unverified"
     )
+    #: SHA-256 of the connection coordinates last admitted by the server
+    #: (creation or a successful probe). A mismatch takes the datasource out of
+    #: the query plane until it is re-probed; NULL only for rows that predate
+    #: this column. Never exposed by the API.
+    config_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 class SemanticModel(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):

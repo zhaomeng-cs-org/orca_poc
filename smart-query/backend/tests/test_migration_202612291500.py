@@ -83,7 +83,7 @@ def test_upgrade_head_has_single_head(migrated_database: None) -> None:
     output = _run_alembic("heads")
     heads = [line for line in output.splitlines() if "(head)" in line]
     assert len(heads) == 1, output
-    assert "202612291600" in heads[0]
+    assert "202612301000" in heads[0]
 
 
 def test_audit_columns_and_unique_turn_id(migrated_database: None) -> None:

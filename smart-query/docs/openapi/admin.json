@@ -7322,7 +7322,7 @@
                 }
               }
             },
-            "description": "资源冲突（如数据源代码重复/仍被引用）"
+            "description": "修改 dialect 时，若该数据源已被任一 release 快照引用则拒绝（SMQ-DS-006，error.details.reason = datasource_referenced_by_release）"
           },
           "413": {
             "content": {
