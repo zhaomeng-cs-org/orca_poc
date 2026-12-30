@@ -18,7 +18,10 @@
   只拉到一个等于没有（`minio-init` 会失败）。
 - [ ] **代理与镜像源**：构建机与集群节点能访问 Python/Node 依赖源；`backend/uv.lock`
   **不在 git 中**（仓库代理限制），构建前先 `cd backend && uv lock`，否则
-  `uv sync --frozen` 会因缺锁文件失败。
+  `uv sync --frozen` 会因缺锁文件失败。前端 lock 的 `resolved` 指内网镜像
+  （`mirrors.tools.huawei.com`）：**CI 验证的是公网源安装，内网源安装没有在 CI 覆盖**；
+  首次在内网构建/部署前必须人工执行 `cd frontend && npm ci --no-audit --no-fund`，
+  判据与失败回退见第 2 节第 10 步和 4-4。
 - [ ] **Temporal**：集群可达，`SMQ_TEMPORAL_NAMESPACE`（默认 `smart-query`）已创建；
   PostgreSQL 中 `temporal` / `temporal_visibility` **独立 database** 已存在
   （`deploy/postgres/init-temporal.sql` 只在全新数据卷初始化时执行，老卷要手工 `createdb`）。
@@ -38,68 +41,70 @@
 - [ ] **镜像标签**：`smq/backend:${VERSION}` 与 `smq/frontend:${VERSION}` 用同一个
   `VERSION` 构建并推送；K8s 的 `kustomization.yaml` 与 compose 的 `VERSION` 一致。
 
-## 二、必须人工确认的操作
+## 二、必须人工确认的操作（按顺序执行，每步都有判据）
 
-- [ ] **首次发布 + 激活**：先跑迁移 Job（`kubectl apply -f deploy/k8s/migrate-job.yaml`，
-  等 `condition=complete`），再滚动 Deployment。首次登录后确认 26 个权限点、`super_admin`
-  角色、默认租户已 seed；发布一个 release 并**激活**，确认 `cp_outbox` 同事务写入、
-  relay 投递成功（`/healthz.outbox.pending_total` 回落到 0）、query-svc 的
-  `/healthz.release_sync` 前进。
-- [ ] **首次导出**：在浏览器从预签名 URL **手动点开**，确认：
-  - URL 域名对客户端可达（不是容器内 `minio:9000`）；
-  - 下载到完整 CSV（含 UTF-8 BOM、表头、行数正确）；
-  - 15 分钟后同一 URL 返回 403，重新轮询进度接口能拿到新链接。
-  任何一步失败都不要继续放量。
-- [ ] **DLQ 重放**：先演练再执行。**注意**：仓库目前**没有实现** `smq-dlq` CLI
-  （README §10 中的 `smq-dlq replay --dry-run` 是约定的运维接口名，不是现有命令）。
-  首次上线前必须由 owner 决定：实现该工具，或使用等价 `mqadmin` 流程（查
-  `%DLQ%<group>` 条数与 event_type → 人工构造重投 → 观察去重键不重复写审计）。
-  无论哪种，都必须先 `--dry-run`/只读盘点，禁止直接批量重放。
-- [ ] **权限变更后的指纹刷新**：修改角色/权限后，确认调用 `invalidate_permissions()`
-  （管理接口或部署脚本），旧 access token 在 TTL 内不应继续持有旧权限。抽查一个用户：
-  改权限 → 立即用旧 token 请求 → 期望 `401 SMQ-AUTH-006`。
-- [ ] **导出审计表增长**：上线后每日看 `dp_export_sql` 行数与磁盘增量，
-  以及 `dp_query_sql` 增长。M3 **没有清理作业**（append-only，保留策略未定），
-  必须在上线前确定保留天数与归档方式，否则磁盘会先于业务告警。
-- [ ] **中间件健康**：`/healthz` 的 `checks.database`、`checks.redis`、
-  `outbox.pending_stuck_over_2m`、`mq_consumer.status` 全部为 healthy；
-  readiness 不通过时不要把 Pod 加回 Service。
+顺序不能反：先迁移，再 seed/登录，再发布+激活，最后才开问数与导出。每一步“判据”不满足
+就停在这一步，不要带着半成品继续。
 
-## 三、已知未验证项及风险后果
+1. [ ] **迁移 Job 完成**：`kubectl apply -f deploy/k8s/migrate-job.yaml`，等
+   `condition=complete`。判据：`SELECT version_num FROM alembic_version;` 只有**一行**，
+   且等于 `alembic heads` 的单一 head（`202612291600`）；多行即失败，不得继续滚动。
+2. [ ] **seed 与登录**：启动 admin-svc 后确认默认租户、`super_admin` 角色、26 个权限点已
+   seed；用 bootstrap 管理员登录。判据：`POST /api/v1/admin/auth/login` 返回 200；
+   `/api/v1/admin/permissions` 条数为 26；管理员能看到 `datasource:write` 等权限。
+3. [ ] **首次发布 + 激活**：创建一个只含 PG 数据源的 release，publish 后激活到租户。
+   判据：publish 返回 200 且 gate 全过；`cp_release_activation` 中该 target 只有一条
+   `is_current=true`；`/healthz.outbox.pending_total` 在 60s 内回落到 0；
+   `/healthz.release_sync` 的时间戳前进。任何一项不满足都不要创建用户会话。
+4. [ ] **首次问数（真实 PG）**：创建一个 session 并提一个已知答案的问题。判据：SSE 依次
+   收到 `accepted → … → done`，`dp_query_turn.status=done`，结果行数与手工 SQL 一致。
+5. [ ] **首次导出（真实 MinIO 时）**：浏览器手动点开预签名 URL。判据：HTTP 200、
+   下载 CSV 行数/表头正确、UTF-8 BOM 存在；**15 分钟后同一 URL 返回 403**；重新轮询进度
+   接口能拿到新链接并下载成功。任何一步失败即停止放量（止损见表 4-1）。
+6. [ ] **SSE 长连接**：浏览器 DevTools 的 Network → `event-stream`。判据：事件逐条到达
+   （不是一次性成批），单条间隔 < 60s，连接未在 60s 被 Nginx 掐断。
+7. [ ] **健康检查**：`/healthz` 的 `checks.database`、`checks.redis`、
+   `outbox.pending_stuck_over_2m`、`mq_consumer.status` 全部 healthy。判据：readiness
+   通过；不通过时不要把 Pod 加回 Service。
+8. [ ] **DLQ 演练**：先只读盘点 `%DLQ%<group>` 条数与 event_type，再演练一次人工重投。
+   判据：盘点不写库；重投后 Redis 去重键存在、审计不重复；`smq-dlq` CLI **不存在**，
+   必须用等价的 `mqadmin` 流程（见 4-9）。
+9. [ ] **权限变更指纹**：改一个用户的角色，确认调用 `invalidate_permissions()`。判据：
+   用**修改前**的 access token 立即请求 → 期望 `401 SMQ-AUTH-006`，而不是继续持有旧权限。
+10. [ ] **内网 npm 安装（构建机，首次部署必做）**：`cd frontend && npm ci --no-audit --no-fund`。
+    判据：退出码 0，`npm ls --depth=0` 无 missing/invalid，`git status --porcelain -- frontend/package-lock.json`
+    为空。CI 只验证公网源（见 4-4），这一步不能省。
 
-逐条格式：**没验什么 → 可能出什么问题 → 出问题怎么发现**。
+## 三、owner 期限式提问（可直接原文发出）
 
-1. **没在真实 MinIO 上验预签名**（只用 FakeStorage/moto）→ bucket 策略或外部域名配错时，
-   导出链接返回 403 或指向不可达的 `minio:9000` → 发现方式：首次导出后**手动点开链接**；
-   日常看导出任务 `succeeded` 但用户下载失败的比例。
-2. **没在真实 Doris 上跑五项 smoke**（仅 mock）→ SQL 方言/类型/超时行为与 mock 不一致，
-   问数报错或静默返回错误结果 → 发现方式：接入后逐条执行五项 smoke；看
-   `SMQ-DP-*` 错误率与 datasource `verification_status`。
-3. **没在真实 Temporal + MinIO + Nginx 拓扑跑端到端导出**（仅 ASGI + FakeStorage）→
-   任务卡在 Temporal、worker 拿不到任务、Nginx 提前断流 → 发现方式：上线后首个导出
-   全链路计时；`/healthz` 的 Temporal 503、worker 日志、Nginx `upstream_response_time`。
-4. **Nginx SSE 配置只做了 `nginx -t` 语法检查**（未做真实长连接压测）→ 事件成批到达或连接在
-   60s 被掐断，前端表现为“转圈很久然后失败” → 发现方式：浏览器 DevTools 看事件到达时间；
-   对照 `proxy_read_timeout 60s` 与后端同步执行 20s 硬上限。
-5. **没有真实浏览器 E2E**（只有 Vitest + 构建）→ 登录态、路由、SSE 渲染在真实浏览器
-   可能出问题 → 发现方式：上线前用真实浏览器按“登录→问数→导出”走一遍；观察前端错误上报。
-6. **前端未展示 `re_guarded` / `policy_diff`** → 运维/评审无法从页面判断导出为何与轮次 SQL
-   不同，容易误判为篡改 → 发现方式：查 `dp_export_sql` 与导出详情 API；在页面补齐前
-   把这一点写进操作手册。
-7. **`dp_export_sql` 无清理作业** → 表无限增长，磁盘/备份窗口先出问题 → 发现方式：
-   每日行数与表大小监控；设置容量告警。
-8. **`smq-dlq` CLI 不存在** → 出现 DLQ 时运维按文档执行会“命令找不到”，延误处理 →
-   发现方式：上线前演练一次；在 runbook 中改成实际可执行的 `mqadmin` 步骤或先实现工具。
-9. **multipart 三文件导入前端未做**（页面只有单文件）→ 需要 tables/columns/metrics 分文件
-   导入时只能走 API，误操作会得到 422 → 发现方式：导入失败的错误码与表单提示；
-   培训/文档注明 API 用法。
-10. **表/字段页面级 CRUD 未做** → 运营想改单个字段只能重新导入，容易覆盖模型 → 发现方式：
-    导入审计与版本 diff；上线前明确“改语义层走导入”的流程。
-11. **单 broker / 单副本中间件（本地 compose 拓扑）** → broker 或 MinIO 挂掉时导出/事件
-    中断；生产必须用 HA 拓扑，不要照搬 compose → 发现方式：`/healthz.mq_consumer` 的
-    `stall_reason`、DLQ 条数、Temporal 任务积压。
-12. **`backend/uv.lock` 不在 git** → 新构建机直接 `docker build` 会失败；即使生成，锁文件
-    与开发机也可能不同 → 发现方式：构建日志中 `uv sync --frozen` 的报错；CI 的
-    `uv lock --check`。生产构建必须使用与 CI 相同的锁文件产物。
-13. **镜像来自 Docker Hub/Quay 的 403 环境** → 拉不到 `postgres/redis/temporal/rocketmq/minio`
-    时整栈起不来 → 发现方式：`docker compose up` 的 pull 错误；提前准备离线 tar/私有仓库。
+> Doris 与 MinIO 真实实例：请在 **2026-01-09** 前提供可访问实例与凭据（走 secret_ref）。
+> 若到期未提供，我们将按以下方案交付并明示风险：
+> ① MinIO/S3 导出按 S3 兼容接口交付，预签名仅在 moto 下验证，真实预签名未验，上线后首次
+> 配置需运维手工验证；
+> ② Doris 方言适配保留但五项 smoke 未验，产品侧标注“仅 PG 已验证”，Doris 路由默认关闭
+> 直到 smoke 通过。
+
+到期未提供时，上表的方案即视为 owner 已确认的交付口径；运维按第 4 节对应行执行止损，
+交付报告必须原样引用本节。
+
+## 四、已知未验证项及后果（最坏会发生什么 + 发生时怎么止损）
+
+每条三列缺一不可：只看后果没有止损的清单是吓人用的，不是给运维用的。
+
+| # | 未验证项 | 最坏会发生什么 | 怎么发现 | 止损动作 |
+| --- | --- | --- | --- | --- |
+| 4-1 | MinIO 真实预签名 / 镜像 403（只验过 FakeStorage、moto） | 首次导出预签名链接 **404 / 403 / 域名不可达**（指向容器内 `minio:9000` 或 bucket 策略错）；`minio/minio`、`minio/mc` 拉不到时整栈起不来 | 首次导出人工点开链接；`docker compose up` 的 pull 错误；导出任务 `succeeded` 但用户下载失败的比例 | **切本地卷兜底**：导出落本地磁盘卷，运维按工单手工拷贝给用户；镜像改用离线 tar / 私有仓库，镜像未就绪不放量 |
+| 4-2 | Doris 五项真实 smoke（全 mock） | 真实 2.1 上 SQL 方言/类型/超时/取消行为与 mock 不一致，问数报错或**静默返回错误结果** | datasource 仍是 `unverified`；`SMQ-DS-*` / `SMQ-DP-*` 错误率；adapter 日志 | **Doris 路由默认关闭**：保持 `verification_status=unverified` → `query_available=false`，turn 直接 422；产品标注“仅 PG 已验证”；smoke 全过后再人工置 verified |
+| 4-3 | Temporal + MinIO + Nginx 真实拓扑导出 | 任务卡在 Temporal、worker 拿不到任务、Nginx 提前断流，导出永远不完成或链接失效 | 首个导出全链路计时；`/healthz` 的 Temporal 503；worker 日志；Nginx `upstream_response_time` | 关闭导出入口（或只保留小文件同步导出），回退上一版本；用 `deploy/docker-compose.full.yml` 复现并修复后再开 |
+| 4-4 | 内网 npm 源安装（CI 不覆盖） | 内网构建机 `npm ci` 因镜像不可达/缺包失败，前端镜像构建不出来；有人为过构建改 lock 导致两套源漂移 | 构建日志出现 `ENOTFOUND`/`EINTEGRITY`；`git status --porcelain -- frontend/package-lock.json` 非空 | 按 README §11：`npm cache clean --force` 重试 → 查镜像可达与 lock 未改 → 仍失败则记录 debug log 找运维；**不改 lock、不跳 integrity**，必要时临时公网源构建并标注产物不可作为发布基准 |
+| 4-5 | CI 现场生成锁文件（上游发新版致构建漂移） | 同一 commit 两次 CI 解析出不同间接依赖，某天突然红或产物行为变化；git 依赖构建期缺包直接装不上 | CI 红在 `ci-deps-backend`；对比两次 run 的包版本；`uv lock --check` | 用 ADR-0009 的 `extra-build-dependencies` 固定关键包；把失败版本临时 pin 住并开 ADR 重评；长期改为提交 `uv.lock` 或预构建 wheel |
+| 4-6 | Nginx SSE 配置只做过 `nginx -t` | 事件成批到达或连接 60s 被掐断，前端表现为“转圈很久然后失败” | 浏览器 DevTools 事件到达时间；Nginx `proxy_read_timeout` | 调 `proxy_buffering off` / `proxy_read_timeout`，回滚上一版 nginx.conf，验证后重新灰度 |
+| 4-7 | 真实浏览器 E2E 未做 | 登录态、路由、SSE 渲染在真实浏览器出错，Vitest 全绿也发现不了 | 上线前人工“登录→问数→导出”走查；前端错误上报 | 回滚前端镜像到上一版；修复后先灰度一个用户再放量 |
+| 4-8 | 单 broker / 单副本 compose 拓扑 | broker 或 MinIO 挂掉时导出/事件中断，生产照搬 compose 会直接停服 | `/healthz.mq_consumer` 的 `stall_reason`、DLQ 条数、Temporal 积压 | 生产必须 HA；故障时先切只读/停止导出，按 MQ runbook 重启并观察 `outbox.pending_stuck_over_2m` |
+| 4-9 | `smq-dlq` CLI 不存在 | 出现 DLQ 时运维按文档执行“命令找不到”，延误处理 | 上线前演练一次 | 改用等价 `mqadmin` 只读盘点 + 人工重投（先 dry-run），禁止批量自动重放；owner 决定是否实现 CLI |
+| 4-10 | `dp_export_sql` / `dp_query_sql` 无清理作业 | 表无限增长，磁盘/备份窗口先于业务告警耗尽 | 每日行数与表大小监控 | 上线前定保留天数；手工归档/分区，设置容量告警；扩容只能临时顶住 |
+| 4-11 | 前端未展示 `re_guarded` / `policy_diff` | 运维/评审无法从页面判断导出为何与轮次 SQL 不同，误判为篡改 | 查 `dp_export_sql` 与导出详情 API | 在页面补齐前把“查审计表/API”写进操作手册；不要据此直接回滚 |
+| 4-12 | 生产构建机无 `backend/uv.lock` | `docker build` 在 `uv sync --frozen` 处失败；现场生成的锁与开发机不同 | 构建日志；`uv lock --check` | 用与 CI 相同流程现场 `uv lock` 构建；把生成的锁作为产物随镜像 tag 记录，失败不重试到“碰运气” |
+
+> 说明：`m3-acceptance.md` 的 CI 结果（run 52663947650 四 job 全绿）只覆盖自动化检查，
+> **不覆盖上表任何一项**；CI 绿不等于这些外部依赖已验证。

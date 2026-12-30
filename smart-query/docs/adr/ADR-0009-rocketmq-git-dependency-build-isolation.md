@@ -66,6 +66,16 @@ rocketmq-python-client @ git+https://github.com/apache/rocketmq-clients.git@2297
 5. **检查项不放宽**：这套配置只影响依赖安装阶段，ruff / mypy / pytest / 前端
    lint·typecheck·test·build 一项不减。
 
+## 可复现性边界（锁文件未入库时必须写明）
+
+**锁文件未入库，CI 的可复现性依赖“固定 commit + 依赖版本上限”**：git 依赖本身钉在
+`22971d39…`，但它的构建依赖与间接依赖仍由 `pyproject.toml` 的版本区间在**每次 CI 运行时**
+重新解析。上游发布新版本会改变 CI 时刻的解析结果（同一 commit 的代码也可能装出不同的
+protobuf/gRPC 版本），因此“同 commit 必得同依赖集”**不成立**。缓解是
+`extra-build-dependencies` 把关键包（grpcio / grpcio-tools / protobuf / opentelemetry-*）
+显式固定在下限，并保留 `uv lock --check`；但这只能收窄漂移，不能消除。
+真正消除要等锁文件可入库（见“何时重评”第 1 条）。
+
 ## 后果
 
 - **好处**：仓库能自洽——干净 checkout 的 CI 可独立生成锁文件并跑全量检查；git 依赖固定
@@ -92,6 +102,24 @@ rocketmq-python-client @ git+https://github.com/apache/rocketmq-clients.git@2297
 - **失败可见**：安装阶段失败会以 `make ci-deps-backend` 明确报错，不会被后续测试掩盖。
 - **记录在案**：`docs/ci-first-run.md` 保留首次失败原文、本机复现步骤与探针结果，任何人可
   复核这条链路为什么长这样。
+
+## 中期收口（不要让它变成永久两套源）
+
+CI 现在的做法是“runner 工作区把内网镜像 URL 临时重写为公网 registry + integrity 比对”
+（`scripts/ci-npm-install.sh`、`scripts/ci-lock-integrity.mjs`），锁文件本身保持内网镜像。
+这是**过渡方案**，不是终态：两套源意味着 CI 验的安装路径与内网构建机不同，任何一侧变化都
+可能只在另一侧暴露。必须在下面两条里选一条收口：
+
+| 方案 | 内容 | 责任方 | 触发条件 |
+| --- | --- | --- | --- |
+| A. 镜像白名单 | 请运维把 `mirrors.tools.huawei.com` 对 GitHub 托管 runner 的出网放行（DNS + HTTPS），CI 直接用 lock 的内网地址，删掉重写与 integrity 比对 | 运维 / 网络 | 下一次网络策略评审，或**2026-03-31** 前，以先到者为准 |
+| B. vendor 关键依赖 | 把前端依赖 tarball（或 `pnpm`/离线 store）落到双方都能访问的内部制品库/仓库内，lock 指向该地址 | 交付 + 运维 | 方案 A 被拒，或镜像 SLA 不能满足 CI 稳定性要求时立即启动 |
+
+- **触发条件（硬性）**：M3 上线前必须给出 A 或 B 的决定与 owner；若到期仍未决定，本条在两套源
+  状态下继续发布时必须在交付报告里显式标注风险，不能默认“CI 绿 = 内网安装已验证”。
+- 方案 A 完成后：删除 `ci-npm-install.sh` 的 URL 重写与 integrity 比对，CI 直接
+  `npm ci`；同时保留“首次内网部署人工 `npm ci`”的检查项直到两套源真正合并。
+- 方案 B 完成后：`resolved` 指向内部制品库，仍需 integrity 校验，但不再依赖公网。
 
 ## 未采纳的方案
 

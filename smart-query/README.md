@@ -927,6 +927,21 @@ make mq-down
 - `backend/uv.lock` **不入库**：仓库所在网络的 git 代理限制单次上传约 100KB，`uv.lock`（约 364KB）推送被拒（`OversizedFiles`）。本地/CI 需要时用 `uv lock` 自行生成。
 - **CI 已落地**：`make ci` 是唯一实现，`.github/workflows/ci.yml` 的四个 job（ruff+mypy / 前端 lint+typecheck+test+build / `pytest -n 4` / 契约漂移）各自只调用对应的 `make ci-*` 子目标，不再重写命令。CI 先执行 `uv lock` 生成锁文件，再 `uv sync --locked` 安装，最后 `uv lock --check` 校验；锁文件仍不入库（同上一条代理限制）。**CI 已首次运行并通过**（run 52663947650，四个 job 全绿），本地 `make ci` 亦通过，记录见 [`docs/ci-first-run.md`](docs/ci-first-run.md)。
 - 前端 `frontend/package-lock.json` 已入库，`npm ci` 可复现安装。
+- **npm 两套源（必须知道）**：lock 里的 `resolved` 指向内网镜像
+  `https://mirrors.tools.huawei.com/npm/`（334 条）。GitHub 托管 runner 解析不到该域名，
+  所以 CI 在 runner 工作区把 URL 临时重写为 `https://registry.npmjs.org/`，并用
+  `scripts/ci-lock-integrity.mjs` 逐包比对重写前后的 integrity（不一致即失败并列出差异包），
+  安装后从 git 还原 lock 并断言干净。因此：
+  - **CI 验证的是“公网源安装”；内网源安装在 CI 没有覆盖。**
+  - 首次在内网构建机/部署环境安装前，必须人工执行一次
+    `cd frontend && npm ci --no-audit --no-fund`（使用 lock 里的内网镜像）。
+  - 失败时按顺序回退：① `npm cache clean --force` 后重试 `npm ci`；② 确认镜像域名可达、
+    lock 未被改动（`git status --porcelain frontend/package-lock.json` 应为空）；
+    ③ 仍失败则**不要**改 lock 绕过，记录 npm debug log
+    （`~/.npm/_logs/*-debug-0.log`）并联系运维处理镜像，或临时用可访问的公网源
+    `npm install --no-audit --no-fund` 完成构建并在变更记录中写明（产物不可作为发布基准）。
+  - 中期收口见 `docs/adr/ADR-0009-...`“中期收口”一节：镜像白名单或 vendor，二者都不做则
+    两套源会一直存在。
 
 ## 12. lint / 类型检查
 
