@@ -468,3 +468,142 @@ async def test_non_application_error_page_crash_is_still_audited(
     assert failed.error_code == str(ErrorCode.SQL_EXECUTION_FAILED)
     assert "RuntimeError: driver exploded" in (failed.error_message or "")
     assert failed.executed_sql is None
+
+
+def _explode_format_cell(value: Any) -> str:
+    raise ValueError(f"cannot format cell {value!r}")
+
+
+async def test_permission_failure_page_leaves_exactly_one_null_sql_row(
+    query_app: FastAPI,
+    audit_owner: uuid.UUID,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The pre-existing permission failure path is unchanged: one NULL-SQL row."""
+    release_id = await _create_release(query_app, SNAPSHOT)
+    dataset = FakeDatasetExecutor(_rows(5))
+    deps = ExportDependencies(
+        settings=query_app.state.settings,
+        session_factory=query_app.state.session_factory,
+        storage=FakeStorage(),
+        executor_provider=FakeProvider(dataset),
+    )
+    activities.configure(deps)
+    task_id = await _create_task(
+        query_app,
+        user_id=audit_owner,
+        release_id=release_id,
+        page_size=2,
+    )
+    payload = {"task_id": str(task_id)}
+    await activities.plan_pages(payload)
+
+    async def revoked(*args: Any, **kwargs: Any) -> None:
+        raise activities._permission_revoked("query:export_revoked")
+
+    monkeypatch.setattr(activities, "_recheck_permission", revoked)
+    with pytest.raises(ApplicationError) as caught:
+        await activities.fetch_page({**payload, "page_no": 1, "page_size": 2})
+    assert caught.value.type == str(ErrorCode.PERMISSIONS_CHANGED)
+    assert all("__smq_count" in sql for sql, _, _ in dataset.calls)
+
+    rows = await _export_rows(query_app, task_id)
+    assert [row.page_no for row in rows] == [0, 1]
+    failed = rows[1]
+    assert failed.executed_sql is None
+    assert failed.details["audit_kind"] == "page"
+    assert "stage" not in failed.details  # permission path keeps its old shape
+    assert failed.error_code == str(ErrorCode.PERMISSIONS_CHANGED)
+
+
+async def test_format_failure_after_execution_still_records_the_executed_sql(
+    query_app: FastAPI,
+    audit_owner: uuid.UUID,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The page SQL ran; a formatting crash must keep that SQL in the audit row."""
+    release_id = await _create_release(query_app, SNAPSHOT)
+    dataset = FakeDatasetExecutor(_rows(5))
+    deps = ExportDependencies(
+        settings=query_app.state.settings,
+        session_factory=query_app.state.session_factory,
+        storage=FakeStorage(),
+        executor_provider=FakeProvider(dataset),
+    )
+    activities.configure(deps)
+    task_id = await _create_task(
+        query_app,
+        user_id=audit_owner,
+        release_id=release_id,
+        page_size=2,
+    )
+    payload = {"task_id": str(task_id)}
+    await activities.plan_pages(payload)
+
+    monkeypatch.setattr(activities, "format_cell", _explode_format_cell)
+    with pytest.raises(ValueError, match="cannot format cell"):
+        await activities.fetch_page({**payload, "page_no": 1, "page_size": 2})
+
+    page_calls = [sql for sql, _, _ in dataset.calls if "__smq_count" not in sql]
+    assert len(page_calls) == 1  # the page really reached the adapter
+
+    rows = await _export_rows(query_app, task_id)
+    assert [row.page_no for row in rows] == [0, 1]
+    count_row, failed = rows
+    assert count_row.page_no == 0  # COUNT(*) row is unaffected
+    assert count_row.details["audit_kind"] == "count"
+    assert "stage" not in count_row.details
+    assert failed.executed_sql == page_calls[0]  # exactly what the adapter received
+    assert failed.details["audit_kind"] == "page"
+    assert failed.details["stage"] == "format"
+    assert failed.error_code == str(ErrorCode.INTERNAL_ERROR)
+    assert "ValueError: cannot format cell" in (failed.error_message or "")
+
+
+async def test_snapshot_load_crash_before_execution_records_null_sql_and_stage(
+    query_app: FastAPI,
+    audit_owner: uuid.UUID,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unmapped pre-execution crash still leaves one NULL-SQL failed row."""
+    release_id = await _create_release(query_app, SNAPSHOT)
+    dataset = FakeDatasetExecutor(_rows(5))
+    deps = ExportDependencies(
+        settings=query_app.state.settings,
+        session_factory=query_app.state.session_factory,
+        storage=FakeStorage(),
+        executor_provider=FakeProvider(dataset),
+    )
+    activities.configure(deps)
+    task_id = await _create_task(
+        query_app,
+        user_id=audit_owner,
+        release_id=release_id,
+        page_size=2,
+    )
+    payload = {"task_id": str(task_id)}
+    await activities.plan_pages(payload)
+
+    async def exploding_snapshot(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("snapshot store unavailable")
+
+    # Patch only the page-time load, so plan_pages above still succeeds.
+    monkeypatch.setattr(activities, "_load_release_snapshot", exploding_snapshot)
+    with pytest.raises(RuntimeError, match="snapshot store unavailable"):
+        await activities.fetch_page({**payload, "page_no": 1, "page_size": 2})
+
+    # Nothing but COUNT(*) reached the adapter: the page never executed.
+    assert all("__smq_count" in sql for sql, _, _ in dataset.calls)
+
+    rows = await _export_rows(query_app, task_id)
+    assert [row.page_no for row in rows] == [0, 1]
+    count_row, failed = rows
+    assert count_row.page_no == 0
+    assert count_row.details["audit_kind"] == "count"
+    assert failed.page_no == 1
+    assert failed.executed_sql is None
+    assert failed.row_count is None
+    assert failed.details["audit_kind"] == "page"
+    assert failed.details["stage"] == "snapshot_load"
+    assert failed.error_code == str(ErrorCode.INTERNAL_ERROR)
+    assert "RuntimeError: snapshot store unavailable" in (failed.error_message or "")

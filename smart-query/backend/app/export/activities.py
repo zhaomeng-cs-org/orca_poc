@@ -309,6 +309,7 @@ async def _record_page_audit(
     error_code: str | None = None,
     error_message: str | None = None,
     audit_kind: str = "page",
+    stage: str | None = None,
 ) -> None:
     """Append one audit row for one page (or count) execution.
 
@@ -318,6 +319,8 @@ async def _record_page_audit(
     """
     async with session_factory() as session:
         details: dict[str, Any] = {"audit_kind": audit_kind}
+        if stage is not None:
+            details["stage"] = stage
         stale: dict[str, str] = {}
         export_exists = await session.scalar(
             select(ExportTask.id).where(ExportTask.id == export_id)
@@ -364,6 +367,7 @@ async def _record_failed_page(
     executed_sql: str | None = None,
     row_count: int | None = None,
     audit_kind: str = "page",
+    stage: str | None = None,
 ) -> None:
     """Best-effort audit for a failed attempt; never hide the real error."""
     with contextlib.suppress(SQLAlchemyError):
@@ -381,6 +385,7 @@ async def _record_failed_page(
             error_code=error_code,
             error_message=error_message,
             audit_kind=audit_kind,
+            stage=stage,
         )
 
 
@@ -513,6 +518,10 @@ async def fetch_page(payload: dict[str, Any]) -> dict[str, Any]:
         )
     task = await _load_task(deps.session_factory, task_id)
     page_started = time.perf_counter()
+    # Track how far the page got before execution so a non-``ApplicationError``
+    # crash (e.g. ``_load_release_snapshot`` raising ``RuntimeError``) still
+    # records which stage failed.
+    pre_stage = "permission"
     try:
         # Two-moment recheck: start is checked by plan_pages, every page is
         # checked here against the current RBAC rows.
@@ -522,9 +531,11 @@ async def fetch_page(payload: dict[str, Any]) -> dict[str, Any]:
             tenant_id=task.tenant_id,
             moment=f"page:{page_no}",
         )
+        pre_stage = "snapshot_load"
         snapshot = await _load_release_snapshot(
             deps.session_factory, tenant_id=task.tenant_id, release_id=task.release_id
         )
+        pre_stage = "verify_identity"
         await _verify_identity(task=task, snapshot=snapshot)
     except ApplicationError as exc:
         # Permission/identity failures never reach the adapter but still leave
@@ -536,6 +547,19 @@ async def fetch_page(payload: dict[str, Any]) -> dict[str, Any]:
             duration_ms=int((time.perf_counter() - page_started) * 1000),
             error_code=str(exc.type or ErrorCode.SQL_EXECUTION_FAILED),
             error_message=str(exc)[:2000],
+        )
+        raise
+    except Exception as exc:
+        # An unmapped failure before execution still means the page was
+        # attempted: one row with executed_sql NULL and the failing stage.
+        await _record_failed_page(
+            deps,
+            task,
+            page_no=page_no,
+            duration_ms=int((time.perf_counter() - page_started) * 1000),
+            error_code=str(ErrorCode.INTERNAL_ERROR),
+            error_message=f"{type(exc).__name__}: {exc}"[:2000],
+            stage=pre_stage,
         )
         raise
 
@@ -577,14 +601,30 @@ async def fetch_page(payload: dict[str, Any]) -> dict[str, Any]:
         )
         raise
     duration_ms = int((time.perf_counter() - started) * 1000)
-    columns = [str(column) for column in execution.columns]
-    rows = [[format_cell(row.get(column)) for column in columns] for row in execution.rows]
-    result = {
-        "page_no": page_no,
-        "columns": columns,
-        "rows": rows,
-        "row_count": len(rows),
-    }
+    # The SQL already ran; if formatting/row materialisation then fails the
+    # audit must still answer "what was executed", so the failed row carries
+    # ``execution.sql`` and stage="format" instead of dropping the page.
+    try:
+        columns = [str(column) for column in execution.columns]
+        rows = [[format_cell(row.get(column)) for column in columns] for row in execution.rows]
+        result = {
+            "page_no": page_no,
+            "columns": columns,
+            "rows": rows,
+            "row_count": len(rows),
+        }
+    except Exception as exc:
+        await _record_failed_page(
+            deps,
+            task,
+            page_no=page_no,
+            duration_ms=duration_ms,
+            error_code=str(ErrorCode.INTERNAL_ERROR),
+            error_message=f"{type(exc).__name__}: {exc}"[:2000],
+            executed_sql=execution.sql,
+            stage="format",
+        )
+        raise
     if _payload_size(result) > MAX_PAGE_PAYLOAD_BYTES:
         await _record_failed_page(
             deps,
