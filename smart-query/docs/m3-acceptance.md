@@ -10,6 +10,17 @@
   `uv sync --locked` 不装 extra 时 4 skipped（passed 数不变）；`make ci` 全绿。
 - 9 skipped = 6 条真实 RocketMQ spike（未加 `--run-mq`）+ 3 条 LiteLLM live smoke。
 
+**验证口径规则（固定，逐项必填）**
+
+每一项在“当前状态/验证方式”里必须写明结论来自哪里，**只能二选一，不许留空**：
+
+- `CI 已验证（run <id>）` —— 该断言在 GitHub Actions 的对应 job 里真实执行并通过，附 run id；
+- `仅本地验证（<环境 + 命令/记录>）` —— 只在交付方环境跑过，CI 未覆盖、或 CI 尚未跑到该步骤。
+
+CI 只是重跑同一批 Makefile 目标，**不等于“本地绿 = CI 绿”**；首次 run 52658814505 的失败与
+修复过程见 [`ci-first-run.md`](ci-first-run.md)。尚未勾选 [x] 的项也必须填这一行，缺什么、
+为什么不能算数要写清楚。
+
 | # | 验收项 | 状态 |
 | --- | --- | --- |
 | 1 | `dp_query_sql` 四态落库与导出 `turn_id` | [x] |
@@ -21,6 +32,11 @@
 ---
 
 ## 1. `dp_query_sql` 四态落库与导出 `turn_id` — [x]
+
+**验证口径**：`仅本地验证`（真实 PG16.13 + Redis 7，`pytest -n 4`，2026-12-30）。
+对应断言已进入 CI 的 `pytest -n 4` / `OpenAPI + SSE drift` 两个 job，但首次 run
+52658814505 在依赖安装阶段就失败，**CI 尚未执行到这些用例**；下一次 run 通过后才可改写为
+`CI 已验证（run <id>）`。独立 QA 签字本身是本地真实环境复验，不属于 CI。
 
 **验证方式**
 
@@ -50,6 +66,10 @@
 
 ## 2. 真实 RocketMQ 主链路 — [x]
 
+**验证口径**：`仅本地验证`（Podman + 真实 `apache/rocketmq:5.3.2`，命令与输出见
+`docs/verification-m3-brokers.md`）。CI 不装 `mq` extra、不传 `--run-mq`，6 条 spike
+按设计 skip，因此 **CI 不覆盖本项**；这一项永远是本地实测口径。
+
 **验证方式**
 
 - 环境：Podman 5.7.1 + `apache/rocketmq:5.3.2`（namesrv/broker/proxy，gRPC `127.0.0.1:8081`）、
@@ -69,6 +89,10 @@
 - `scripts/verify-mq-mainlink.sh` —— 可复用的连续主链路验证脚本（不要求 CI 运行）。
 
 ## 3. MinIO 真实实例导出 + 预签名 15 分钟 — [ ] **BLOCKER**
+
+**验证口径**：`仅本地验证`，且**未完成**。真实 MinIO 在本环境从未启动（镜像拉取 403），
+只有 `FakeStorage` 自动化契约测试与 moto 的一次手工片段；CI 同样只跑 `FakeStorage`，
+**不能把 CI 绿理解为本项通过**。要改成 `CI 已验证` 之前，先要有真实 MinIO 的可复核记录。
 
 **当前状态**
 
@@ -105,6 +129,10 @@ curl -sI "<同一 download_url>"                    # 期望 403（签名过期�
 
 ## 4. Doris 五项真实 smoke — [ ] **BLOCKER**
 
+**验证口径**：`仅本地验证`，且**未完成**——现有证据全部是 mock（`test_datasource_doris.py`
+的 aiomysql mock），CI 跑的也是同一批 mock 用例，**mock 通过不构成真实验证**，本项不能因
+CI 变绿而勾选。需要 owner 提供真实 Doris 2.1 后按本节“怎么复验”逐条记录。
+
 **当前状态**
 
 - **未完成。** 本环境没有 Doris 实例，也没有 owner 提供的连接信息。现有证据全部基于
@@ -121,6 +149,10 @@ curl -sI "<同一 download_url>"                    # 期望 403（签名过期�
 → 按五项逐条记录请求、响应与耗时；把输出附在本节后勾选。**不得**用 mock 结果代替。
 
 ## 5. Temporal/MinIO/Nginx 真实拓扑导出 — [ ]
+
+**验证口径**：`仅本地验证`，且只覆盖片段：ASGI + `FakeStorage` 的进程内断言，以及
+`nginx:1.27-alpine nginx -t` 的**语法检查**（2026-12-29，本地）。CI 不启动 Nginx/Temporal、
+不建镜像（workflow 明确不做镜像构建与部署），**CI 不覆盖真实拓扑**。
 
 **当前状态**
 
