@@ -925,7 +925,7 @@ make mq-down
 
 - 后端直接依赖已在 `pyproject.toml` 中**精确固定**（`==`）到本轮验证通过的版本（fastapi 0.169.1、sqlalchemy 2.0.59、alembic 1.20.1、pydantic 2.14.4、redis 6.4.0、pyjwt 2.15.1、aiomysql 0.3.2、PyYAML 6.0.5、python-multipart 0.0.20、pglast 8.9、sqlglot 30.41.0、agentscope 2.0.13、litellm 1.115.1、temporalio 1.38.0、boto3 1.45.9 等）；压测依赖 `locust==2.43.1` 仅在 `dev` 组，不进入运行时镜像。
 - `backend/uv.lock` **不入库**：仓库所在网络的 git 代理限制单次上传约 100KB，`uv.lock`（约 364KB）推送被拒（`OversizedFiles`）。本地/CI 需要时用 `uv lock` 自行生成。
-- **CI 已落地**：`make ci` 是唯一实现，`.github/workflows/ci.yml` 的四个 job（ruff+mypy / 前端 lint+typecheck+test+build / `pytest -n 4` / 契约漂移）各自只调用对应的 `make ci-*` 子目标，不再重写命令。CI 先执行 `uv lock` 生成锁文件，再 `uv sync --locked` 安装，最后 `uv lock --check` 校验；锁文件仍不入库（同上一条代理限制）。**CI 已首次运行并通过**（run 52663947650，四个 job 全绿），本地 `make ci` 亦通过，记录见 [`docs/ci-first-run.md`](docs/ci-first-run.md)。
+- **CI 已落地**：`make ci` 是唯一实现，`.github/workflows/ci.yml` 的四个 job（ruff+mypy / 前端 lint+typecheck+test+build / `pytest -n 4` / 契约漂移）各自只调用对应的 `make ci-*` 子目标，不再重写命令。CI 先执行 `uv lock` 生成锁文件，再 `uv sync --locked` 安装，最后 `uv lock --check` 校验；锁文件仍不入库（同上一条代理限制）。**CI 已运行并通过**（当前 head `b9e1cd0`：push run 52707957956、PR run 52707964219，四个 job 全绿；历史首次 run 52663947650 只作过程记录），本地 `make ci` 亦通过，记录见 [`docs/ci-first-run.md`](docs/ci-first-run.md)。
 - 前端 `frontend/package-lock.json` 已入库，`npm ci` 可复现安装。
 - **npm 两套源（必须知道）**：lock 里的 `resolved` 指向内网镜像
   `https://mirrors.tools.huawei.com/npm/`（334 条）。GitHub 托管 runner 解析不到该域名，
@@ -1172,5 +1172,6 @@ VERSION=1.0.0 docker build -f deploy/docker/frontend.Dockerfile -t smq/frontend:
 `make ci-test`（`pytest -n 4`，services 起 PG16 + Redis7）、`make ci-contract`
 （OpenAPI + SSE 契约漂移）。不做镜像构建、不做部署。**本地 `make ci` 已通过
 （453 passed / 4 skipped，未装 `mq` extra；装 extra 时 9 skipped，passed 数不变），
-GitHub Actions 已首次运行并通过（run 52663947650，四个 job 全绿）**；记录见
+GitHub Actions 已运行并通过（当前 head `b9e1cd0`：push run 52707957956、PR run 52707964219，
+四个 job 全绿；历史首次 run 52663947650 只作过程记录）**；记录见
 [`docs/ci-first-run.md`](docs/ci-first-run.md)。
