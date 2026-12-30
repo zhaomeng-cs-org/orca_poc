@@ -50,12 +50,22 @@ const canReadDatasources = () => permission.has(DATASOURCE_READ)
 // Only datasources the server marks as query-available may be attached from
 // the dropdown. An already-selected (now unavailable) one stays visible when
 // editing, so saving an unrelated change never silently loses it.
+const availableDatasources = computed(() =>
+  datasources.value.filter((item) => item.query_available),
+)
 const selectableDatasources = computed(() => {
-  const available = datasources.value.filter((item) => item.query_available)
-  const current = datasources.value.find((item) => item.id === form.datasource_id)
-  if (current && !current.query_available) return [current, ...available]
-  return available
+  if (!editing.value) return availableDatasources.value
+  const current = datasources.value.find((item) => item.id === editing.value?.datasource_id)
+  if (current && !current.query_available) {
+    return [current, ...availableDatasources.value.filter((item) => item.id !== current.id)]
+  }
+  return availableDatasources.value
 })
+// With datasource:read but zero query-available rows there is nothing valid to
+// submit; without datasource:read the free-UUID input stays available.
+const canSubmitDatasource = computed(
+  () => !canReadDatasources() || selectableDatasources.value.length > 0,
+)
 
 async function load(): Promise<void> {
   if (!auth.token) return
@@ -85,10 +95,11 @@ async function loadDatasources(): Promise<void> {
 
 function resetForm(): void {
   editing.value = null
+  const preferred = availableDatasources.value[0]
   Object.assign(form, {
     name: '',
-    datasource_id: selectableDatasources.value[0]?.id ?? '',
-    dialect: selectableDatasources.value[0]?.dialect ?? 'pg',
+    datasource_id: preferred?.id ?? '',
+    dialect: preferred?.dialect ?? 'pg',
     schema_name: '',
     description: '',
     status: 'draft',
@@ -248,12 +259,15 @@ onMounted(async () => {
             </option>
           </select>
           <input
-            v-else
+            v-else-if="!canReadDatasources()"
             v-model.trim="form.datasource_id"
             required
             placeholder="数据源 UUID"
             title="当前账号无 datasource:read，无法加载下拉，请填写 UUID"
           />
+          <p v-else class="muted">
+            暂无问数可用数据源。请先在数据源页完成探测/验证（query_available=true）后再新建模型。
+          </p>
         </label>
         <label>
           方言
@@ -279,7 +293,7 @@ onMounted(async () => {
           <textarea v-model.trim="form.description" rows="2" maxlength="2000" />
         </label>
         <div class="form-actions wide">
-          <button type="submit" :disabled="saving">
+          <button type="submit" :disabled="saving || !canSubmitDatasource">
             {{ saving ? '保存中…' : editing ? '保存修改' : '创建模型' }}
           </button>
           <button type="button" class="secondary" @click="showForm = false">取消</button>

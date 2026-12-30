@@ -15,6 +15,7 @@ import QueryHistoryView from '@/views/admin/QueryHistoryView.vue'
 import QuotaView from '@/views/admin/QuotaView.vue'
 import ReleasesView from '@/views/admin/ReleasesView.vue'
 import SemanticModelsView from '@/views/admin/SemanticModelsView.vue'
+import { listDatasources } from '@/api/admin'
 import { useAuthStore } from '@/stores/auth'
 import { usePermissionStore } from '@/stores/permission'
 
@@ -88,7 +89,74 @@ describe('SemanticModelsView', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('新建模型')
   })
+
+  it('defaults a new model to a query-available datasource, never the retained current one', async () => {
+    vi.mocked(listDatasources).mockResolvedValueOnce({
+      items: [datasourceFixture('unavailable-1', false), datasourceFixture('available-1', true)],
+      total: 2,
+      limit: 50,
+      offset: 0,
+    })
+    const wrapper = mountWith(
+      ['semantic:read', 'semantic:write', 'datasource:read'],
+      SemanticModelsView,
+    )
+    await flushPromises()
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '新建模型')
+      ?.trigger('click')
+    const select = wrapper.find('select')
+    expect(select.exists()).toBe(true)
+    expect((select.element as HTMLSelectElement).value).toBe('available-1')
+  })
+
+  it('explains and blocks submission when the user may read datasources but none is available', async () => {
+    vi.mocked(listDatasources).mockResolvedValueOnce({
+      items: [datasourceFixture('unavailable-1', false)],
+      total: 1,
+      limit: 50,
+      offset: 0,
+    })
+    const wrapper = mountWith(
+      ['semantic:read', 'semantic:write', 'datasource:read'],
+      SemanticModelsView,
+    )
+    await flushPromises()
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '新建模型')
+      ?.trigger('click')
+    expect(wrapper.text()).toContain('暂无问数可用数据源')
+    expect(wrapper.find('input[placeholder="数据源 UUID"]').exists()).toBe(false)
+    const submit = wrapper.findAll('button').find((button) => button.text() === '创建模型')
+    expect(submit?.attributes('disabled')).toBeDefined()
+  })
 })
+
+function datasourceFixture(id: string, queryAvailable: boolean) {
+  return {
+    id,
+    code: id,
+    name: id,
+    dialect: 'pg' as const,
+    host: 'localhost',
+    port: 5432,
+    database_name: 'smq',
+    schema_name: null,
+    username: 'smq',
+    secret_ref: 'env:SMQ_TEST',
+    readonly_probe_json: null,
+    status: 'unknown' as const,
+    verification_status: 'unverified' as const,
+    query_available: queryAvailable,
+    unavailable_reason: queryAvailable ? null : ('datasource_unverified' as const),
+    last_tested_at: null,
+    description: null,
+    created_at: '2026-12-30T00:00:00Z',
+    updated_at: '2026-12-30T00:00:00Z',
+  }
+}
 
 describe('ReleasesView', () => {
   it('shows an empty draft list and the no-activation state', async () => {

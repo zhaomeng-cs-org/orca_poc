@@ -59,13 +59,31 @@ const retryable = computed(
     props.protocolError != null ||
     props.error?.status === 0,
 )
+
+// Turn creation returns the generic 422 code for an unavailable datasource;
+// only details.reason tells the asking user what to do. Map it to Chinese here
+// instead of showing the raw English backend message.
+const datasourceReason = computed(() => {
+  if (code.value !== 'SMQ-COMMON-422') return null
+  const reason = details.value.reason
+  return reason === 'datasource_unverified' || reason === 'datasource_probe_failed' ? reason : null
+})
+const headline = computed(() => {
+  if (datasourceReason.value === 'datasource_unverified') {
+    return '当前发布绑定的数据源尚未通过真实实例验证，暂时无法问数。请先在数据源页完成探测/验证，并确认发布已激活。'
+  }
+  if (datasourceReason.value === 'datasource_probe_failed') {
+    return '当前发布绑定的数据源最近一次探测失败，暂时无法问数。请在数据源页重新探测，恢复后重试。'
+  }
+  return message.value
+})
 </script>
 
 <template>
   <section class="error-panel" role="alert">
     <p class="headline">
       <span class="code">{{ code || 'PROTOCOL' }}</span>
-      {{ message }}
+      {{ headline }}
     </p>
     <ul v-if="fieldErrors.length" class="fields">
       <li v-for="fieldError in fieldErrors" :key="fieldError.field">
