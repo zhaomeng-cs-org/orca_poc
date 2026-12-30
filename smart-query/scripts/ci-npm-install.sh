@@ -10,7 +10,8 @@
 # The committed lock keeps the internal mirror on purpose: developers inside
 # the intranet cannot reach the public registry and the mirror is much faster
 # there. So rewrite the URLs to the public registry *in this runner workspace
-# only*, install, then restore the file from git and assert it is clean. Never
+# only*, prove the rewrite is URL-only by comparing every package's integrity
+# hash, install, then restore the file from git and assert it is clean. Never
 # commit the rewritten lock.
 #
 # The debug-log dump stays: it is what turned this into a diagnosable error.
@@ -64,8 +65,21 @@ restore_lock() {
 
 mirror_count="$(grep -c "${MIRROR_PREFIX}" "${LOCK}" || true)"
 echo "rewriting ${mirror_count} internal-mirror URL(s) to ${PUBLIC_REGISTRY} in the runner workspace"
+
+# Keep the pristine lock so the rewrite can be proven to be URL-only: every
+# package must keep its version and integrity hash (same tarball, two sources).
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "${TMP_DIR}"' EXIT
+cp "${LOCK}" "${TMP_DIR}/package-lock-before.json"
+
 sed -i "s#${MIRROR_PREFIX}#${PUBLIC_REGISTRY}#g" "${LOCK}"
 echo "internal-mirror URL(s) left after rewrite: $(grep -c "${MIRROR_PREFIX}" "${LOCK}" || true)"
+
+if ! node "${SCRIPT_DIR}/ci-lock-integrity.mjs" "${TMP_DIR}/package-lock-before.json" "${LOCK}"; then
+  echo "ERROR: integrity 比对失败，拒绝用重写后的 lock 安装"
+  restore_lock
+  exit 1
+fi
 
 status=0
 if npm ci --no-audit --no-fund; then

@@ -348,6 +348,16 @@ workflow 权限已具备，推送成功）。
 - 本轮之后 CI 成为可复现的门禁：`make ci` 与四个 job 跑同一批 Makefile 目标，本地绿与
   CI 绿含义一致（差异见“已知的 CI 环境差异”）。
 
+### 后续加固：公网源与内网源等价性（仍属两套源收口）
+
+- `scripts/ci-npm-install.sh` 重写 `resolved` 前后，用 `scripts/ci-lock-integrity.mjs`
+  逐包比对 `integrity`：只允许 URL 变化，版本与 integrity 必须一致；不一致会列出
+  `package/version/两边的 integrity` 并以非零退出（安装前就失败）。
+- 成功时输出一行摘要：`integrity 比对 334 包，全部一致`；安装后仍从 git 还原
+  `package-lock.json` 并断言 `git status --porcelain` 为空，重写后的 lock 永不提交。
+- 这只证明**公网源与内网镜像的包内容相同**，不改变“CI 验的是公网源安装、内网源安装未在
+  CI 覆盖”的事实（见 README §11 与上线检查单 4-4）。
+
 ## 镜像构建冒烟（不属于 CI，记录交付环境实际结果）
 
 - **后端镜像** `smq/backend:test`：`podman build -f deploy/docker/backend.Dockerfile .` **成功**。
