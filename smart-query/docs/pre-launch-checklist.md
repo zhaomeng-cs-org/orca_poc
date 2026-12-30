@@ -137,5 +137,5 @@
 | 4-12 | 生产构建机无 `backend/uv.lock` | `docker build` 在 `uv sync --frozen` 处失败；现场生成的锁与开发机不同 | 构建日志；`uv lock --check` | 用与 CI 相同流程现场 `uv lock` 构建；把生成的锁作为产物随镜像 tag 记录，失败不重试到“碰运气” |
 | 4-13 | TOCTOU 残余风险：发布快照→权限变更、provider 可用性检查→connect 之间的时间窗 | 管理员在 provider 判定可用之后、`connect` 之前删行/改状态/换 secret，连接仍可能按旧坐标建立（连到已撤回实例或读到窗口期数据）；权限在建流与执行之间被收回时，该 turn/导出仍可能跑完 | 对照审计时间：turn/export 的 `datasource_id` 与 `cp_datasource.updated_at`、`dp_query_turn.created_at` 与权限变更/`SMQ-AUTH-006` 日志；adapter 连接日志指向已删/已改数据源 | 客户端不可触达该窗口，且能改可用性的 actor 本就有权限，这是**已接受的管理员级残余风险**；发现即按审计事件处理：立刻作废该数据源 `secret_ref`/轮换凭据、停用问数与导出入口、`invalidate_permissions()`，保留 `dp_audit_query_log`/`dp_export_sql` 复盘；不要对外解释成客户端可用性旁路 |
 
-> 说明：`m3-acceptance.md` 的 CI 结果（run 52663947650 四 job 全绿）只覆盖自动化检查，
-> **不覆盖上表任何一项**；CI 绿不等于这些外部依赖已验证。
+> 说明：`m3-acceptance.md` 的 CI 结果只覆盖自动化检查，**不覆盖上表任何一项**；
+> CI 绿不等于这些外部依赖已验证。

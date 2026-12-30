@@ -8,10 +8,17 @@
 - 本地结果（2026-12-30，真实 PostgreSQL 16.13 + Redis 7，隔离测试库）：
   `pytest -n 4` → **453 passed**；装了 `mq` extra 时 9 skipped，`make ci` 的
   `uv sync --locked` 不装 extra 时 4 skipped（passed 数不变）；`make ci` 全绿。
-- **CI 结果（2026-12-30，run 52663947650，head `6473465`）**：四个 job 全部 success —
-  `ruff + mypy` 58s、`pytest -n 4` 成功、`OpenAPI + SSE drift` 51s、
-  `frontend lint + vue-tsc + test + build` 39s。四个 job 都只调用 `make ci-*`，与本地
-  `make ci` 是同一套检查；过程见 [`ci-first-run.md`](ci-first-run.md)。
+- **CI 结果（2026-12-30，head `b9e1cd0`）**：push run **52707957956** 与 PR run
+  **52707964219** 均四个 job 全部 success — `ruff + mypy`、`pytest -n 4`、
+  `OpenAPI + SSE drift`、`frontend lint + vue-tsc + test + build`。四个 job 都只调用
+  `make ci-*`，与本地 `make ci` 是同一套检查；过程见 [`ci-first-run.md`](ci-first-run.md)。
+  历史基线 run 52663947650（head `6473465`）已被本节替换，只作为过程记录留在
+  `ci-first-run.md`。
+- **`b9e1cd0` 的文档增量：未复审 / 无需复审。** 该提交只改
+  `docs/pre-launch-checklist.md`、`docs/m3-acceptance.md`、`docs/m3-delivery-report.md`、
+  `docs/adr/ADR-0005-rocketmq-client.md`、`README.md` 五个文档，无代码、测试、迁移或
+  OpenAPI 变更；它不新增验收证据，也不表示这些文字经过 QA/架构复审。验收结论仍以代码
+  变更及其对应 CI run 为准。
 - 9 skipped = 6 条真实 RocketMQ spike（未加 `--run-mq`）+ 3 条 LiteLLM live smoke。
 
 **验证口径规则（固定，逐项必填）**
@@ -21,7 +28,7 @@
 - `CI 已验证（run <id>）` —— 该断言在 GitHub Actions 的对应 job 里真实执行并通过，附 run id；
 - `仅本地验证（<环境 + 命令/记录>）` —— 只在交付方环境跑过，CI 未覆盖、或 CI 尚未跑到该步骤。
 
-CI 只是重跑同一批 Makefile 目标，**不等于“本地绿 = CI 绿”**；首次 run 52658814505 的失败与
+CI 只是重跑同一批 Makefile 目标，**不等于“本地绿 = CI 绿”**；首次 run 52658814505（历史）的失败与
 修复过程见 [`ci-first-run.md`](ci-first-run.md)。尚未勾选 [x] 的项也必须填这一行，缺什么、
 为什么不能算数要写清楚。
 
@@ -37,7 +44,7 @@ CI 只是重跑同一批 Makefile 目标，**不等于“本地绿 = CI 绿”**
 
 ## 1. `dp_query_sql` 四态落库与导出 `turn_id` — [x]
 
-**验证口径**：`CI 已验证（run 52663947650，head 6473465）` —— `pytest -n 4` job 在真实
+**验证口径**：`CI 已验证（run 52707957956 / 52707964219，head b9e1cd0）` —— `pytest -n 4` job 在真实
 PostgreSQL 16 + Redis 7 service 上执行了本项的自动化断言并全过；`OpenAPI + SSE drift` job
 同时确认导出契约产物与在线 schema 不漂移。独立 QA 签字（`679f658`）仍是**本地真实环境
 复验**，不属于 CI，见下。
@@ -186,7 +193,7 @@ CI 变绿而勾选。需要 owner 提供真实 Doris 2.1 后按本节“怎么�
 
 CI 全绿只代表“自动化门禁”通过（`ruff + mypy`、`pytest -n 4`、`OpenAPI + SSE drift`、
 前端 `lint + vue-tsc + test + build`）。下面这些**不在 CI 覆盖范围内**，不要因为
-run 52663947650 是绿的就把它们当作已验收：
+run 52707957956 / 52707964219 是绿的就把它们当作已验收：
 
 | 项 | 状态 | 为什么 CI 不覆盖 | 失败会怎样 / 怎么发现 |
 | --- | --- | --- | --- |
@@ -198,7 +205,7 @@ run 52663947650 是绿的就把它们当作已验收：
 | 真实浏览器 E2E | 未做 | CI 只跑 Vitest 与构建 | 登录→问数→导出在真实浏览器中的交互问题 CI 发现不了 |
 
 **另**：`ruff + mypy` / `pytest -n 4` / `OpenAPI + SSE drift` / 前端
-`lint + vue-tsc + test + build` 这四类检查已由 run 52663947650 在 CI 上验证，本地与 CI
+`lint + vue-tsc + test + build` 这四类检查已由 run 52707957956 / 52707964219 在 CI 上验证，本地与 CI
 跑的是同一批 Makefile 目标；但这不等于上面这些真实外部依赖项也通过了。
 
 ---

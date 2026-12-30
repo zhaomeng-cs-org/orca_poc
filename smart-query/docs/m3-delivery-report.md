@@ -70,8 +70,9 @@
   （未装 `mq` extra 时 4 skipped；装 extra 时 9 skipped），满足 452+ 基线；
   ruff/mypy、前端 lint/typecheck/test/build、OpenAPI+SSE 契约漂移全部通过。
 - 记录：`docs/ci-first-run.md`。GitHub Actions **尚未首次运行**，README 措辞为
-  “本地 make ci 通过，CI 待首次运行验证”。（2026-12-30 补记：run `52663947650` 已四个
-  job 全绿，README 与验收清单已按该 run 更新。）
+  “本地 make ci 通过，CI 待首次运行验证”。（2026-12-30 补记：历史 run `52663947650` 已四个
+  job 全绿；当前 head 的 CI 基线见 `m3-acceptance.md`（push run 52707957956 / PR run
+  52707964219）。）
 
 ## 6. 验收清单五项状态
 
@@ -108,8 +109,9 @@
    构建被终止；宿主机 `npm ci && npm run build` 与后端镜像构建均通过。
 6. **K8s 清单未 apply/dry-run**：环境无 kubectl；已用 YAML 解析校验，compose 用
    `podman compose config` 渲染校验。
-7. **GitHub Actions 首次运行**：~~未触发~~（2026-12-30 补记：已运行，run `52663947650`
-   四个 job 全部 success，过程与修复记录见 `docs/ci-first-run.md`）。
+7. **GitHub Actions 首次运行**：~~未触发~~（2026-12-30 补记：历史 run `52663947650`
+   四个 job 全部 success，过程与修复记录见 `docs/ci-first-run.md`；当前基线 run 见
+   `m3-acceptance.md`）。
 8. **前端镜像 HEALTHCHECK**：Podman 默认 OCI 格式忽略 `HEALTHCHECK`；Docker 构建会写入，K8s 探针不依赖它。
 9. 验收清单“已知缺口”中的业务侧项（前端未展示 `re_guarded`、`dp_export_sql` 无清理作业、
    multipart 三文件表单、表/字段页面级 CRUD、真实浏览器 E2E）不在本块范围，均已在
