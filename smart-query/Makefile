@@ -13,6 +13,7 @@ VERSION ?= 1.0.0
 	dev-admin dev-query compose-up compose-down mq-up mq-down mq-test \
 	export-up export-down export-worker openapi gen-api \
 	ci ci-deps-backend ci-deps-frontend ci-lock ci-lint ci-frontend ci-test ci-contract \
+	ci-contract-frontend \
 	stack-up stack-down
 
 help: ## Show available targets
@@ -41,6 +42,7 @@ help: ## Show available targets
 	@echo "make ci-frontend   frontend lint + vue-tsc + vitest + production build (CI job 2)"
 	@echo "make ci-test       backend pytest -n 4 (CI job 3; needs PostgreSQL 16 + Redis 7)"
 	@echo "make ci-contract   OpenAPI + SSE contract drift tests (CI job 4)"
+	@echo "make ci-contract-frontend  build from a deleted src/api/generated via bare vite (CI job 4)"
 	@echo "make stack-up      full local stack from deploy/docker-compose.full.yml"
 
 install:
@@ -171,10 +173,20 @@ ci-test:
 ci-contract:
 	cd backend && uv run pytest tests/test_openapi_artifacts.py tests/test_sse_contract_artifact.py -q
 
+# CI job 4 (second half): prove the frontend build does not depend on npm's
+# pre* hooks. `src/api/generated/` is gitignored, so delete it and build with
+# bare `vite`; `vite.config.ts`'s ensureGeneratedContracts plugin must recreate
+# the four files. Requires frontend dependencies (run ci-deps-frontend first).
+# Vue type checking stays in ci-frontend (`npm run build`); this is the bundling
+# proof only. The exact command CI runs lives here, not in the workflow.
+ci-contract-frontend:
+	cd frontend && rm -rf src/api/generated
+	cd frontend && npx vite build
+
 # Local full gate. CI calls the four sub-targets directly; this target is the
 # same sequence, for developers. deps run first so a fresh clone without
 # uv.lock generates it before ci-lock checks it.
-ci: ci-deps-backend ci-lock ci-deps-frontend ci-lint ci-frontend ci-contract ci-test
+ci: ci-deps-backend ci-lock ci-deps-frontend ci-lint ci-frontend ci-contract ci-contract-frontend ci-test
 
 # Full local stack (infrastructure + all four backend roles + Nginx + LiteLLM).
 stack-up:
