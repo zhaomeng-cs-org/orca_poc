@@ -180,7 +180,7 @@ ci-contract:
 # Vue type checking stays in ci-frontend (`npm run build`); this is the bundling
 # proof only. The exact command CI runs lives here, not in the workflow.
 ci-contract-frontend:
-	cd frontend && rm -rf src/api/generated
+	cd frontend && node -e "require('node:fs').rmSync('src/api/generated',{recursive:true,force:true})"
 	cd frontend && npx vite build
 
 # Local full gate. CI calls the four sub-targets directly; this target is the

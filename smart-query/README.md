@@ -89,7 +89,7 @@ make dev-query                       # http://127.0.0.1:8002/api/v1/query/docs
 cd frontend && npm run dev           # http://127.0.0.1:5173（/api/v1/* 已代理到 8001/8002）
 ```
 
-> 前端契约类型（`src/api/generated/`，不入库）会在启动时自动补齐：无论 `npm run dev` 还是直接 `npx vite`（IDE 运行按钮也一样），`vite.config.ts` 的 `ensureGeneratedContracts` 插件发现 `sse.ts`/`permissions.ts`/`admin.ts`/`query.ts` 缺任何一个都会先执行 `npm run gen:api`，四个文件齐全时不会重复生成。遇到 `Failed to resolve import "@/api/generated/*"`，先看本节：确认 `frontend/node_modules` 完整（`npm ci`）后重试。
+> 前端契约类型（`src/api/generated/`，不入库）会在启动时自动补齐：无论 `npm run dev` 还是直接 `npx vite`（IDE 运行按钮也一样），`vite.config.ts` 的 `ensureGeneratedContracts` 插件发现 `sse.ts`/`permissions.ts`/`admin.ts`/`query.ts` 缺任何一个都会先执行 `npm run gen:api`，四个文件齐全时不会重复生成。直接跑 `npx vite build` 也会自动补齐；CI 的 job 4（`make ci-contract-frontend`）就是这条检查。遇到 `Failed to resolve import "@/api/generated/*"`，先看本节：确认 `frontend/node_modules` 完整（`npm ci`）后重试。
 
 > 宿主端口使用 **5433 / 6380**（而非 5432 / 6379），compose、`.env.example` 与测试代码保持一致，便于与机器上其它 PostgreSQL/Redis 共存。
 
