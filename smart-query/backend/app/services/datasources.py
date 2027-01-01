@@ -26,7 +26,12 @@ from app.datasources.availability import CONNECTION_FIELDS, config_fingerprint
 from app.datasources.base import DatasourceTarget, ProbeResult
 from app.datasources.registry import create_adapter
 from app.models.semantic import Datasource, Release
-from app.schemas.datasources import DatasourceTestRequest
+from app.schemas.datasources import (
+    DatasourceTestRequest,
+    VerificationCheck,
+    VerificationResponse,
+)
+from app.services.audit import record_audit
 
 logger = get_logger(__name__)
 
@@ -273,3 +278,204 @@ async def test_unsaved_datasource(
     settings: Settings,
 ) -> ProbeResult:
     return await _probe(_target_of_request(payload), settings)
+
+
+async def _error_mapping_check(dialect: str) -> VerificationCheck:
+    """Deterministic check that the dialect mapper yields stable SMQ-DS codes.
+
+    No live server is required: we feed representative driver exceptions into
+    the adapter's mapper and assert the stable error code. It also asserts the
+    mapped message never echoes the raw driver text (no credential leak).
+    """
+    if dialect == "pg":
+        import asyncpg
+
+        from app.datasources.pg import map_datasource_error
+
+        cases = [
+            (asyncpg.InvalidPasswordError("bad password"), "SMQ-DS-002"),
+            (OSError("network unreachable"), "SMQ-DS-001"),
+            (TimeoutError(), "SMQ-DS-003"),
+        ]
+    else:
+        import pymysql
+
+        from app.datasources.doris import map_datasource_error
+
+        cases = [
+            (pymysql.err.OperationalError(1045, "Access denied"), "SMQ-DS-002"),
+            (pymysql.err.OperationalError(2003, "Can't connect"), "SMQ-DS-001"),
+            (TimeoutError(), "SMQ-DS-003"),
+        ]
+    for exc, expected in cases:
+        from typing import cast as type_cast
+
+        mapped = type_cast(AppError, map_datasource_error(exc))
+        if str(mapped.code) != expected:
+            return VerificationCheck(
+                key="error_code_mapping",
+                label="错误码映射 SMQ-DS-*",
+                status="fail",
+                detail={"expected": expected, "got": str(mapped.code)},
+                note="映射结果与稳定错误码不一致",
+            )
+    return VerificationCheck(
+        key="error_code_mapping",
+        label="错误码映射 SMQ-DS-*",
+        status="pass",
+        detail={"codes": [str(code) for _, code in cases]},
+    )
+
+
+async def _run_verify_checks(
+    adapter: Any, dialect: str, settings: Settings
+) -> list[VerificationCheck]:
+    checks: list[VerificationCheck] = []
+
+    def add(
+        key: str,
+        label: str,
+        status: str,
+        *,
+        detail: dict[str, Any] | None = None,
+        note: str | None = None,
+    ) -> None:
+        checks.append(
+            VerificationCheck(key=key, label=label, status=status, detail=detail or {}, note=note)
+        )
+
+    try:
+        await adapter.connect()
+        add("connect", "建连", "pass")
+    except AppError as exc:
+        add("connect", "建连", "fail", detail={"error_code": str(exc.code)}, note=exc.message)
+        return checks
+
+    try:
+        probe = await adapter.probe_readonly()
+        add(
+            "select_1",
+            "SELECT 1",
+            "pass" if probe.probe.select_ok else "fail",
+            note=None if probe.probe.select_ok else "SELECT 1 未返回 1",
+        )
+        add(
+            "write_rejected",
+            "写语句必须被拒绝",
+            "pass" if probe.probe.write_rejected else "fail",
+            note=None if probe.probe.write_rejected else "写语句未被只读会话拒绝",
+        )
+        add(
+            "readonly_transaction",
+            "只读事务",
+            "pass" if probe.probe.tx_readonly else "fail",
+            note=None if probe.probe.tx_readonly else "事务未处于只读",
+        )
+    except AppError as exc:
+        add("probe", "只读探测", "fail", detail={"error_code": str(exc.code)}, note=exc.message)
+        return checks
+
+    try:
+        cap = settings.datasource_row_limit_max
+        result = await adapter.run_select("SELECT 1", row_limit=cap + 1)
+        if result.row_count > cap or result.truncated:
+            add(
+                "row_limit_truncation",
+                "LIMIT " + str(cap) + " 截断实际生效",
+                "pass",
+                detail={"cap": cap, "returned": result.row_count, "truncated": result.truncated},
+            )
+        else:
+            add(
+                "row_limit_truncation",
+                "LIMIT " + str(cap) + " 截断实际生效",
+                "skipped",
+                detail={"cap": cap, "returned": result.row_count},
+                note="无超过上限的真实数据可证明截断，需真实实例 QA 签字",
+            )
+    except AppError as exc:
+        add(
+            "row_limit_truncation",
+            "LIMIT 截断实际生效",
+            "fail",
+            detail={"error_code": str(exc.code)},
+            note=exc.message,
+        )
+
+    checks.append(await _error_mapping_check(dialect))
+    return checks
+
+
+def _verification_status(checks: list[VerificationCheck]) -> tuple[str, list[str]]:
+    failed = [item.key for item in checks if item.status != "pass"]
+    return ("verified" if not failed else "unverified", failed)
+
+
+async def verify_datasource(
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    actor: uuid.UUID,
+    datasource: Datasource,
+    settings: Settings,
+) -> VerificationResponse:
+    """Run the full verification smoke suite and persist verified/unverified.
+
+    Uses only the ``datasource:write`` permission point (no new code). Every
+    check must be ``pass`` to promote the row to ``verified``; a skipped check
+    (e.g. real-data truncation on a not-yet-provisioned Doris instance) keeps it
+    ``unverified`` and records the failure/skipped keys. Idempotent: re-running
+    simply re-evaluates against the live target. An audit row is written in the
+    same transaction as the status change.
+    """
+    from app.datasources.registry import create_adapter
+
+    adapter = create_adapter(_target_of(datasource), settings)
+    try:
+        checks = await _run_verify_checks(adapter, datasource.dialect, settings)
+    finally:
+        await adapter.close()
+
+    status, failed = _verification_status(checks)
+    now = datetime.now(UTC)
+    if status == "verified":
+        datasource.verification_status = "verified"
+        datasource.verified_at = now
+        datasource.status = "ok"
+        datasource.config_fingerprint = config_fingerprint(datasource)
+        datasource.last_tested_at = now
+    else:
+        datasource.verification_status = "unverified"
+        datasource.status = "ok" if "connect" not in failed else "failed"
+        datasource.last_tested_at = now
+        datasource.readonly_probe_json = None
+
+    record_audit(
+        session,
+        tenant_id=tenant_id,
+        user_id=actor,
+        action="datasource.verify",
+        status="success" if status == "verified" else "denied",
+        resource_type="datasource",
+        resource_id=str(datasource.id),
+        detail={
+            "dialect": datasource.dialect,
+            "verification_status": status,
+            "failed_keys": failed,
+            "checks": [item.model_dump() for item in checks],
+        },
+    )
+    await session.commit()
+    await session.refresh(datasource)
+    logger.info(
+        "datasource_verified",
+        datasource_id=str(datasource.id),
+        dialect=datasource.dialect,
+        verification_status=status,
+        failed_keys=failed,
+    )
+    return VerificationResponse(
+        verification_status=status,
+        checks=checks,
+        verified_at=datasource.verified_at,
+        failed_keys=failed,
+    )

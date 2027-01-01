@@ -8,11 +8,13 @@ import {
   testDatasource,
   testUnsavedDatasource,
   updateDatasource,
+  verifyDatasource,
   type DatasourceCreate,
   type DatasourceRead,
   type DatasourceTestRequest,
   type DatasourceUpdate,
   type ProbeResponse,
+  type VerificationResponse,
 } from '@/api/admin'
 import ApiErrorAlert from '@/components/ApiErrorAlert.vue'
 import { DATASOURCE_TEST, DATASOURCE_WRITE } from '@/constants/permissions'
@@ -53,6 +55,11 @@ const probingId = ref('')
 const probeResult = ref<ProbeResponse | null>(null)
 const probeError = ref<UiError | null>(null)
 const probeRetryItem = ref<DatasourceRead | null>(null)
+const verifyingId = ref('')
+const verificationResult = ref<VerificationResponse | null>(null)
+const verificationError = ref<UiError | null>(null)
+const verificationRetryItem = ref<DatasourceRead | null>(null)
+const verificationPanelOpen = ref(false)
 
 const removing = ref<DatasourceRead | null>(null)
 const deleting = ref(false)
@@ -106,6 +113,10 @@ function resetForm(): void {
   probeResult.value = null
   probeError.value = null
   probeRetryItem.value = null
+  verificationResult.value = null
+  verificationError.value = null
+  verificationRetryItem.value = null
+  verificationPanelOpen.value = false
 }
 
 function openCreate(): void {
@@ -227,6 +238,37 @@ function retryProbe(): void {
   else void probeForm()
 }
 
+async function verifySaved(item: DatasourceRead): Promise<void> {
+  if (!auth.token || !canWrite()) return
+  verifyingId.value = item.id
+  verificationRetryItem.value = item
+  verificationError.value = null
+  verificationResult.value = null
+  verificationPanelOpen.value = true
+  try {
+    verificationResult.value = await verifyDatasource(auth.token, item.id)
+    await load()
+  } catch (cause) {
+    verificationError.value = toUiError(cause)
+  } finally {
+    verifyingId.value = ''
+  }
+}
+
+function retryVerification(): void {
+  if (verificationRetryItem.value) void verifySaved(verificationRetryItem.value)
+}
+
+function verificationLabel(item: DatasourceRead): string {
+  if (item.verification_status === 'verified') {
+    return item.verified_at
+      ? `已验证（${new Date(item.verified_at).toLocaleString()}）`
+      : '已验证'
+  }
+  return '未验证'
+}
+
+
 async function confirmDelete(): Promise<void> {
   if (!auth.token || !removing.value || !canWrite()) return
   deleting.value = true
@@ -306,8 +348,11 @@ onMounted(load)
           </td>
           <td>
             <span class="badge" :class="item.verification_status">
-              {{ item.verification_status === 'verified' ? '已校验' : '未校验' }}
+              {{ verificationLabel(item) }}
             </span>
+            <div v-if="!item.query_available && item.verification_status !== 'verified'" class="muted">
+              验证通过前不可用于问数
+            </div>
           </td>
           <td>
             <span class="badge" :class="item.query_available ? 'ok' : 'failed'">
@@ -332,6 +377,15 @@ onMounted(load)
               @click="probeSaved(item)"
             >
               {{ probingId === item.id ? '探测中…' : '只读探测' }}
+            </button>
+            <button
+              v-if="canWrite()"
+              type="button"
+              class="secondary"
+              :disabled="verifyingId === item.id"
+              @click="verifySaved(item)"
+            >
+              {{ verifyingId === item.id ? '验证中…' : '验证' }}
             </button>
             <button v-if="canWrite()" type="button" class="secondary" @click="openEdit(item)">
               编辑
@@ -391,6 +445,36 @@ onMounted(load)
           <dd>{{ probeResult.probe.tx_readonly }}</dd>
         </div>
       </dl>
+    </section>
+
+    <section
+      v-if="verificationPanelOpen && (verificationResult || verificationError)"
+      class="probe"
+    >
+      <h3>验证结果（五项 smoke）</h3>
+      <ApiErrorAlert :error="verificationError" context="数据源验证" @retry="retryVerification" />
+      <template v-if="verificationResult">
+        <p>
+          <span class="badge" :class="verificationResult.verification_status">
+            {{
+              verificationResult.verification_status === 'verified' ? '已验证' : '未验证'
+            }}
+          </span>
+          <span v-if="verificationResult.verified_at" class="muted">
+            （{{ new Date(verificationResult.verified_at).toLocaleString() }}）
+          </span>
+        </p>
+        <p v-if="verificationResult.failed_keys.length" class="muted">
+          未通过/跳过：{{ verificationResult.failed_keys.join('、') }}
+        </p>
+        <ul class="checks">
+          <li v-for="check in verificationResult.checks" :key="check.key">
+            <span class="badge" :class="check.status">{{ check.status }}</span>
+            <code>{{ check.label }}</code>
+            <span v-if="check.note" class="muted">— {{ check.note }}</span>
+          </li>
+        </ul>
+      </template>
     </section>
 
     <section v-if="showForm" class="card">
@@ -625,6 +709,27 @@ dd {
 }
 .configured-line {
   font-size: 0.85rem;
+}
+.checks {
+  list-style: none;
+  margin: 0.6rem 0 0;
+  padding: 0;
+  display: grid;
+  gap: 0.3rem;
+}
+.checks li {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.82rem;
+}
+.badge.pass {
+  border-color: #16a34a;
+  color: #15803d;
+}
+.badge.skipped {
+  border-color: #d97706;
+  color: #b45309;
 }
 .form {
   display: grid;

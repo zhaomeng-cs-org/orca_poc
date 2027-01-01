@@ -94,7 +94,7 @@
 3. MinIO 真实实例 + 预签名 15 分钟 — **[ ] BLOCKER**，镜像拉取 403，当前仅 FakeStorage/moto；
    本期 owner 已确认不提供镜像来源（见 §8）。
 4. Doris 五项真实 smoke — **[ ] BLOCKER**，本期 owner 已确认不提供 Doris 2.1 实例（见 §8），
-   仅 mock；数据源保持 `unverified`，路由关闭。
+   仅 mock；数据源保持 `unverified`，路由关闭。启用路径见 ADR-0010（验证 API，首选）。
 5. Temporal/MinIO/Nginx 真实拓扑导出 — **[ ]**，仅 ASGI + FakeStorage；Nginx 已过 `nginx -t`。
 
 ## 7. 上线前检查单三段覆盖
@@ -125,7 +125,9 @@
   直到 smoke 通过。数据源保持 `verification_status=unverified`、`query_available=false`，
   创建 turn 的 422 拦截保留；对应风险与止损见检查单
   [4-2 Doris 五项真实 smoke](pre-launch-checklist.md)。
-- 检查单第 2 节第 11 步（手工 SQL 置 `verified`）本期**不执行**，条目保留，下一期给到实例时照做。
+- 检查单第 2 节第 11 步（Doris 置 `verified`）本期**不执行**，条目保留，下一期给到实例时
+  走 ADR-0010 的验证 API 照做。历史基线不动：此前“手工 SQL / M3 无 API”的记载不改，手工 SQL
+  仅保留为兜底。
 
 口径全文见 `docs/pre-launch-checklist.md` 第三节“owner 已确认的交付口径（2026-12-30）”。
 

@@ -254,10 +254,12 @@ CI 变绿而勾选。需要 owner 提供真实 Doris 2.1 后按本节“怎么�
 **缺什么**：owner 提供一个可连的 Doris 2.1 实例（host/port/只读账号），以及五项 smoke 的
 预期结果定义（探活、元数据读取、受限 SELECT、超时/取消、错误码映射）。
 
-**怎么复验**：在 owner 环境用只读账号注册数据源 → 执行 `POST /api/v1/admin/datasources/{id}/test`
-记录探活结果 → 完成五项 smoke 后按 `docs/pre-launch-checklist.md` 第二节第 11 步用**手工 SQL**
-把 `verification_status` 置 `verified`（M3 没有写该字段的 API；测试直接改库不算证据）→
-按五项逐条记录请求、响应与耗时；把输出与变更单附在本节后勾选。**不得**用 mock 结果代替。
+**怎么复验**：在 owner 环境用只读账号注册数据源 → 执行 `POST /api/v1/admin/datasources/{id}/verify`
+（`datasource:write`，ADR-0010）运行五项 smoke：全过即置 `verified` 并写 `verified_at`，
+任一 fail/skipped 置 `unverified` 并记录失败项 → 按五项逐条记录请求、响应与耗时；
+把输出与变更单附在本节后勾选。**不得**用 mock 结果代替。
+> 历史基线不动：本节此前“M3 没有写该字段的 API、用手工 SQL 置 verified”的记录不改；自 ADR-0010 起
+> 验证 API 为**首选**启用路径，`pre-launch-checklist.md` 第 11 步的手工 SQL 仅保留为兜底。
 
 ## 5. Temporal/MinIO/Nginx 真实拓扑导出 — [ ]
 

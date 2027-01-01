@@ -55,6 +55,8 @@ class Datasource(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
     verification_status: Mapped[str] = mapped_column(
         String(16), nullable=False, server_default="unverified"
     )
+    #: Last verification time (all smoke checks passed); None until then.
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     #: SHA-256 of the connection coordinates last admitted by the server
     #: (creation or a successful probe). A mismatch takes the datasource out of
     #: the query plane until it is re-probed; NULL only for rows that predate

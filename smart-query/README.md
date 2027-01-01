@@ -413,10 +413,11 @@ data: {"error":{"code":"SMQ-AUTH-006","message":"...","trace_id":"...","details"
 | `DELETE` | `/api/v1/admin/datasources/{id}` | `datasource:write` | `204`；被引用时返回 `409 SMQ-DS-006` |
 | `POST` | `/api/v1/admin/datasources/{id}/test` | `datasource:test` | 探活并回写 `status/last_tested_at/readonly_probe_json` |
 | `POST` | `/api/v1/admin/datasources/test` | `datasource:test` | 未保存配置的连通性/只读探活（不落库） |
+| `POST` | `/api/v1/admin/datasources/{id}/verify` | `datasource:write` | 运行五项 smoke 并置 `verified/unverified`（写审计、幂等） |
 
-字段：`id, tenant_id, code, name, dialect(pg|doris), host, port, database_name, schema_name?, username, secret_ref, readonly_probe_json, status(unknown|ok|failed), verification_status(unverified|verified), last_tested_at, description` + 时间戳。`secret_ref` 在 API 与 DB 均必填（NOT NULL，无占位值）；`dialect` / `status` / `verification_status` 均有 CHECK 约束；`code` 需匹配 `^[a-z][a-z0-9_-]{1,63}$`。
+字段：`id, tenant_id, code, name, dialect(pg|doris), host, port, database_name, schema_name?, username, secret_ref, readonly_probe_json, status(unknown|ok|failed), verification_status(unverified|verified), verified_at?, last_tested_at, description` + 时间戳。`secret_ref` 在 API 与 DB 均必填（NOT NULL，无占位值）；`dialect` / `status` / `verification_status` 均有 CHECK 约束；`code` 需匹配 `^[a-z][a-z0-9_-]{1,63}$`。
 
-`verification_status` 只读：新建/探活默认 `unverified`，请求体不接受该字段（多传 422）。只有真实 PG/Doris 实例通过 M3 冒烟后才能由后续受控流程标为 `verified`，mock/单元测试没有任何路径能提升它。数据源列表与两个服务的 `/healthz`（`checks.datasources`）都会暴露 `verified/unverified` 计数。
+`verification_status` 只读：新建/探活默认 `unverified`，请求体不接受该字段（多传 422）。只有 `POST /datasources/{id}/verify`（`datasource:write`，见 ADR-0010）在五项 smoke 全过时才置 `verified` 并写 `verified_at`；任一 fail/skipped 均保持 `unverified` 并记录失败项。mock/单元测试没有任何路径能提升它（Doris 真实 2.1 实例 QA 签字前 `row_limit_truncation` 为 skipped，不置 verified）。数据源列表与两个服务的 `/healthz`（`checks.datasources`）都会暴露 `verified/unverified` 计数。
 
 ### 7.1 凭据红线
 
@@ -442,7 +443,7 @@ data: {"error":{"code":"SMQ-AUTH-006","message":"...","trace_id":"...","details"
 
 - PostgreSQL 适配器、CRUD、探活、行数上限、凭据不泄漏均已对 **Podman `postgres:16-alpine` 真实实例**验证。
 - **Doris 未做真实实例验证**：本轮环境无可用 Doris 集群，且任务禁止为此引入外部依赖。Doris 目标版本固定为 **Doris 2.1**；当前验收以 mock 为边界：aiomysql 连接层单元测试（fake pool/cursor）覆盖 SQL 文本（会话只读、只读事务、写入探针、回滚）、截断处理和错误号映射（1045/1044→认证，2002/2003/2013/2055→连接）。
-- **M3 部署前必须完成一次真实 Doris 实例 smoke**（五件事，缺一不可）：建连；`SELECT 1`；只读探测（`write_rejected/tx_readonly` 为真且无残留对象）；行数上限与 `truncated`；错误码映射（连接/认证/超时/未知错误分别落到 `SMQ-DS-001/002/003/001`，不得裸 500）。通过后才能把对应数据源的 `verification_status` 标为 `verified`，并同步更新本节验证记录。
+- **Doris 启用口径 = 验证通过即启用**（ADR-0010）：`POST /datasources/{id}/verify` 对真实 Doris 2.1 实例运行五项 smoke（建连；`SELECT 1`；只读探测 `write_rejected/tx_readonly` 为真且无残留对象；行数上限与 `truncated`；错误码映射 `SMQ-DS-001/002/003`，执行超时/错误映射 `SMQ-DP-004/005` 路径，不得裸 500）。五项全过的 `verified` 才进入问数平面；真实实例到位前由 QA 签字，`row_limit_truncation` 等需真实数据的项记为 `skipped`、不置 verified，并同步更新本节验证记录。
 
 ## 8. 语义层与指标（M1）
 

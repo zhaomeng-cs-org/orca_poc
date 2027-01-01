@@ -15,6 +15,8 @@ export type DatasourceUpdate = Schemas['DatasourceUpdate']
 export type DatasourceList = Schemas['DatasourceList']
 export type DatasourceTestRequest = Schemas['DatasourceTestRequest']
 export type ProbeResponse = Schemas['ProbeResponse']
+export type VerificationCheck = Schemas['VerificationCheck']
+export type VerificationResponse = Schemas['VerificationResponse']
 
 export type SemanticModelRead = Schemas['SemanticModelRead']
 export type SemanticModelCreate = Schemas['SemanticModelCreate']
@@ -108,6 +110,13 @@ export function deleteDatasource(token: string, id: string): Promise<null> {
 
 export function testDatasource(token: string, id: string): Promise<ProbeResponse> {
   return apiRequest<ProbeResponse>('admin', `/datasources/${id}/test`, {
+    method: 'POST',
+    token,
+  })
+}
+
+export function verifyDatasource(token: string, id: string): Promise<VerificationResponse> {
+  return apiRequest<VerificationResponse>('admin', `/datasources/${id}/verify`, {
     method: 'POST',
     token,
   })

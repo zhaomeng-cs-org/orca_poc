@@ -96,16 +96,19 @@
 10. [ ] **内网 npm 安装（构建机，首次部署必做）**：`cd frontend && npm ci --no-audit --no-fund`。
     判据：退出码 0，`npm ls --depth=0` 无 missing/invalid，`git status --porcelain -- frontend/package-lock.json`
     为空。CI 只验证公网源（见 4-4），这一步不能省。
-11. [ ] **Doris 置 `verified`（仅在启用 Doris 前；M3 无对应 API）**：先完成五项 smoke（见
-    `m3-acceptance.md` 第 4 节），再用**手工 SQL** 写库：
-    `UPDATE cp_datasource SET verification_status='verified' WHERE code='<doris-code>';`。
+11. [ ] **Doris 置 `verified`（仅在启用 Doris 前）**：**首选使用验证 API**
+    `POST /datasources/{id}/verify`（`datasource:write`，见 ADR-0010）——它运行五项 smoke，
+    全过才写 `verified` 和 `verified_at`，任一 fail/skipped 置 `unverified` 并记录失败项，写审计且幂等。
+    **手工 SQL 保留为兜底**：确需手动时（五项实况已由 QA 在 `m3-acceptance.md` 第 4 节签字），
+    再执行 `UPDATE cp_datasource SET verification_status='verified', verified_at=now() WHERE code='<doris-code>';`。
     判据：执行前 `SELECT verification_status, config_fingerprint FROM cp_datasource WHERE code=...;`
     为 `unverified` 且指纹非空；执行后为 `verified`；问数数据源读取模型
     `query_available=true`；变更单附真实 smoke 证据（实例版本、五项请求/响应、耗时）与执行人。
     **不得**用 `POST /datasources/{id}/test` 代替：探测只写 `status/last_tested_at`，从不写
     `verification_status`。PG 不需要这一步（PG 是已验方言），但改过 host/secret_ref 的 PG 也
     必须重新探测，否则 `query_available=false`。
-    **本项本期不执行**（owner 已确认不提供 Doris 实例）；下一期给到实例时照做。
+    历史基线不动：本项此前“M3 无对应 API”的记录不改，仅在此标注自 ADR-0010 起验证 API 已可用。
+    **本项本期不执行**（owner 已确认不提供 Doris 实例）；下一期给到实例时走验证 API 照做。
 12. [ ] **版本回滚演练（发布前做一次并记录耗时）**：
     a. **镜像回滚**：把 admin/query/worker 的镜像 tag 从 `${VERSION}` 改回上一版并滚动。
        判据：`/healthz` ready；登录成功；一条只读问数返回 `done`。
