@@ -82,6 +82,20 @@ sqlglot 把常见写法归一化为 `time_to_str`/`timestamp_trunc`/`ts_or_ds_to
   `services/datasources.py:_run_verify_checks`），AST 扫描断言调用点在函数级。
 - 五项全过的 `verified` 成功审计路径实测可达。
 
+### ProbeDetails 语义与 /test 回归（F1 follow-up R1/L3/L4）
+
+- `ProbeDetails.tx_readonly` 是 **PG 专用**轴：`None` 表示该方言不依赖事务
+  只读（如 Doris），而不是“探测失败”。`grants_ok`/`grant_reason` 是
+  **Doris 专用**轴，PG 下为 `None`。响应序列化对 `None` 轴**省略该键**，
+  每种方言只回显它能证明的轴，避免误读 `null=False`。`bool | None` 也修复了
+  Doris `/test` 成功路径把 `tx_readonly=None` 塞进 `bool` 字段导致的 500
+  （中等回归，R1 必修）。
+- Doris 写探测的库名现按标识符白名单 `[A-Za-z0-9_$]+` 校验，非标识符直接
+  fail `SMQ-DS-005`（`reason=invalid_probe_db`），SQL 用反引号引用库名；表名
+  保持随机安全名（L3）。
+- verify 的 `probe` 检查失败时 `detail` 除 `error_code` 外会带上 `reasons`
+  （如 `grant_denied:*`/`account_is_writable`），不含凭据或语句明文（L4）。
+
 ## 后果
 
 真实 4.1.5 只读账号上 verify 六项全部 `pass` → `verified` + `verified_at`，

@@ -645,6 +645,8 @@ guard_sql(sql: str, dialect: Literal["pg", "doris"], snapshot, principal)
 - 每轮 `done.usage` 含按角色 `calls/input_tokens/output_tokens/time_seconds` 及总计，经 `finish_turn` 写入 `dp_query_turn.usage`，并同步 `prompt_tokens` / `completion_tokens` / `trace.usage`。
 - 执行数据源由快照表上的 `datasource_id` 选择；未找到时结构化 `SMQ-DP-005`（`reason=release_datasource_missing|datasource_not_found`），凭据只存在于适配器内部，不写日志/快照。
 
+> **启用真实 LLM**：真实模型轮次要求 `SMQ_TURN_GENERATOR=agentscope`，并让业务侧直连一个 LiteLLM 代理（SDK 经 `litellm.acompletion` 调用），因此必须同时配置 `SMQ_LITELLM_API_BASE`（指向已部署代理，如 compose/k8s 中的 `litellm` / `smq-litellm.smq.svc:4000`）与 `SMQ_LITELLM_API_KEY`；角色 → 模型映射见 `deploy/litellm-config.yaml`。示例栈在 `deploy/docker-compose.full.yml`（`litellm` 服务）与 `deploy/k8s/configmap.yaml` 已设置好 `SMQ_LITELLM_API_BASE/API_KEY`。若 `SMQ_TURN_GENERATOR=agentscope` 但 `SMQ_LITELLM_API_BASE` 为空，服务启动时会打 `llm_generator_misconfigured` 告警且真实模型调用会失败——本地联调请用 `SMQ_TURN_GENERATOR=mock`（见 §8.13/§9），不影响其他模式。
+
 ### 8.11 结果格式化、图表规则与 Demo（M2 第四块）
 
 **`rows_preview` 格式化（`app/query/formatting.py`）**

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from app.core.errors import AppError
+from app.core.errors import AppError, SqlValidationError
 from app.datasources.base import SelectResult
 from app.sqlguard import Dialect, doris, pg
 from app.sqlguard.execute import execute_guarded_sql
@@ -445,6 +445,50 @@ async def test_guarded_execution_validates_before_the_only_run_select(dialect: D
     )
     assert capped.calls[0][2] == 5000
     assert "LIMIT 5000" in capped.calls[0][0].upper()
+
+
+@pytest.mark.parametrize("dialect", ["pg", "doris"])
+async def test_execute_caller_params_without_row_filter_do_not_false_conflict(
+    dialect: Dialect,
+) -> None:
+    """A caller placeholder with no row filter must not trip parameter_conflict.
+
+    The guard renders the caller's own placeholder as a ``None`` sentinel, so
+    ``guarded.params`` is ``[None]`` — not a row-filter parameter. It must bind
+    the caller value and execute (F1 follow-up L1).
+    """
+    executor = RecordingExecutor()
+    placeholder = "?" if dialect == "doris" else "$1"
+    await execute_guarded_sql(
+        SNAPSHOT,
+        PRINCIPAL,
+        f"SELECT id FROM customers WHERE name LIKE {placeholder}",  # noqa: S608
+        dialect,
+        params=("acme%",),
+        executor=executor,
+    )
+    assert len(executor.calls) == 1
+    sql, params, _ = executor.calls[0]
+    assert params == ("acme%",)
+    assert "acme" not in sql
+
+
+@pytest.mark.parametrize("dialect", ["pg", "doris"])
+async def test_execute_caller_params_reject_real_row_filter_conflict(dialect: Dialect) -> None:
+    """Caller parameters mixed with a real row filter are still rejected."""
+    executor = RecordingExecutor()
+    placeholder = "?" if dialect == "doris" else "$1"
+    with pytest.raises(SqlValidationError) as caught:
+        await execute_guarded_sql(
+            SNAPSHOT,
+            PRINCIPAL,
+            f"SELECT id FROM orders WHERE region LIKE {placeholder}",  # noqa: S608
+            dialect,
+            params=("x",),
+            executor=executor,
+        )
+    assert caught.value.details["rule"] == "parameter_conflict"
+    assert executor.calls == []
 
 
 @pytest.mark.parametrize("dialect", ["pg", "doris"])

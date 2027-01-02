@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_serializer
 
 from app.datasources.availability import query_availability
 
@@ -108,9 +108,28 @@ class DatasourceList(BaseModel):
 
 
 class ProbeDetails(BaseModel):
+    """Per-dialect read-only probe facts.
+
+    ``tx_readonly`` is PG-only and ``grants_ok``/``grant_reason`` are
+    Doris-only; a ``None`` value means the dialect does not depend on that
+    axis (Doris proves read-only from the account grants, see
+    app/datasources/doris.py).  ``None`` axes are omitted from the JSON
+    response so each dialect only reports the axes it can prove.
+    """
+
     select_ok: bool
     write_rejected: bool
-    tx_readonly: bool
+    tx_readonly: bool | None = None
+    grants_ok: bool | None = None
+    grant_reason: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_none_axes(self, handler: Any) -> dict[str, Any]:
+        # Drop inapplicable dialect axes (None values) so each dialect only
+        # reports the axes it can prove (e.g. no tx_readonly on Doris, no
+        # grants_* on PG).
+        dumped = handler(self)
+        return {key: value for key, value in dumped.items() if value is not None}
 
 
 class ProbeResponse(BaseModel):

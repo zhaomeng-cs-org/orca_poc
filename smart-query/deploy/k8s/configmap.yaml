@@ -73,6 +73,10 @@ data:
   SMQ_EXPORT_MAX_ROWS: "1000000"
 
   # -- LiteLLM gateway ---------------------------------------------------
+  # Real LLM turns need agentscope AND this proxy endpoint (role -> model
+  # mapping in deploy/litellm-config.yaml). If SMQ_LITELLM_API_BASE is empty
+  # while SMQ_TURN_GENERATOR=agentscope, startup logs llm_generator_misconfigured
+  # and real model calls fail; keep mock for offline/local runs.
   SMQ_LITELLM_API_BASE: "http://smq-litellm.smq.svc:4000"
   SMQ_TURN_GENERATOR: "agentscope"
   SMQ_TURN_LLM_MAX_CALLS: "3"
