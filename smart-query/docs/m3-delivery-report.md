@@ -93,7 +93,7 @@
    `docs/verification-m3-brokers/healthz-query-svc.json`。
 3. MinIO 真实实例 + 预签名 15 分钟 — **[ ] BLOCKER**，镜像拉取 403，当前仅 FakeStorage/moto；
    本期 owner 已确认不提供镜像来源（见 §8）。
-4. Doris 五项真实 smoke — **[ ] BLOCKER**，本期 owner 已确认不提供 Doris 4.1.5 实例（见 §8），
+4. Doris 五项真实 smoke — **[ ] BLOCKER**，本期 owner 已确认不提供 Doris 2.1 实例（见 §8），
    仅 mock；数据源保持 `unverified`，路由关闭。启用路径见 ADR-0010（验证 API，首选）。
 5. Temporal/MinIO/Nginx 真实拓扑导出 — **[ ]**，仅 ASGI + FakeStorage；Nginx 已过 `nginx -t`。
 
@@ -114,20 +114,31 @@
 
 **owner 答复（2026-12-30，原文引用）**：
 
-> 2026-12-30：不提供 Doris 4.1.5 实例、不提供 MinIO 镜像来源，按既定口径交付。
+> 2026-12-30：不提供 Doris 2.1 实例、不提供 MinIO 镜像来源，按既定口径交付。
 
-据此本期按既定口径交付；**不修改任何默认值、代码、测试或迁移**。具体口径：
+据此本期交付口径，**不修改任何默认值、代码、测试或迁移**。该 2026-12-30 口径（含“不提供
+Doris 2.1 实例”原文）为历史事实，**已被下方 2027-01-02 指令取代**，保留作基线：
 
 - **MinIO/S3 导出**：按 S3 兼容接口交付，预签名仅在 moto 下验证，真实预签名未验；上线后
   首次配置由运维手工验证（检查单第 2 节第 5 步）。本期不再等待镜像来源；对应风险与止损见
   检查单 [4-1 MinIO 真实预签名 / 镜像 403](pre-launch-checklist.md)。
-- **Doris**：方言适配保留但五项 smoke 未验，产品侧标注“仅 PG 已验证”，Doris 路由默认关闭
+- **Doris（旧口径）**：方言适配保留但五项 smoke 未验，产品侧标注“仅 PG 已验证”，Doris 路由默认关闭
   直到 smoke 通过。数据源保持 `verification_status=unverified`、`query_available=false`，
   创建 turn 的 422 拦截保留；对应风险与止损见检查单
   [4-2 Doris 五项真实 smoke](pre-launch-checklist.md)。
-- 检查单第 2 节第 11 步（Doris 置 `verified`）本期**不执行**，条目保留，下一期在 docker.io/apache/doris:all-in-one-4.1.5 容器上
-  走 ADR-0010 的验证 API 照做。历史基线不动：此前“手工 SQL / M3 无 API”的记载不改，手工 SQL
-  仅保留为兜底。
+- 检查单第 2 节第 11 步（Doris 置 `verified`）旧口径下**不执行**，条目保留；历史基线不动：
+  此前“手工 SQL / M3 无 API”的记载不改，手工 SQL 仅保留为兜底。
+
+**owner 指令（2027-01-02，取代上述 2026-12-30 口径）**：
+
+> 目标版本改为 **Doris 4.1.5**，镜像 `docker.io/apache/doris:all-in-one-4.1.5`；五项 smoke 不再
+> 等 2.1 实例，改在该 all-in-one-4.1.5 容器上由 QA 执行。
+
+**当前生效口径（2027-01-02 起）**：Doris 通过验证 API（`POST /datasources/{id}/verify`，
+`datasource:write`，ADR-0010）在 `docker.io/apache/doris:all-in-one-4.1.5` 容器上运行五项 smoke，
+全过并由 QA 签字后置 `verified`，进入问数路由；verified gating（非 PG 方言须 `verified` 才可用）
+与未验证 Doris turn 的 422 拦截均不变。旧 2026-12-30 口径与历史基线数字保留，但**已被 2027-01-02
+指令取代**；不得把“不提供 Doris 4.1.5 实例”安到 2026-12-30 的旧话上（当时原话为不提供 2.1 实例）。
 
 口径全文见 `docs/pre-launch-checklist.md` 第三节“owner 已确认的交付口径（2026-12-30）”。
 

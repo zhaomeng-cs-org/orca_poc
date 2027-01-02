@@ -6,10 +6,11 @@ Three inputs, computed on the server and never accepted from a client:
   passes promotes a datasource to ``verified`` (``POST /datasources/{id}/verify``,
   ``datasource:write``, no new permission code). PostgreSQL keeps its
   default-verified availability so it does not regress; Doris is only usable
-  after a real 2.1 instance passes the five smokes (connect, SELECT 1, write
-  rejected, row-limit truncation, error-code mapping) and the operator signs the
-  result, so a Doris datasource with a skipped/mocked check stays ``unverified``
-  and never reaches the query plane (see ``docs/adr/ADR-0010-datasource-verification.md``).
+  after a real 4.1.5 instance (``docker.io/apache/doris:all-in-one-4.1.5``) passes
+  the five smokes (connect, SELECT 1, write rejected, row-limit truncation, error-code
+  mapping) and the operator signs the result, so a Doris datasource with a skipped/
+  mocked check stays ``unverified`` and never reaches the query plane (see
+  ``docs/adr/ADR-0010-datasource-verification.md``).
 * **last probe result** — a datasource whose most recent probe failed is taken
   out of the query plane until it is re-tested.
 * **config fingerprint** — the connection coordinates last admitted by the

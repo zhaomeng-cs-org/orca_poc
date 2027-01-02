@@ -462,7 +462,10 @@ onMounted(load)
             （{{ new Date(verificationResult.verified_at).toLocaleString() }}）
           </span>
         </p>
-        <p v-if="verificationResult.failed_keys.length" class="muted">
+        <p
+          v-if="verificationResult.failed_keys && verificationResult.failed_keys.length"
+          class="muted"
+        >
           未通过/跳过：{{ verificationResult.failed_keys.join('、') }}
         </p>
         <ul class="checks">
