@@ -126,6 +126,9 @@ def _to_pymysql_pyformat(sql: str, n_params: int) -> str:
     return "".join(out)
 
 
+_VALID_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_$]+$")
+
+
 def _is_readonly_rejection(exc: BaseException) -> bool:
     """True only for a privilege/access denial, never a bare syntax error."""
     if not isinstance(exc, pymysql.err.OperationalError) or not exc.args:
@@ -256,8 +259,17 @@ class DorisAdapter(DatasourceAdapter):
 
     async def _probe_write(self, cursor: Any) -> tuple[bool, str]:
         db = self.target.database_name or "default"
+        # The db name becomes an unquoted / backtick-quoted identifier in SQL,
+        # so it is whitelisted as a bare identifier and never concatenated raw
+        # (F1 follow-up L3).  A non-identifier must hard-fail: probing the wrong
+        # or an injection-able target is worse than failing closed.
+        if not _VALID_IDENTIFIER_RE.fullmatch(db):
+            raise DatasourceProbeError(
+                "Doris probe database name is not a valid identifier",
+                details={"dialect": "doris", "reason": "invalid_probe_db"},
+            )
         table = f"smq_probe_ro_{secrets.token_hex(4)}"
-        create_sql = f"CREATE TABLE {db}.{table} (x TINYINT)"
+        create_sql = f"CREATE TABLE `{db}`.{table} (x TINYINT)"
         try:
             await cursor.execute(create_sql)
         except pymysql.err.OperationalError as exc:
@@ -273,7 +285,7 @@ class DorisAdapter(DatasourceAdapter):
             ) from exc
         # Unexpected success: the account can write. Drop the probe table now.
         with contextlib.suppress(pymysql.err.MySQLError):
-            await cursor.execute(f"DROP TABLE {db}.{table}")
+            await cursor.execute(f"DROP TABLE `{db}`.{table}")
         return False, "account_is_writable"
 
     async def probe_readonly(self) -> ProbeResult:

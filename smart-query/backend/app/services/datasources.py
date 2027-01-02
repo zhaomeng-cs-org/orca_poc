@@ -383,7 +383,15 @@ async def _run_verify_checks(
                 note=None if probe.probe.tx_readonly else "事务未处于只读",
             )
     except AppError as exc:
-        add("probe", "只读探测", "fail", detail={"error_code": str(exc.code)}, note=exc.message)
+        # Surface the machine-readable probe reasons (e.g. grant_denied:* /
+        # account_is_writable) on the failing check so operators can tell *why*
+        # a probe failed, without echoing credentials or statement text
+        # (F1 follow-up L4).  Missing on PG (transaction axis) — fine.
+        detail: dict[str, Any] = {"error_code": str(exc.code)}
+        reasons = exc.details.get("reasons") if isinstance(exc.details, dict) else None
+        if reasons:
+            detail["reasons"] = reasons
+        add("probe", "只读探测", "fail", detail=detail, note=exc.message)
         return checks
 
     try:

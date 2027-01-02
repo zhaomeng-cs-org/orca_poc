@@ -137,13 +137,22 @@ async def execute_guarded_sql(
         offset=offset,
         allow_parameters=bool(caller_params),
     )
-    if caller_params and guarded.params:
+    # The guard renders the caller's own placeholders as ``None`` *sentinels*
+    # (their real values live in caller_params) and appends any row-filter
+    # parameters after them.  A bare [None] is therefore the caller's own
+    # placeholder, not a row-filter parameter, so it must not be treated as a
+    # conflict (F1 follow-up L1).  Only real row-filter parameters (records
+    # beyond the caller's placeholders) conflict with caller parameters.
+    row_filter_params = guarded.params[len(caller_params) :] if caller_params else []
+    if caller_params and row_filter_params:
         raise SqlValidationError(
             "Caller parameters cannot be combined with row-filter parameters",
             details={"rule": "parameter_conflict", "reason": "row_filters_present"},
         )
     assert_select_only(guarded.sql, dialect)
-    bound = guarded.params or list(caller_params)
+    # Replace the caller-placeholder sentinels with the caller's values and
+    # append any (non-conflicting) row-filter parameters after them.
+    bound = [*caller_params, *row_filter_params] if caller_params else guarded.params or []
 
     if statement_timeout_seconds is not None and statement_timeout_seconds > 0:
         try:

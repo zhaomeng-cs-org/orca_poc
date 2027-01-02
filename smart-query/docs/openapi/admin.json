@@ -2670,26 +2670,7 @@
         "type": "object"
       },
       "ProbeDetails": {
-        "properties": {
-          "select_ok": {
-            "title": "Select Ok",
-            "type": "boolean"
-          },
-          "tx_readonly": {
-            "title": "Tx Readonly",
-            "type": "boolean"
-          },
-          "write_rejected": {
-            "title": "Write Rejected",
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "select_ok",
-          "write_rejected",
-          "tx_readonly"
-        ],
-        "title": "ProbeDetails",
+        "additionalProperties": true,
         "type": "object"
       },
       "ProbeResponse": {

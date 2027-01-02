@@ -12,8 +12,10 @@ from app.core.errors import (
     DatasourceAuthError,
     DatasourceConnectionError,
 )
-from app.datasources.base import DatasourceTarget
+from app.datasources.base import DatasourceTarget, ReadonlyProbe
 from app.datasources.registry import create_adapter
+from app.schemas.datasources import ProbeDetails, ProbeResponse
+from fastapi.encoders import jsonable_encoder
 from sqlalchemy.engine import make_url
 
 from tests.conftest import TEST_DB_URL
@@ -43,6 +45,25 @@ def _target(*, secret_ref: str = f"env:{SECRET_ENV}", port: int | None = None) -
         secret_ref=secret_ref,
         schema_name=None,
     )
+
+
+def test_probe_response_serializes_for_pg_success() -> None:
+    """R1 regression: POST /test on a successful PG probe serialises with the
+    transaction axis and no 500 (mirrors the Doris regression coverage)."""
+    probe = ReadonlyProbe(select_ok=True, write_rejected=True, tx_readonly=True)
+    resp = ProbeResponse(
+        ok=True,
+        latency_ms=1.25,
+        server_version="PostgreSQL 16.x",
+        probe=ProbeDetails(**probe.as_dict()),
+    )
+    payload = jsonable_encoder(resp)
+    assert payload["ok"] is True
+    assert payload["probe"]["select_ok"] is True
+    assert payload["probe"]["write_rejected"] is True
+    assert payload["probe"]["tx_readonly"] is True
+    # PG has no grants axis; omitted (None), not reported as false.
+    assert "grants_ok" not in payload["probe"]
 
 
 @pytest.fixture

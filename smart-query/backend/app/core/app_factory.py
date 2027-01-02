@@ -241,6 +241,20 @@ def create_service_app(
             except SQLAlchemyError:
                 logger.exception("bootstrap_seed_skipped_database_unavailable")
 
+        # Real-LLM turns (agentscope) route through the LiteLLM proxy. If the
+        # generator is enabled but no proxy endpoint is configured, every model
+        # call will fail at request time; fail loudly at startup instead. Other
+        # generator modes are unaffected.
+        if settings.turn_generator == "agentscope" and not settings.litellm_api_base:
+            logger.warning(
+                "llm_generator_misconfigured",
+                service=service_name,
+                detail=(
+                    "SMQ_TURN_GENERATOR=agentscope requires a LiteLLM proxy endpoint: set "
+                    "SMQ_LITELLM_API_BASE (and SMQ_LITELLM_API_KEY) to the deployed proxy "
+                    "from deploy/litellm-config.yaml. Real LLM turns will fail until set."
+                ),
+            )
         logger.info("service_started", service=service_name, environment=settings.environment)
         try:
             yield

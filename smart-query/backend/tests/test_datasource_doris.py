@@ -3,6 +3,7 @@ in docs/ADR-0011)."""
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 import aiomysql
@@ -16,7 +17,9 @@ from app.core.errors import (
     DatasourceTimeoutError,
 )
 from app.datasources import doris
-from app.datasources.base import DatasourceTarget, ResolvedSecret
+from app.datasources.base import DatasourceTarget, ReadonlyProbe, ResolvedSecret
+from app.schemas.datasources import ProbeDetails, ProbeResponse
+from fastapi.encoders import jsonable_encoder
 
 TARGET = DatasourceTarget(
     dialect="doris",
@@ -245,6 +248,60 @@ async def test_probe_readonly_passes_for_read_only_grants(
     assert "SHOW GRANTS" in [sql for sql, _ in pool.conn.executed]
     assert any(sql.upper().startswith("CREATE TABLE") for sql, _ in pool.conn.executed)
     await adapter.close()
+
+
+def test_probe_response_serializes_for_doris_success() -> None:
+    """R1 regression: POST /test on a successful Doris probe must not 500.
+
+    A successful Doris probe carries tx_readonly=None (the transaction
+    read-only axis is not applicable) plus grants_ok. Round-tripping through the
+    same ProbeResponse path the /test endpoint uses must serialise cleanly with
+    the probe fields complete and no 500.
+    """
+    probe = ReadonlyProbe(select_ok=True, write_rejected=True, grants_ok=True, grant_reason=None)
+    resp = ProbeResponse(
+        ok=True,
+        latency_ms=1.25,
+        server_version="5.7.99-doris",
+        probe=ProbeDetails(**probe.as_dict()),
+    )
+    # jsonable_encoder is how FastAPI serialises the response_model.
+    payload = jsonable_encoder(resp)
+    assert payload["ok"] is True
+    assert payload["probe"]["select_ok"] is True
+    assert payload["probe"]["write_rejected"] is True
+    assert payload["probe"]["grants_ok"] is True
+    # tx_readonly is not applicable for Doris and is omitted (None), never false.
+    assert "tx_readonly" not in payload["probe"]
+    assert resp.probe.tx_readonly is None
+
+
+async def test_probe_fails_on_invalid_database_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    """L3: a non-identifier db name must hard-fail SMQ-DS-005 before any write."""
+    pool = FakePool()
+    adapter, _ = await _adapter(monkeypatch, pool)
+    adapter.target = replace(TARGET, database_name="bad db; DROP TABLE x")
+    with pytest.raises(DatasourceProbeError) as caught:
+        await adapter.probe_readonly()
+    assert caught.value.code == "SMQ-DS-005"
+    assert caught.value.details["reason"] == "invalid_probe_db"
+    # No CREATE TABLE write probe may have been attempted.
+    assert not any(sql.upper().startswith("CREATE TABLE") for sql, _ in pool.conn.executed)
+    await adapter.close()
+
+
+async def test_probe_write_backticks_quotes_db_identifier() -> None:
+    """L3: the probe db name must be backtick-quoted in the CREATE/DROP SQL."""
+    pool = FakePool()
+    pool.conn.reject_write = False  # the unexpected-success path (drops the table)
+    adapter = doris.DorisAdapter(TARGET, SECRET, Settings())
+    cursor = pool.conn.cursor()  # reuse the fake cursor / executed log
+    result = await adapter._probe_write(cursor)
+    assert result == (False, "account_is_writable")
+    creates = [sql for sql, _ in pool.conn.executed if sql.upper().startswith("CREATE TABLE")]
+    drops = [sql for sql, _ in pool.conn.executed if sql.upper().startswith("DROP TABLE")]
+    assert creates and creates[0].startswith("CREATE TABLE `analytics`.")
+    assert drops and drops[0].startswith("DROP TABLE `analytics`.")
 
 
 async def test_probe_readonly_denies_write_grants(monkeypatch: pytest.MonkeyPatch) -> None:
