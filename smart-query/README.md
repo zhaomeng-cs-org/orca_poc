@@ -433,8 +433,8 @@ data: {"error":{"code":"SMQ-AUTH-006","message":"...","trace_id":"...","details"
 `app/datasources/` 暴露统一 `DatasourceAdapter`：`connect() / ping() / probe_readonly() / run_select(sql, params, row_limit) / close()`，连接池惰性创建，超时与池大小由 `SMQ_DATASOURCE_*` 配置。
 
 - **PostgreSQL**（asyncpg）：连接参数带 `default_transaction_read_only=on` 与 `statement_timeout`；`ping` 执行 `SELECT 1`；所有查询运行在 `conn.transaction(readonly=True)` 中。
-- **Doris**（aiomysql）：每个操作先 `SET SESSION TRANSACTION READ ONLY`；查询与探针在 `START TRANSACTION READ ONLY` 中执行；`database_name` 作为默认库。M1 不复用 PG 方言路径（SQL 方言化留给 M2 的 sqlglot）。
-- **只读探针**（`probe_readonly()`）：在只读事务内先 `SELECT 1`，再尝试 `CREATE TEMP TABLE smq_probe_noop (...)`，**该语句必然被数据库拒绝**；捕获错误类型后断言 `write_rejected=true`，并读取事务只读状态（PG `SHOW transaction_read_only` / Doris `SELECT @@tx_read_only`），最后无条件 `ROLLBACK`。返回 `{ok, latency_ms, server_version, probe:{select_ok, write_rejected, tx_readonly}}`；任何一项不满足都返回 `502 SMQ-DS-005`。测试用独立连接确认探活后未残留任何对象。
+- **Doris**（aiomysql）：只读保障来自账号授权（`SHOW GRANTS`），不依赖事务只读——4.1.5 的 `START TRANSACTION READ ONLY` 是 1105 语法错误、`SET SESSION TRANSACTION READ ONLY` 被接受但不阻止写（ADR-0011）。`connect()` 建池后强制 `acquire` 并执行 `SELECT 1`（真实建连，错误凭据/不可达在建连阶段即映射 `SMQ-DS-002/001`），并设会话 `query_timeout`；`database_name` 作为默认库。绑定参数在适配器边界把 guard 的 `?` 转成 aiomysql `%s` 并翻倍字面 `%`（ADR-0011）。
+- **只读探针**（`probe_readonly()`）：两层确定性检查——1) 授权面：`SHOW GRANTS` 解析权限集，必须是纯只读（`Select_priv`/`Usage_priv`），出现任何写/管理权限即 fail 并记录命中权限名；2) 负向写探测：执行固定合法 `CREATE TABLE <db>.smq_probe_ro_<rand>(x TINYINT)`，只读账号必被拒（1105 + “Access denied/privilege”），意外成功则立即 `DROP TABLE` 并以 `account_is_writable` fail。PG 走 `conn.transaction(readonly=True)` + `CREATE TEMP TABLE`。任何一项不满足返回 `502 SMQ-DS-005`。
 - **行数上限**：`run_select` 默认 200 行、最大 5000 行（`SMQ_DATASOURCE_ROW_LIMIT_*`），多取一行判断截断并置 `truncated=true`，供 M2 SQL 执行复用。
 
 错误映射：连接失败 `SMQ-DS-001`、认证失败 `SMQ-DS-002`、超时 `SMQ-DS-003`（均为 502），secret 解析失败 `SMQ-DS-004`（400），探针不满足只读 `SMQ-DS-005`（502），唯一键/引用冲突 `SMQ-DS-006`（409），不存在 `SMQ-CP-001`（404）。不会出现裸 500，也不会把驱动原始异常文本回给客户端。
@@ -442,8 +442,8 @@ data: {"error":{"code":"SMQ-AUTH-006","message":"...","trace_id":"...","details"
 ### 7.3 验证边界
 
 - PostgreSQL 适配器、CRUD、探活、行数上限、凭据不泄漏均已对 **Podman `postgres:16-alpine` 真实实例**验证。
-- **Doris 未做真实实例验证**：本轮环境无可用 Doris 集群，且任务禁止为此引入外部依赖。Doris 目标版本固定为 **Doris 4.1.5**；当前验收以 mock 为边界：aiomysql 连接层单元测试（fake pool/cursor）覆盖 SQL 文本（会话只读、只读事务、写入探针、回滚）、截断处理和错误号映射（1045/1044→认证，2002/2003/2013/2055→连接）。
-- **Doris 启用口径 = 验证通过即启用**（ADR-0010）：`POST /datasources/{id}/verify` 对 docker.io/apache/doris:all-in-one-4.1.5 容器运行五项 smoke（建连；`SELECT 1`；只读探测 `write_rejected/tx_readonly` 为真且无残留对象；行数上限与 `truncated`；错误码映射 `SMQ-DS-001/002/003`，执行超时/错误映射 `SMQ-DP-004/005` 路径，不得裸 500）。五项全过的 `verified` 才进入问数平面；QA 在 docker.io/apache/doris:all-in-one-4.1.5 容器上签字前，`row_limit_truncation` 等需真实数据的项记为 `skipped`、不置 verified，并同步更新本节验证记录。
+- **Doris 已做真实实例验证**（ADR-0011）：在本机 Podman `docker.io/apache/doris:all-in-one-4.1.5` 容器（smq-doris-415，库 `smq_qa`、表 `orders` 6000 行）上实测通过：只读探针（`SHOW GRANTS` + `CREATE TABLE` 写探针）、建连、`SELECT 1`、`numbers()` 行数截断、日期函数（`DATE_FORMAT/DATE_TRUNC/YEAR/MONTH/DAY/DATE_ADD/DATE_SUB/DATEDIFF/CURRENT_DATE`）、`LIKE '%x%'` 与取模的参数绑定。单元测试仍以 aiomysql mock 覆盖适配器边界（探活 SQL、错误码映射 1045/1044→认证、2002/2003/2013/2055→连接、`?`→`%s` 与 `%`→`%%`）。
+- **Doris 启用口径 = 验证通过即启用**（ADR-0010/0011）：`POST /datasources/{id}/verify` 对真实 4.1.5 运行五项 smoke（建连；`SELECT 1`；只读探测 `read_only_auth`/`write_rejected`；行数上限与 `truncated`；错误码映射，不得裸 500），全部 `pass` 才置 `verified` 进入问数平面；`row_limit_truncation` 已可在真实实例通过，不再为 `skipped`。
 
 ## 8. 语义层与指标（M1）
 

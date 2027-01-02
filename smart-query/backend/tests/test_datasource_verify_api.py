@@ -50,7 +50,9 @@ class _OkAdapter:
             ok=True,
             latency_ms=1.0,
             server_version="5.7-doris",
-            probe=ReadonlyProbe(select_ok=True, write_rejected=True, tx_readonly=True),
+            probe=ReadonlyProbe(
+                select_ok=True, write_rejected=True, tx_readonly=True, grants_ok=True
+            ),
         )
 
     async def run_select(
@@ -206,3 +208,44 @@ async def test_verify_writes_audit(
         assert row is not None
         assert row.status == "success"
         assert "verified" in row.detail["verification_status"]
+
+
+def test_doris_verify_checks_include_read_only_auth_and_truncation() -> None:
+    """The Doris read-only check key is read_only_auth (grants), and the
+    row-limit truncation probe is a real pass, not a skipped fake."""
+    import asyncio
+
+    from app.core.config import Settings
+    from app.services.datasources import _run_verify_checks_with_timeout
+
+    adapter = _OkAdapter()
+
+    async def go() -> list[Any]:
+        return await _run_verify_checks_with_timeout(adapter, "doris", Settings())
+
+    checks = asyncio.run(go())
+    keys = [item.key for item in checks]
+    assert "read_only_auth" in keys
+    assert "readonly_transaction" not in keys
+    assert "row_limit_truncation" in keys
+    assert "error_code_mapping" in keys
+    truncation = next(item for item in checks if item.key == "row_limit_truncation")
+    assert truncation.status == "pass"
+    read_auth = next(item for item in checks if item.key == "read_only_auth")
+    assert read_auth.status == "pass"
+
+
+async def test_verify_times_out_to_a_failed_check() -> None:
+    import asyncio
+
+    from app.core.config import Settings
+    from app.services.datasources import _run_verify_checks_with_timeout
+
+    class SlowAdapter(_OkAdapter):
+        async def probe_readonly(self) -> Any:
+            await asyncio.sleep(30)
+
+    settings = Settings(datasource_verify_timeout_seconds=0.05)
+    checks = await _run_verify_checks_with_timeout(SlowAdapter(), "doris", settings)
+    assert [item.key for item in checks] == ["verify_timeout"]
+    assert checks[0].status == "fail"

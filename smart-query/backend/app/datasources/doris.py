@@ -1,14 +1,30 @@
 """Doris datasource adapter over the MySQL protocol (aiomysql).
 
-Doris is not available in the local verification environment; this module is
-covered by unit tests that mock the aiomysql pool/cursor boundary and assert
-the SQL sent and the error mapping. It deliberately shares no SQL-dialect path
-with the PostgreSQL adapter (sqlglot-based guards belong to M2).
+Read-only guarantees in Doris 4.1.5 come from the *account's grants*, not from
+a transaction flag: ``START TRANSACTION READ ONLY`` is a syntax error (1105)
+and ``SET SESSION TRANSACTION READ ONLY`` is accepted but does not stop a
+privileged user from writing. This adapter therefore proves read-only with two
+deterministic checks:
+
+1. **Authorization surface (SHOW GRANTS)** — parse the granted privilege names
+   and require a pure read-only set (``Select_priv`` / ``Usage_priv`` on 4.1.5).
+2. **Negative write probe** — run a fixed, legal ``CREATE TABLE ... (x TINYINT)``
+   that a read-only account is denied; on the unexpected success path it drops
+   the probe table immediately and reports ``account_is_writable``.
+
+Placeholders are rendered by the SQL guard; the adapter converts the guard's
+``?`` placeholders to aiomysql pyformat ``%s`` at the driver boundary
+(see app/sqlguard/doris.py and ``_to_pymysql_pyformat`` below).
+Doris is not available locally, so the module is covered by unit tests that
+mock the aiomysql pool/cursor boundary and assert SQL + error mapping.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import re
+import secrets
 from time import perf_counter
 from typing import Any
 
@@ -32,26 +48,113 @@ from app.datasources.base import (
     clamp_row_limit,
 )
 
-SET_READONLY_SESSION = "SET SESSION TRANSACTION READ ONLY"
-START_READONLY_TX = "START TRANSACTION READ ONLY"
-PROBE_WRITE_SQL = "CREATE TEMP TABLE smq_probe_noop (id INT)"
 AUTH_ERROR_CODES = frozenset({1044, 1045})
 CONNECTION_ERROR_CODES = frozenset({2002, 2003, 2013, 2055})
-READ_ONLY_ERROR_CODE = 1792
+
+# Privilege names observed on a pure read-only account in 4.1.5. USAGE is just
+# the "can log in" default and SELECT is the read grant; anything else (e.g.
+# LOAD_priv/INSERT_priv/CREATE_priv/Admin_priv/Node_priv) means the account can
+# write or administer and must fail the read-only probe.
+ALLOWED_READ_PRIVS = frozenset({"select_priv", "usage_priv"})
+
+# A read-only rejection in 4.1.5 surfaces as MySQL error 1105 with an
+# "Access denied / privilege" message. 1105 is *also* used for syntax errors
+# (e.g. "START TRANSACTION READ ONLY"), so we discriminate on the message, not
+# the code alone.
+_PRIVILEGE_DENIED_MARKERS = ("access denied", "denied to user", "privilege", "is not allowed")
+
+
+def _to_pymysql_pyformat(sql: str, n_params: int) -> str:
+    """Convert positional '?' placeholders to aiomysql pyformat ``%s`` and double
+    every literal ``%``.
+
+    The SQL guard emits ``?`` placeholders so sqlglot can re-parse the writeback
+    (sqlglot reads ``%s`` as a modulo operator). aiomysql, however, %-formats the
+    *entire* statement when parameters are bound, so each ``?`` placeholder must
+    become ``%s`` and every literal ``%`` (inside string literals like ``LIKE
+    'A%'`` or the modulo operator) must be doubled to ``%%``. Only called when
+    ``n_params > 0``; unbound statements execute verbatim.
+    """
+    out: list[str] = []
+    i = 0
+    length = len(sql)
+    in_string = False
+    param_index = 0
+    while i < length:
+        ch = sql[i]
+        if in_string:
+            if ch == "'":
+                if i + 1 < length and sql[i + 1] == "'":
+                    out.append("''")
+                    i += 2
+                    continue
+                in_string = False
+                out.append("'")
+                i += 1
+                continue
+            if ch == "\\":
+                out.append(ch)
+                if i + 1 < length:
+                    out.append(sql[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if ch == "%":
+                out.append("%%")
+                i += 1
+                continue
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "'":
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "?" and param_index < n_params:
+            out.append("%s")
+            param_index += 1
+            i += 1
+            continue
+        if ch == "%":
+            out.append("%%")
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _is_readonly_rejection(exc: BaseException) -> bool:
-    if (
-        isinstance(exc, pymysql.err.OperationalError)
-        and exc.args
-        and exc.args[0] == READ_ONLY_ERROR_CODE
-    ):
-        return True
-    return "read only" in str(exc).lower()
+    """True only for a privilege/access denial, never a bare syntax error."""
+    if not isinstance(exc, pymysql.err.OperationalError) or not exc.args:
+        return False
+    message = " ".join(str(part) for part in exc.args[1:]).lower()
+    return any(marker in message for marker in _PRIVILEGE_DENIED_MARKERS)
+
+
+def _parse_show_grants(row: tuple[Any, ...] | list[Any] | None) -> set[str]:
+    """Collect granted privilege identifiers (``*_priv``) from a SHOW GRANTS row."""
+    privs: set[str] = set()
+    if not row:
+        return privs
+    for cell in row:
+        if cell is None:
+            continue
+        text = str(cell)
+        for chunk in re.split(r"[;:,]", text):
+            token = chunk.strip()
+            if not token:
+                continue
+            token = token.lower()
+            if token.endswith("_priv"):
+                privs.add(token)
+    return privs
 
 
 def _translate(exc: BaseException) -> Exception:
-    """Map MySQL/Doris failures to stable SMQ-DS error codes."""
+    """Map MySQL/Doris failures to stable SMQ-DS error codes (never echo credentials)."""
     if isinstance(exc, pymysql.err.OperationalError) and exc.args:
         code = exc.args[0]
         if code in AUTH_ERROR_CODES:
@@ -71,6 +174,14 @@ class DorisAdapter(DatasourceAdapter):
         super().__init__(target, secret, settings)
         self._pool: Any | None = None
 
+    async def _teardown_pool(self) -> None:
+        if self._pool is not None:
+            try:
+                self._pool.close()
+                await self._pool.wait_closed()
+            finally:
+                self._pool = None
+
     async def connect(self) -> None:
         if self._pool is not None:
             return
@@ -82,13 +193,21 @@ class DorisAdapter(DatasourceAdapter):
                 user=username,
                 password=self._secret.password,
                 db=self.target.database_name or None,
-                minsize=self.settings.datasource_pool_min_size,
+                minsize=0,
                 maxsize=self.settings.datasource_pool_max_size,
                 connect_timeout=round(self.settings.datasource_connect_timeout_seconds) or 1,
                 autocommit=True,
                 charset="utf8mb4",
             )
+            # create_pool with minsize=0 is lazy, so a real connection is forced
+            # here: bad credentials / unreachable hosts must fail connect() and
+            # map to SMQ-DS-002 / SMQ-DS-001, not be mis-reported as pass.
+            async with self._pool.acquire() as conn, conn.cursor() as cursor:
+                await self._set_query_timeout(cursor)
+                await cursor.execute("SELECT 1")
+                await cursor.fetchone()
         except (pymysql.err.MySQLError, OSError, TimeoutError) as exc:
+            await self._teardown_pool()
             raise _translate(exc) from None
 
     def _require_pool(self) -> Any:
@@ -96,15 +215,16 @@ class DorisAdapter(DatasourceAdapter):
             raise DatasourceConnectionError(details={"dialect": "doris", "reason": "not_connected"})
         return self._pool
 
-    async def _set_session_readonly(self, cursor: Any) -> None:
-        await cursor.execute(SET_READONLY_SESSION)
+    async def _set_query_timeout(self, cursor: Any) -> None:
+        seconds = max(1, round(self.settings.datasource_statement_timeout_ms / 1000))
+        await cursor.execute(f"SET query_timeout = {seconds}")
 
     async def ping(self) -> float:
         pool = self._require_pool()
         started = perf_counter()
         try:
             async with pool.acquire() as conn, conn.cursor() as cursor:
-                await self._set_session_readonly(cursor)
+                await self._set_query_timeout(cursor)
                 await cursor.execute("SELECT 1")
                 await cursor.fetchone()
         except (pymysql.err.MySQLError, OSError, TimeoutError) as exc:
@@ -121,46 +241,75 @@ class DorisAdapter(DatasourceAdapter):
             raise _translate(exc) from None
         return str(row[0]) if row else "unknown"
 
+    async def _check_grants(self, cursor: Any) -> tuple[bool, str | None]:
+        await cursor.execute("SHOW GRANTS")
+        row = await cursor.fetchone()
+        if not row:
+            raise DatasourceProbeError(
+                "SHOW GRANTS returned no rows",
+                details={"dialect": "doris", "reason": "no_grants"},
+            )
+        unexpected = sorted(_parse_show_grants(row) - ALLOWED_READ_PRIVS)
+        if unexpected:
+            return False, unexpected[0]
+        return True, None
+
+    async def _probe_write(self, cursor: Any) -> tuple[bool, str]:
+        db = self.target.database_name or "default"
+        table = f"smq_probe_ro_{secrets.token_hex(4)}"
+        create_sql = f"CREATE TABLE {db}.{table} (x TINYINT)"
+        try:
+            await cursor.execute(create_sql)
+        except pymysql.err.OperationalError as exc:
+            if _is_readonly_rejection(exc):
+                return True, "write_rejected"
+            raise DatasourceProbeError(
+                "Read-only write probe failed with an unexpected error",
+                details={
+                    "dialect": "doris",
+                    "reason": "write_probe_unexpected",
+                    "mysql_code": exc.args[0] if exc.args else None,
+                },
+            ) from exc
+        # Unexpected success: the account can write. Drop the probe table now.
+        with contextlib.suppress(pymysql.err.MySQLError):
+            await cursor.execute(f"DROP TABLE {db}.{table}")
+        return False, "account_is_writable"
+
     async def probe_readonly(self) -> ProbeResult:
         pool = self._require_pool()
         started = perf_counter()
         try:
             async with pool.acquire() as conn, conn.cursor() as cursor:
-                await self._set_session_readonly(cursor)
-                await cursor.execute(START_READONLY_TX)
-                try:
-                    await cursor.execute("SELECT 1")
-                    select_row = await cursor.fetchone()
-                    select_ok = bool(select_row) and select_row[0] == 1
-
-                    await cursor.execute("SELECT @@tx_read_only AS tx_read_only")
-                    flag_row = await cursor.fetchone()
-                    tx_readonly = bool(flag_row) and str(flag_row[0]).lower() in {
-                        "1",
-                        "on",
-                    }
-
-                    write_rejected = False
-                    try:
-                        await cursor.execute(PROBE_WRITE_SQL)
-                    except pymysql.err.OperationalError as exc:
-                        write_rejected = _is_readonly_rejection(exc)
-                finally:
-                    await conn.rollback()
+                await cursor.execute("SELECT 1")
+                row = await cursor.fetchone()
+                select_ok = bool(row) and row[0] == 1
+                grants_ok, grant_reason = await self._check_grants(cursor)
+                write_rejected, write_reason = await self._probe_write(cursor)
                 await cursor.execute("SELECT VERSION()")
                 version_row = await cursor.fetchone()
+        except DatasourceProbeError:
+            raise
         except (pymysql.err.MySQLError, OSError, TimeoutError) as exc:
             raise _translate(exc) from None
 
         probe = ReadonlyProbe(
             select_ok=select_ok,
             write_rejected=write_rejected,
-            tx_readonly=tx_readonly,
+            grants_ok=grants_ok,
+            grant_reason=grant_reason,
         )
         if not probe.ok:
+            reasons: list[str] = []
+            if not probe.select_ok:
+                reasons.append("select_failed")
+            if not probe.write_rejected:
+                reasons.append(write_reason or "write_allowed")
+            if not probe.grants_ok:
+                reasons.append(f"grant_denied:{grant_reason}")
             raise DatasourceProbeError(
                 "Read-only probe did not observe the expected guarantees",
-                details={"dialect": "doris", "probe": probe.as_dict()},
+                details={"dialect": "doris", "probe": probe.as_dict(), "reasons": reasons},
             )
         return ProbeResult(
             ok=True,
@@ -184,8 +333,9 @@ class DorisAdapter(DatasourceAdapter):
                 pool.acquire() as conn,
                 conn.cursor(aiomysql.DictCursor) as cursor,
             ):
-                await self._set_session_readonly(cursor)
-                await cursor.execute(sql, params or None)
+                await self._set_query_timeout(cursor)
+                execute_sql = _to_pymysql_pyformat(sql, len(params)) if params else sql
+                await cursor.execute(execute_sql, params or None)
                 fetched = await cursor.fetchmany(limit + 1)
                 rows = [dict(row) for row in fetched]
                 description = cursor.description or []
@@ -197,10 +347,7 @@ class DorisAdapter(DatasourceAdapter):
         return SelectResult(columns=columns, rows=rows[:limit], truncated=truncated)
 
     async def close(self) -> None:
-        if self._pool is not None:
-            self._pool.close()
-            await self._pool.wait_closed()
-            self._pool = None
+        await self._teardown_pool()
 
 
 # Public mapping helper used by the verification smoke checks.

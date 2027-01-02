@@ -23,7 +23,7 @@ from app.core.errors import (
 )
 from app.core.logging import get_logger
 from app.datasources.availability import CONNECTION_FIELDS, config_fingerprint
-from app.datasources.base import DatasourceTarget, ProbeResult
+from app.datasources.base import DatasourceTarget, ProbeResult, row_limit_probe_sql
 from app.datasources.registry import create_adapter
 from app.models.semantic import Datasource, Release
 from app.schemas.datasources import (
@@ -365,19 +365,30 @@ async def _run_verify_checks(
             "pass" if probe.probe.write_rejected else "fail",
             note=None if probe.probe.write_rejected else "写语句未被只读会话拒绝",
         )
-        add(
-            "readonly_transaction",
-            "只读事务",
-            "pass" if probe.probe.tx_readonly else "fail",
-            note=None if probe.probe.tx_readonly else "事务未处于只读",
-        )
+        if dialect == "doris":
+            # Doris 4.1.5 proves read-only from the account grants (SHOW
+            # GRANTS), not a transaction flag. See app/datasources/doris.py.
+            grants_ok = probe.probe.grants_ok is not False
+            add(
+                "read_only_auth",
+                "只读授权面(SHOW GRANTS)",
+                "pass" if grants_ok else "fail",
+                note=None if grants_ok else f"发现写/管理权限: {probe.probe.grant_reason}",
+            )
+        else:
+            add(
+                "readonly_transaction",
+                "只读事务",
+                "pass" if probe.probe.tx_readonly else "fail",
+                note=None if probe.probe.tx_readonly else "事务未处于只读",
+            )
     except AppError as exc:
         add("probe", "只读探测", "fail", detail={"error_code": str(exc.code)}, note=exc.message)
         return checks
 
     try:
         cap = settings.datasource_row_limit_max
-        result = await adapter.run_select("SELECT 1", row_limit=cap + 1)
+        result = await adapter.run_select(row_limit_probe_sql(dialect, cap), row_limit=cap + 1)
         if result.row_count > cap or result.truncated:
             add(
                 "row_limit_truncation",
@@ -411,6 +422,25 @@ def _verification_status(checks: list[VerificationCheck]) -> tuple[str, list[str
     return ("verified" if not failed else "unverified", failed)
 
 
+async def _run_verify_checks_with_timeout(
+    adapter: Any, dialect: str, settings: Settings
+) -> list[VerificationCheck]:
+    """Bound the whole verify suite so a hung/malicious endpoint cannot linger."""
+    try:
+        async with asyncio.timeout(settings.datasource_verify_timeout_seconds):
+            return await _run_verify_checks(adapter, dialect, settings)
+    except TimeoutError:
+        return [
+            VerificationCheck(
+                key="verify_timeout",
+                label="整体验证超时",
+                status="fail",
+                detail={"timeout_seconds": settings.datasource_verify_timeout_seconds},
+                note="验证超过整体时间预算",
+            )
+        ]
+
+
 async def verify_datasource(
     session: AsyncSession,
     tenant_id: uuid.UUID,
@@ -431,7 +461,7 @@ async def verify_datasource(
 
     adapter = create_adapter(_target_of(datasource), settings)
     try:
-        checks = await _run_verify_checks(adapter, datasource.dialect, settings)
+        checks = await _run_verify_checks_with_timeout(adapter, datasource.dialect, settings)
     finally:
         await adapter.close()
 

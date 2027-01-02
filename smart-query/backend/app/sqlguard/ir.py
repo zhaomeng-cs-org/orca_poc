@@ -133,6 +133,14 @@ class Exists:
     negated: bool = False
 
 
+@dataclass(slots=True)
+class IntervalExpr:
+    """INTERVAL <quantity> <unit> argument for date arithmetic (Doris only)."""
+
+    quantity: Expr
+    unit: str
+
+
 Expr = (
     Literal
     | ColumnRef
@@ -152,6 +160,7 @@ Expr = (
     | TupleExpr
     | SubqueryExpr
     | Exists
+    | IntervalExpr
 )
 
 
@@ -375,6 +384,9 @@ class _Renderer:
         self.params.append(value)
         if self.dialect == "pg":
             return f"${len(self.params)}"
+        # Doris keeps '?' in the IR/writeback so sqlglot can re-parse it; the
+        # Doris adapter converts positional '?' placeholders to aiomysql
+        # pyformat %s at the driver boundary (see app/datasources/doris.py).
         return "?"
 
     def query(self, query: Query, *, include_with: bool = True) -> str:
@@ -477,6 +489,8 @@ class _Renderer:
             return "*"
         if isinstance(expr, Parameter):
             return self.placeholder(expr.value)
+        if isinstance(expr, IntervalExpr):
+            return f"INTERVAL {self.expr(expr.quantity)} {expr.unit}"
         if isinstance(expr, Function):
             name = expr.name
             if expr.star:

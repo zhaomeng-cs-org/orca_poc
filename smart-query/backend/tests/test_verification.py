@@ -32,6 +32,7 @@ class _FakeAdapter(DatasourceAdapter):
         select_ok: bool = True,
         write_rejected: bool = True,
         tx_readonly: bool = True,
+        grants_ok: bool = True,
         fail_connect: bool = False,
         returned_rows: int = 0,
     ) -> None:
@@ -50,6 +51,7 @@ class _FakeAdapter(DatasourceAdapter):
         self.select_ok = select_ok
         self.write_rejected = write_rejected
         self.tx_readonly = tx_readonly
+        self.grants_ok = grants_ok
         self.fail_connect = fail_connect
         self.returned_rows = returned_rows
 
@@ -65,13 +67,14 @@ class _FakeAdapter(DatasourceAdapter):
 
     async def probe_readonly(self) -> ProbeResult:
         return ProbeResult(
-            ok=self.select_ok and self.write_rejected and self.tx_readonly,
+            ok=self.select_ok and self.write_rejected and self.tx_readonly and self.grants_ok,
             latency_ms=1.0,
             server_version="5.7-doris",
             probe=ReadonlyProbe(
                 select_ok=self.select_ok,
                 write_rejected=self.write_rejected,
                 tx_readonly=self.tx_readonly,
+                grants_ok=self.grants_ok,
             ),
         )
 
@@ -92,7 +95,7 @@ async def test_all_checks_pass_promotes_to_verified() -> None:
     assert keys["connect"] == "pass"
     assert keys["select_1"] == "pass"
     assert keys["write_rejected"] == "pass"
-    assert keys["readonly_transaction"] == "pass"
+    assert keys["read_only_auth"] == "pass"
     assert keys["row_limit_truncation"] == "pass"
     assert keys["error_code_mapping"] == "pass"
     status, failed = service._verification_status(checks)

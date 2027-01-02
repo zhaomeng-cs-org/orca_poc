@@ -83,6 +83,9 @@ class Settings(BaseSettings):
     datasource_probe_timeout_seconds: float = 5.0
     datasource_row_limit_default: int = 200
     datasource_row_limit_max: int = 5000
+    # Whole verify-suite budget: a hung/malicious endpoint must not let the
+    # verify call linger past this wall-clock limit (F6).
+    datasource_verify_timeout_seconds: float = 30.0
 
     # -- data plane turns / SSE ------------------------------------------
     turn_generator: Literal["agentscope", "mock"] = "agentscope"

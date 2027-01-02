@@ -230,11 +230,17 @@ curl -sI "<同一 download_url>"                    # 期望 403（签名过期�
 
 把命令输出、HTTP 状态与下载文件头两行贴进本节后，才能勾选 [x]。
 
-## 4. Doris 五项真实 smoke — [ ] **BLOCKER**
+## 4. Doris 五项真实 smoke — [ ] **BLOCKER**（代码修复已落地，ADR-0011）
 
-**验证口径**：`仅本地验证`，且**未完成**——现有证据全部是 mock（`test_datasource_doris.py`
-的 aiomysql mock），CI 跑的也是同一批 mock 用例，**mock 通过不构成真实验证**，本项不能因
-CI 变绿而勾选。待 QA 在 docker.io/apache/doris:all-in-one-4.1.5 容器上按本节“怎么复验”逐条记录。
+> **2027-01-02 修复进展**：导致本项被阻塞的四个根因已在本 `fix/doris-415-support` 分支修复
+> （ADR-0011）：只读探针改为 `SHOW GRANTS` 授权面 + `CREATE TABLE` 负向写探针；`connect()`
+> 强制真实建连；`row_limit_truncation` 改用 `numbers()` 行生成探针；参数绑定在 Doris 适配器
+> 边界转 `?`→`%s` 并翻倍字面 `%`；`DATE_FORMAT/DATE_TRUNC/YEAR/MONTH/DAY/DATE_ADD/DATE_SUB/DATEDIFF/CURRENT_DATE`
+> 映射为 4.1.5 可执行 SQL。已在本机真实容器（smq-doris-415）上实测：只读 `smq_ro` 账号 verify
+> 六项全过 → `verified`。正式 QA 签章仍以本节的“怎么复验”与 QA 侧 docs/qa 报告为准。
+
+**验证口径**：`仅本地验证`（修复分支上已做真实容器自测），正式 QA 复验待执行——本节证据以
+QA 在 docker.io/apache/doris:all-in-one-4.1.5 容器上按“怎么复验”逐条记录为准，mock 通过不构成真实验证。
 
 **当前状态**
 
