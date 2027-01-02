@@ -486,16 +486,20 @@ def _ast_scan(app_root: Path) -> tuple[set[str], set[str]]:
     return call_sites, definitions
 
 
-# Files allowed to *call* run_select. The guarded entry point is the only
-# caller today; adapters are listed because one may legitimately probe/execute
-# through its own method. Anything else is a new bypass and must be reviewed
-# and added here with a written reason.
+# Files allowed to *call* run_select. The guarded entry point is the primary
+# caller; adapters are listed because they may legitimately probe/execute
+# through their own methods. services/datasources.py is allowed for the
+# verification smoke only: it runs a fixed, bounded ``SELECT 1`` with a hard
+# row cap to prove LIMIT truncation on a live target — never user-supplied SQL,
+# which keeps the guarded path in full control of real queries. Anything else
+# is a new bypass and must be reviewed and added here with a written reason.
 ALLOWED_RUN_SELECT_CALLERS = frozenset(
     {
         "sqlguard/execute.py",
         "datasources/base.py",
         "datasources/pg.py",
         "datasources/doris.py",
+        "services/datasources.py",
     }
 )
 

@@ -234,14 +234,14 @@ curl -sI "<同一 download_url>"                    # 期望 403（签名过期�
 
 **验证口径**：`仅本地验证`，且**未完成**——现有证据全部是 mock（`test_datasource_doris.py`
 的 aiomysql mock），CI 跑的也是同一批 mock 用例，**mock 通过不构成真实验证**，本项不能因
-CI 变绿而勾选。需要 owner 提供真实 Doris 2.1 后按本节“怎么复验”逐条记录。
+CI 变绿而勾选。待 QA 在 docker.io/apache/doris:all-in-one-4.1.5 容器上按本节“怎么复验”逐条记录。
 
 **当前状态**
 
-- **未完成。** 本环境没有 Doris 实例，也没有 owner 提供的连接信息。现有证据全部基于
+- **未完成。** 本环境尚未在 docker.io/apache/doris:all-in-one-4.1.5 容器上执行 smoke。现有证据全部基于
   mock：`backend/tests/test_datasource_doris.py` 的模块 docstring 明写
   “aiomysql mocked; no real Doris available”，只验证适配器边界（探活 SQL、只读会话、
-  错误映射、类型归一化），不能证明目标版本 2.1 的实际行为。
+  错误映射、类型归一化），不能证明目标版本 4.1.5 的实际行为。
 - `verification_status` 因此保持 `unverified`，健康检查里的 `checks.datasources`
   也不会把 mock 结果提升为已验证。
 - 问数面已硬拦截：未验证的 Doris 数据源在管理端读取模型中为
@@ -251,13 +251,15 @@ CI 变绿而勾选。需要 owner 提供真实 Doris 2.1 后按本节“怎么�
   原数据源若已不可用仍会显示并标注“问数不可用”，避免保存无关改动时静默丢失绑定。即“Doris 路由默认关闭”
   在服务端生效，不会因前端绕过而打到未验证实例。
 
-**缺什么**：owner 提供一个可连的 Doris 2.1 实例（host/port/只读账号），以及五项 smoke 的
+**缺什么**：一个可运行的 docker.io/apache/doris:all-in-one-4.1.5 容器（QA 侧执行），以及五项 smoke 的
 预期结果定义（探活、元数据读取、受限 SELECT、超时/取消、错误码映射）。
 
-**怎么复验**：在 owner 环境用只读账号注册数据源 → 执行 `POST /api/v1/admin/datasources/{id}/test`
-记录探活结果 → 完成五项 smoke 后按 `docs/pre-launch-checklist.md` 第二节第 11 步用**手工 SQL**
-把 `verification_status` 置 `verified`（M3 没有写该字段的 API；测试直接改库不算证据）→
-按五项逐条记录请求、响应与耗时；把输出与变更单附在本节后勾选。**不得**用 mock 结果代替。
+**怎么复验**：在 docker.io/apache/doris:all-in-one-4.1.5 容器用只读账号注册数据源 → 执行 `POST /api/v1/admin/datasources/{id}/verify`
+（`datasource:write`，ADR-0010）运行五项 smoke：全过即置 `verified` 并写 `verified_at`，
+任一 fail/skipped 置 `unverified` 并记录失败项 → 按五项逐条记录请求、响应与耗时；
+把输出与变更单附在本节后勾选。**不得**用 mock 结果代替。
+> 历史基线不动：本节此前“M3 没有写该字段的 API、用手工 SQL 置 verified”的记录不改；自 ADR-0010 起
+> 验证 API 为**首选**启用路径，`pre-launch-checklist.md` 第 11 步的手工 SQL 仅保留为兜底。
 
 ## 5. Temporal/MinIO/Nginx 真实拓扑导出 — [ ]
 
@@ -291,7 +293,7 @@ run（head `b9e1cd0`，已被后续 head 取代）是绿的就把它们当作已
 | --- | --- | --- | --- |
 | 真实 RocketMQ 主链路（第 2 项） | 仅本地验证（Podman + 真实 broker，2026-12-29） | CI 不装 `mq` extra、不传 `--run-mq`，6 条 spike 按设计 skip | 发送/消费/重投/DLQ/看门狗任一坏掉，CI 不会红；上线后靠 `/healthz` 的 `mq_consumer` / `outbox` 指标与 broker 告警发现 |
 | 真实 MinIO 导出 + 预签名（第 3 项，**BLOCKER**） | 未验证（真实 MinIO 从未启动；moto 仅手工片段） | CI 只跑 `FakeStorage` 契约测试，不验证真实 S3 兼容、预签名域名与过期 403 | 导出下载 403/404、签名提前失效；CI 不会红，上线后首次导出人工验证 |
-| Doris 五项 smoke（第 4 项，**BLOCKER**） | 未验证（全 mock） | CI 跑的是 `aiomysql` mock，只能证明适配器边界 | Doris 方言在真实 2.1 上不可用或超时/取消行为不同；上线前必须按本节复验 |
+| Doris 五项 smoke（第 4 项，**BLOCKER**） | 未验证（全 mock） | CI 跑的是 `aiomysql` mock，只能证明适配器边界 | Doris 方言在真实 4.1.5 上不可用或超时/取消行为不同；上线前必须按本节复验 |
 | Temporal/MinIO/Nginx 真实拓扑（第 5 项） | 仅片段（ASGI + FakeStorage、`nginx -t` 语法） | workflow 明确不做镜像构建与部署，不启动这些服务 | SSE 被缓冲、导出链路断在 Temporal/MinIO；CI 不会红，需按 `deploy/docker-compose.full.yml` 端到端跑一次 |
 | 前端镜像构建 | 未完成（本环境容器内 npm 源不可达） | CI 只做 lint/typecheck/test/build，不建镜像 | 构建机无 npm 源时镜像构建失败；CI 不会红，首次有源构建机时补记 |
 | 真实浏览器 E2E | 未做 | CI 只跑 Vitest 与构建 | 登录→问数→导出在真实浏览器中的交互问题 CI 发现不了 |

@@ -401,6 +401,7 @@ class AgentTurnGenerator:
             prompt,
             _base_variables(ctx, intent, plan, tools),
         )
+        rendered_prompt = _apply_dialect_guidance(rendered_prompt, dialect)
 
         last_error: AppError | None = None
         last_was_execution = False
@@ -1064,6 +1065,29 @@ def _parse_json_object(raw: str) -> dict[str, Any] | None:
 
 def _render_prompt(template: str, variables: dict[str, str]) -> str:
     return Template(template).safe_substitute(variables)
+
+
+DORIS_SQL_GUIDANCE = (
+    "Doris 方言生成 SQL 的额外要求：\n"
+    "- 表名与列名可用反引号 ` 包裹；保持与语义层数据源一致的库名限定。\n"
+    "- 必须带 LIMIT（默认 200，上限 5000），不允许无 LIMIT 的查询。\n"
+    "- 优先使用 Doris 支持的函数（如 date_format、datediff、if、regexp_replace），"
+    "不要使用 PG 专有函数。\n"
+    "- 只生成单条 SELECT；禁止 DDL/DML、多语句和注释注入。\n"
+    "- 不得跨库引用，不得访问白名单外的表/列。\n"
+)
+
+
+def _apply_dialect_guidance(prompt: str, dialect: Dialect) -> str:
+    """Append dialect-specific SQL-generation guidance for Doris.
+
+    The snapshot SQL prompt is shared with PG; for Doris we add the extra rules
+    (backtick quoting, database qualification, mandatory LIMIT, Doris functions,
+    single-SELECT, no cross-db / out-of-whitelist access). PG gets no addition.
+    """
+    if dialect != "doris":
+        return prompt
+    return prompt.rstrip("\n") + "\n\n" + DORIS_SQL_GUIDANCE
 
 
 def _dialect(snapshot: dict[str, Any]) -> Dialect:

@@ -201,3 +201,7 @@ class DorisAdapter(DatasourceAdapter):
             self._pool.close()
             await self._pool.wait_closed()
             self._pool = None
+
+
+# Public mapping helper used by the verification smoke checks.
+map_datasource_error = _translate

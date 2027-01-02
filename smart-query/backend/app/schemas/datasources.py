@@ -12,6 +12,7 @@ from app.datasources.availability import query_availability
 
 Dialect = Literal["pg", "doris"]
 DatasourceStatus = Literal["unknown", "ok", "failed"]
+VerificationStatus = Literal["verified", "unverified"]
 
 CODE_PATTERN = r"^[a-z][a-z0-9_-]{1,63}$"
 
@@ -77,10 +78,13 @@ class DatasourceRead(BaseModel):
     secret_ref: str
     readonly_probe_json: dict[str, Any] | None
     status: DatasourceStatus
-    verification_status: Literal["unverified", "verified"] = "unverified"
+    verification_status: VerificationStatus = "unverified"
     # Server-computed from verification status + the most recent probe result.
     # Deliberately absent from the write models (which forbid extras), so a
     # client can never set it.
+    #: Most recent time all checks passed (real-instance verification);
+    #: ``None`` until a verification run sets it. Distinct from last_tested_at.
+    verified_at: datetime | None = None
     query_available: bool = False
     unavailable_reason: Literal["datasource_unverified", "datasource_probe_failed"] | None = None
     last_tested_at: datetime | None
@@ -116,6 +120,27 @@ class ProbeResponse(BaseModel):
     probe: ProbeDetails
 
 
+class VerificationCheck(BaseModel):
+    """One smoke check in a datasource verification run."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    key: str = Field(description="stable check key, e.g. connect / select_1 / write_rejected")
+    label: str = Field(description="human-readable check name")
+    status: Literal["pass", "fail", "skipped"]
+    detail: dict[str, Any] = Field(default_factory=dict)
+    note: str | None = None
+
+
+class VerificationResponse(BaseModel):
+    """Result of POST /datasources/{id}/verify."""
+
+    verification_status: VerificationStatus = "unverified"
+    checks: list[VerificationCheck]
+    verified_at: datetime | None
+    failed_keys: list[str] = Field(default_factory=list, description="keys that are not pass")
+
+
 __all__ = [
     "DatasourceCreate",
     "DatasourceList",
@@ -126,4 +151,7 @@ __all__ = [
     "Dialect",
     "ProbeDetails",
     "ProbeResponse",
+    "VerificationCheck",
+    "VerificationResponse",
+    "VerificationStatus",
 ]

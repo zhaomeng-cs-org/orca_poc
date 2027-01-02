@@ -1126,3 +1126,15 @@ async def test_toolkit_registers_exactly_five_tools() -> None:
         "sample_values",
         "explain_metric",
     ]
+
+
+def test_dialect_guidance_injected_for_doris_only() -> None:
+    from app.query.orchestrator import DORIS_SQL_GUIDANCE, _apply_dialect_guidance
+
+    base = "根据语义层生成查询"
+    assert _apply_dialect_guidance(base, "pg") == base
+    doris = _apply_dialect_guidance(base, "doris")
+    assert doris.startswith(base)
+    assert DORIS_SQL_GUIDANCE in doris
+    assert "LIMIT" in doris
+    assert "反引号" in doris

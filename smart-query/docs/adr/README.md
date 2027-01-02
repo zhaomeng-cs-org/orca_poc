@@ -13,5 +13,6 @@
 | [ADR-0007](ADR-0007-background-thread-import-preload.md) | 后台线程首次 import 的第三方模块在启动入口预热 | Accepted |
 | [ADR-0008](ADR-0008-export-reguards-sql.md) | 导出始终用当前安全层重新守卫，并逐页记录真正执行的 SQL | Accepted |
 | [ADR-0009](ADR-0009-rocketmq-git-dependency-build-isolation.md) | 锁文件不入库时，git 依赖在 CI 构建期的供应链风险与处置 | Accepted（有条件） |
+| [ADR-0010](ADR-0010-datasource-verification.md) | 数据源验证 API（复用 datasource:write）与 Doris 启用口径 | Accepted |
 
 相关证据：`docs/m2-report.md`（确定性通过率）、`docs/perf-m2.md`（压测基线）、`docs/mq-spike.md`（RocketMQ 四件事与重启实验）。

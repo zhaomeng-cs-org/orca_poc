@@ -22,6 +22,7 @@ from app.schemas.datasources import (
     Dialect,
     ProbeDetails,
     ProbeResponse,
+    VerificationResponse,
 )
 from app.services import datasources as service
 
@@ -164,3 +165,32 @@ async def test_datasource(
     datasource = await service.get_datasource(session, principal.tenant_id, datasource_id)
     result = await service.test_datasource(session, datasource, request.app.state.settings)
     return _probe_response(result)
+
+
+@router.post(
+    "/{datasource_id}/verify",
+    response_model=VerificationResponse,
+    responses=ERROR_RESPONSES,
+    summary="Run the full verification smoke suite (promotes to verified when all pass)",
+)
+async def verify_datasource(
+    datasource_id: uuid.UUID,
+    request: Request,
+    principal: WritePrincipal,
+    session: SessionDep,
+) -> VerificationResponse:
+    """Run every smoke check against the live target.
+
+    Reuses the ``datasource:write`` permission point (no new permission code).
+    A ``verified`` result makes the datasource query-available; any failed or
+    skipped check keeps it ``unverified`` and records the failing keys. Credentials
+    come from ``secret_ref`` and are never echoed.
+    """
+    datasource = await service.get_datasource(session, principal.tenant_id, datasource_id)
+    return await service.verify_datasource(
+        session,
+        principal.tenant_id,
+        principal.user_id,
+        datasource,
+        request.app.state.settings,
+    )

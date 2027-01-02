@@ -279,6 +279,9 @@ onMounted(async () => {
         <label>
           Schema
           <input v-model.trim="form.schema_name" maxlength="128" />
+          <small v-if="form.dialect === 'doris'">
+            Doris 数据源如配置了库名限定，schema_name 需与数据源一致（选填）。
+          </small>
         </label>
         <label>
           状态

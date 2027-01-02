@@ -413,10 +413,11 @@ data: {"error":{"code":"SMQ-AUTH-006","message":"...","trace_id":"...","details"
 | `DELETE` | `/api/v1/admin/datasources/{id}` | `datasource:write` | `204`；被引用时返回 `409 SMQ-DS-006` |
 | `POST` | `/api/v1/admin/datasources/{id}/test` | `datasource:test` | 探活并回写 `status/last_tested_at/readonly_probe_json` |
 | `POST` | `/api/v1/admin/datasources/test` | `datasource:test` | 未保存配置的连通性/只读探活（不落库） |
+| `POST` | `/api/v1/admin/datasources/{id}/verify` | `datasource:write` | 运行五项 smoke 并置 `verified/unverified`（写审计、幂等） |
 
-字段：`id, tenant_id, code, name, dialect(pg|doris), host, port, database_name, schema_name?, username, secret_ref, readonly_probe_json, status(unknown|ok|failed), verification_status(unverified|verified), last_tested_at, description` + 时间戳。`secret_ref` 在 API 与 DB 均必填（NOT NULL，无占位值）；`dialect` / `status` / `verification_status` 均有 CHECK 约束；`code` 需匹配 `^[a-z][a-z0-9_-]{1,63}$`。
+字段：`id, tenant_id, code, name, dialect(pg|doris), host, port, database_name, schema_name?, username, secret_ref, readonly_probe_json, status(unknown|ok|failed), verification_status(unverified|verified), verified_at?, last_tested_at, description` + 时间戳。`secret_ref` 在 API 与 DB 均必填（NOT NULL，无占位值）；`dialect` / `status` / `verification_status` 均有 CHECK 约束；`code` 需匹配 `^[a-z][a-z0-9_-]{1,63}$`。
 
-`verification_status` 只读：新建/探活默认 `unverified`，请求体不接受该字段（多传 422）。只有真实 PG/Doris 实例通过 M3 冒烟后才能由后续受控流程标为 `verified`，mock/单元测试没有任何路径能提升它。数据源列表与两个服务的 `/healthz`（`checks.datasources`）都会暴露 `verified/unverified` 计数。
+`verification_status` 只读：新建/探活默认 `unverified`，请求体不接受该字段（多传 422）。只有 `POST /datasources/{id}/verify`（`datasource:write`，见 ADR-0010）在五项 smoke 全过时才置 `verified` 并写 `verified_at`；任一 fail/skipped 均保持 `unverified` 并记录失败项。mock/单元测试没有任何路径能提升它（Doris 在 docker.io/apache/doris:all-in-one-4.1.5 容器 QA 签字前 `row_limit_truncation` 为 skipped，不置 verified）。数据源列表与两个服务的 `/healthz`（`checks.datasources`）都会暴露 `verified/unverified` 计数。
 
 ### 7.1 凭据红线
 
@@ -441,8 +442,8 @@ data: {"error":{"code":"SMQ-AUTH-006","message":"...","trace_id":"...","details"
 ### 7.3 验证边界
 
 - PostgreSQL 适配器、CRUD、探活、行数上限、凭据不泄漏均已对 **Podman `postgres:16-alpine` 真实实例**验证。
-- **Doris 未做真实实例验证**：本轮环境无可用 Doris 集群，且任务禁止为此引入外部依赖。Doris 目标版本固定为 **Doris 2.1**；当前验收以 mock 为边界：aiomysql 连接层单元测试（fake pool/cursor）覆盖 SQL 文本（会话只读、只读事务、写入探针、回滚）、截断处理和错误号映射（1045/1044→认证，2002/2003/2013/2055→连接）。
-- **M3 部署前必须完成一次真实 Doris 实例 smoke**（五件事，缺一不可）：建连；`SELECT 1`；只读探测（`write_rejected/tx_readonly` 为真且无残留对象）；行数上限与 `truncated`；错误码映射（连接/认证/超时/未知错误分别落到 `SMQ-DS-001/002/003/001`，不得裸 500）。通过后才能把对应数据源的 `verification_status` 标为 `verified`，并同步更新本节验证记录。
+- **Doris 未做真实实例验证**：本轮环境无可用 Doris 集群，且任务禁止为此引入外部依赖。Doris 目标版本固定为 **Doris 4.1.5**；当前验收以 mock 为边界：aiomysql 连接层单元测试（fake pool/cursor）覆盖 SQL 文本（会话只读、只读事务、写入探针、回滚）、截断处理和错误号映射（1045/1044→认证，2002/2003/2013/2055→连接）。
+- **Doris 启用口径 = 验证通过即启用**（ADR-0010）：`POST /datasources/{id}/verify` 对 docker.io/apache/doris:all-in-one-4.1.5 容器运行五项 smoke（建连；`SELECT 1`；只读探测 `write_rejected/tx_readonly` 为真且无残留对象；行数上限与 `truncated`；错误码映射 `SMQ-DS-001/002/003`，执行超时/错误映射 `SMQ-DP-004/005` 路径，不得裸 500）。五项全过的 `verified` 才进入问数平面；QA 在 docker.io/apache/doris:all-in-one-4.1.5 容器上签字前，`row_limit_truncation` 等需真实数据的项记为 `skipped`、不置 verified，并同步更新本节验证记录。
 
 ## 8. 语义层与指标（M1）
 
@@ -981,7 +982,7 @@ cd frontend && npm test   # Vitest：图表边界态、权限码、SSE 生成物
 - `SMQ-DP-006` 的 WARN 与审计 detail 会保存原始 SQL 和被拒标识，需按日志/审计保留与访问策略保护；审计写失败不影响终态。
 - Demo 脚本与 Locust 均为联调/压测工具，不参与运行时启动；压测数字只用于相对瓶颈，见 `docs/perf-m2.md`。
 - 审计本块只提供只读查询；管理面不写审计，查询审计写入随数据面 SQL 执行落地。
-- Doris 仅 mock 验证，目标版本 2.1；M3 部署前必须完成 §7.3 的五项真实实例 smoke，通过前 `verification_status` 保持 `unverified`。
+- Doris 仅 mock 验证，目标版本 4.1.5；M3 部署前必须在 docker.io/apache/doris:all-in-one-4.1.5 容器上完成 §7.3 的五项 smoke，通过前 `verification_status` 保持 `unverified`。
 - 用户禁用 / 角色变更目前没有管理接口（M1），失效依赖调用 `invalidate_permissions()`；access token 30 分钟内仍可能命中缓存，显式失效后立即生效。
 - LiteLLM / AgentScope 已接入且业务代码禁止任何厂商 SDK；RocketMQ 5.x gRPC 客户端已完成 spike 与最小封装（`app/mq/`）但**未接入**主链路；Temporal 1.38.0 已接入导出工作流（本地实测通过），MinIO 镜像拉取受限见 §8.13。`app/` 中不出现具体模型 id，角色别名到模型组的映射只在 `deploy/litellm-config.yaml`。
 - **迁移编号冲突（M1 变基后已解决）**：M1 分支的 `0009_agent_active_unique` 保留 `0009`；原分支的 `0009_query_turn_clarification` 已重编号为 `202612291100_query_turn_clarification`（文件前缀与 revision 同为日期串），`down_revision` 指向 M1 的 `0009`；`202612291200_query_turn_usage` 的 `down_revision` 指向 `202612291100`。合并后迁移链为 `0008 → 0009 → 202612291100 → 202612291200`，`alembic heads` 只有一个 head（`202612291200`）。两个 M2 迁移的顺序按语义先后排列：先补 `clarification` 列与查询索引，再补按角色汇总的 `usage`。
@@ -998,21 +999,21 @@ cd frontend && npm test   # Vitest：图表边界态、权限码、SSE 生成物
   - **第四块（前端问答页与契约）**：问答页、SSE 状态机、契约产物（OpenAPI + SSE）与生成类型。
   - **第五块（管理面一）**：数据源、语义层、发布与门禁页面。
   - **第六块（管理面二）**：只读历史问答、审计、配额与 Agent 版本页面。
-  - **第七块（交付骨架）**：一镜像四角色的多阶段镜像、Nginx（SSE/5 MiB/路由）、全栈 compose 与 K8s 清单（liveness/readiness、资源、`envFrom`、占位 Secret）、最小 CI（`make ci` + 四 job）、验收清单 [`docs/m3-acceptance.md`](docs/m3-acceptance.md) 与上线前检查单 [`docs/pre-launch-checklist.md`](docs/pre-launch-checklist.md)。仍有两个 release blocker（真实 MinIO 镜像拉取受限、Doris 实例未提供），状态以验收清单为准。
+  - **第七块（交付骨架）**：一镜像四角色的多阶段镜像、Nginx（SSE/5 MiB/路由）、全栈 compose 与 K8s 清单（liveness/readiness、资源、`envFrom`、占位 Secret）、最小 CI（`make ci` + 四 job）、验收清单 [`docs/m3-acceptance.md`](docs/m3-acceptance.md) 与上线前检查单 [`docs/pre-launch-checklist.md`](docs/pre-launch-checklist.md)。仍有两个 release blocker（真实 MinIO 镜像拉取受限、Doris 4.1.5 容器 smoke 待执行），状态以验收清单为准。
 
 ## 15. M3 验收与发布阻塞项
 
 M3 验收共五项（`dp_query_sql` 四态与导出 `turn_id`、真实 RocketMQ、真实 MinIO 预签名、
 Doris 五项 smoke、Temporal/MinIO/Nginx 真实拓扑），逐项验证方式、证据文件与“已知缺口”见
 [`docs/m3-acceptance.md`](docs/m3-acceptance.md)。其中两项仍是 release blocker：
-**MinIO 对象存储**与 **Doris 真实实例**。状态以现场记录为准，不接受“应该可以”：
+**MinIO 对象存储**与 **Doris 4.1.5 容器 smoke**。状态以现场记录为准，不接受“应该可以”：
 
 | 验收项 | 当前状态 | 证据 / 下一步 |
 | --- | --- | --- |
 | **`dp_query_sql` 四态 + 导出 `turn_id`** | **已验证（2026-12-29）** | 真实 PG16/Redis、隔离库、只测不改；`35 passed`（三个证据文件），全量 `453 passed / 9 skipped`。见 [`docs/m3-acceptance.md`](docs/m3-acceptance.md) 第 1 项。 |
 | **真实 RocketMQ 主链路** | **已验证（2026-12-29，可放行）** | 生产 activation→`cp_outbox` 同事务、relay→真实 broker、消费→Redis 去重与 `release_sync`、同 `event_id` 幂等、broker 停机 30–60s 时 30s 轮询兜底（实测 17.4s）、canary 恢复（51.8s）、`outbox.pending_stuck_over_2m` 2 分钟后 0→3、Tier B 断链不阻塞 SSE。逐条命令、输出与耗时见 [`docs/verification-m3-brokers.md`](docs/verification-m3-brokers.md)；`/healthz` 完整快照见 [`docs/verification-m3-brokers/healthz-query-svc.json`](docs/verification-m3-brokers/healthz-query-svc.json)。现场发现并修复了 Python 3.12 下后台线程竞争首次 import 的 `_DeadlockError`（统一启动预热 `app/core/preload.py` + [ADR-0007](docs/adr/ADR-0007-background-thread-import-preload.md) + 回归测试）。未单独验证项（agent activate、Doris）在文档 §10 列明。 |
 | **MinIO 真实实例导出 + 预签名 15 分钟** | **仍未验证（阻塞）** | 本环境无法拉取 `minio/minio` / `minio/mc`（Docker Hub 与 Quay 均 `access denied`）；自动化用 `FakeStorage`，交付中曾用 moto 手工跑通，但无仓库内证据。放行前必须：可拉取镜像 → 起 MinIO → 导出并手动打开预签名链接、验证 15 分钟后 403，详见 [`docs/m3-acceptance.md`](docs/m3-acceptance.md) 第 3 项与 §8.13。 |
-| **Doris 五项真实 smoke** | **仍未验证（阻塞）** | 无 Doris 实例，现有仅 aiomysql mock。需 owner 提供 Doris 2.1 只读账号后逐项执行，见 [`docs/m3-acceptance.md`](docs/m3-acceptance.md) 第 4 项。 |
+| **Doris 五项真实 smoke** | **仍未验证（阻塞）** | 现有仅 aiomysql mock。待 QA 在 docker.io/apache/doris:all-in-one-4.1.5 容器上逐项执行，见 [`docs/m3-acceptance.md`](docs/m3-acceptance.md) 第 4 项。 |
 | **Temporal/MinIO/Nginx 真实拓扑导出** | **未验证** | 仅 ASGI + FakeStorage；真实拓扑依赖 MinIO 镜像，见 [`docs/m3-acceptance.md`](docs/m3-acceptance.md) 第 5 项。 |
 
 可复用的连续主链路验证脚本：[`scripts/verify-mq-mainlink.sh`](scripts/verify-mq-mainlink.sh)（不要求 CI 运行）。

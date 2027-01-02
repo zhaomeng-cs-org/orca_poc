@@ -18,9 +18,9 @@
 
 ## 一、环境前提（上线前必须就绪）
 
-- [ ] **Doris 实例**：**本期不提供，Doris 路由关闭**。数据源保持
+- [ ] **Doris 4.1.5 容器 smoke**：**本期未执行，Doris 路由关闭**。数据源保持
   `verification_status=unverified`、`query_available=false`，创建 turn 返回 422；
-  不要把 Doris 数据源接入生产问数。下一期给到实例时，按 `m3-acceptance.md` 第 4 项完成
+  不要把 Doris 数据源接入生产问数。下一期在 docker.io/apache/doris:all-in-one-4.1.5 容器上按 `m3-acceptance.md` 第 4 项完成
   五项 smoke，再按第 2 节第 11 步手工置 `verified`。
 - [ ] **MinIO / S3 导出**：**本期不提供 MinIO 镜像来源**，导出按 S3 兼容接口交付，
   真实预签名由运维首配验证（第 2 节第 5 步）。若交付环境仍部署 MinIO 容器，需由运维提供
@@ -96,16 +96,19 @@
 10. [ ] **内网 npm 安装（构建机，首次部署必做）**：`cd frontend && npm ci --no-audit --no-fund`。
     判据：退出码 0，`npm ls --depth=0` 无 missing/invalid，`git status --porcelain -- frontend/package-lock.json`
     为空。CI 只验证公网源（见 4-4），这一步不能省。
-11. [ ] **Doris 置 `verified`（仅在启用 Doris 前；M3 无对应 API）**：先完成五项 smoke（见
-    `m3-acceptance.md` 第 4 节），再用**手工 SQL** 写库：
-    `UPDATE cp_datasource SET verification_status='verified' WHERE code='<doris-code>';`。
+11. [ ] **Doris 置 `verified`（仅在启用 Doris 前）**：**首选使用验证 API**
+    `POST /datasources/{id}/verify`（`datasource:write`，见 ADR-0010）——它运行五项 smoke，
+    全过才写 `verified` 和 `verified_at`，任一 fail/skipped 置 `unverified` 并记录失败项，写审计且幂等。
+    **手工 SQL 保留为兜底**：确需手动时（五项实况已由 QA 在 `m3-acceptance.md` 第 4 节签字），
+    再执行 `UPDATE cp_datasource SET verification_status='verified', verified_at=now() WHERE code='<doris-code>';`。
     判据：执行前 `SELECT verification_status, config_fingerprint FROM cp_datasource WHERE code=...;`
     为 `unverified` 且指纹非空；执行后为 `verified`；问数数据源读取模型
-    `query_available=true`；变更单附真实 smoke 证据（实例版本、五项请求/响应、耗时）与执行人。
+    `query_available=true`；变更单附真实 smoke 证据（容器版本 4.1.5、五项请求/响应、耗时）与执行人。
     **不得**用 `POST /datasources/{id}/test` 代替：探测只写 `status/last_tested_at`，从不写
     `verification_status`。PG 不需要这一步（PG 是已验方言），但改过 host/secret_ref 的 PG 也
     必须重新探测，否则 `query_available=false`。
-    **本项本期不执行**（owner 已确认不提供 Doris 实例）；下一期给到实例时照做。
+    历史基线不动：本项此前“M3 无对应 API”的记录不改，仅在此标注自 ADR-0010 起验证 API 已可用。
+    **本项本期不执行**；在 docker.io/apache/doris:all-in-one-4.1.5 容器（QA 侧）上走验证 API 照做。
 12. [ ] **版本回滚演练（发布前做一次并记录耗时）**：
     a. **镜像回滚**：把 admin/query/worker 的镜像 tag 从 `${VERSION}` 改回上一版并滚动。
        判据：`/healthz` ready；登录成功；一条只读问数返回 `done`。
@@ -120,16 +123,27 @@
 ## 三、owner 已确认的交付口径（2026-12-30）
 
 **owner 答复（2026-12-30，原文引用）**：不提供 Doris 2.1 实例、不提供 MinIO 镜像来源，
-按既定口径交付。据此本期交付口径为：
+按既定口径交付。据此本期交付口径当时为：
 
 > ① MinIO/S3 导出按 S3 兼容接口交付，预签名仅在 moto 下验证，真实预签名未验，上线后首次
 > 配置需运维手工验证；
 > ② Doris 方言适配保留但五项 smoke 未验，产品侧标注“仅 PG 已验证”，Doris 路由默认关闭
 > 直到 smoke 通过。
 
-本节口径已由 owner 确认，运维按第 4 节对应行执行止损；交付报告原样引用本节。本期**不修改**
-任何默认值与代码：Doris 数据源保持 `verification_status=unverified`、`query_available=false`、
-turn 的 422 拦截保留；第 2 节第 11 步本期不执行，但保留给下一期给到实例时照做。
+上述 2026-12-30 口径（含“不提供 Doris 2.1 实例”原文）已由 owner 确认，保留为历史基线；
+**已被下方 2027-01-02 指令取代**，运维按第 4 节对应行执行止损，交付报告原样引用本节旧口径时
+需标注已过时。
+
+**owner 指令（2027-01-02，取代上述口径）**：
+
+> 目标版本改为 **Doris 4.1.5**，镜像 `docker.io/apache/doris:all-in-one-4.1.5`；五项 smoke 不再
+> 等 2.1 实例，改在该 all-in-one-4.1.5 容器上由 QA 执行。
+
+**当前生效口径（2027-01-02 起）**：Doris 通过验证 API（`POST /datasources/{id}/verify`，
+`datasource:write`，ADR-0010）在 `docker.io/apache/doris:all-in-one-4.1.5` 容器上运行五项 smoke，
+全过并由 QA 签字后置 `verified`，进入问数路由；verified gating 与未验证 Doris turn 的 422 拦截
+不变。旧 2026-12-30 口径与历史基线数字保留但**已被 2027-01-02 指令取代**；不要把“不提供 Doris
+4.1.5 实例”安到 2026-12-30 的旧话上（当时原话为不提供 2.1 实例）。
 
 ## 四、已知未验证项及后果（最坏会发生什么 + 发生时怎么止损）
 
@@ -138,7 +152,7 @@ turn 的 422 拦截保留；第 2 节第 11 步本期不执行，但保留给下
 | # | 未验证项 | 最坏会发生什么 | 怎么发现 | 止损动作 |
 | --- | --- | --- | --- | --- |
 | 4-1 | MinIO 真实预签名 / 镜像 403（只验过 FakeStorage、moto） | 首次导出预签名链接 **404 / 403 / 域名不可达**（指向容器内 `minio:9000` 或 bucket 策略错）；`minio/minio`、`minio/mc` 拉不到时整栈起不来 | 首次导出人工点开链接；`docker compose up` 的 pull 错误；导出任务 `succeeded` 但用户下载失败的比例 | **切本地卷兜底**：导出落本地磁盘卷，运维按工单手工拷贝给用户；镜像改用离线 tar / 私有仓库，镜像未就绪不放量 |
-| 4-2 | Doris 五项真实 smoke（全 mock） | 真实 2.1 上 SQL 方言/类型/超时/取消行为与 mock 不一致，问数报错或**静默返回错误结果** | datasource 仍是 `unverified`；`SMQ-DS-*` / `SMQ-DP-*` 错误率；adapter 日志 | **Doris 路由默认关闭**：保持 `verification_status=unverified` → `query_available=false`，turn 直接 422；产品标注“仅 PG 已验证”；smoke 全过后再人工置 verified |
+| 4-2 | Doris 五项真实 smoke（全 mock） | 真实 4.1.5 上 SQL 方言/类型/超时/取消行为与 mock 不一致，问数报错或**静默返回错误结果** | datasource 仍是 `unverified`；`SMQ-DS-*` / `SMQ-DP-*` 错误率；adapter 日志 | **Doris 路由默认关闭**：保持 `verification_status=unverified` → `query_available=false`，turn 直接 422；产品标注“仅 PG 已验证”；smoke 全过后再人工置 verified |
 | 4-3 | Temporal + MinIO + Nginx 真实拓扑导出 | 任务卡在 Temporal、worker 拿不到任务、Nginx 提前断流，导出永远不完成或链接失效 | 首个导出全链路计时；`/healthz` 的 Temporal 503；worker 日志；Nginx `upstream_response_time` | 关闭导出入口（或只保留小文件同步导出），回退上一版本；用 `deploy/docker-compose.full.yml` 复现并修复后再开 |
 | 4-4 | 内网 npm 源安装（CI 不覆盖） | 内网构建机 `npm ci` 因镜像不可达/缺包失败，前端镜像构建不出来；有人为过构建改 lock 导致两套源漂移 | 构建日志出现 `ENOTFOUND`/`EINTEGRITY`；`git status --porcelain -- frontend/package-lock.json` 非空 | 按 README §11：`npm cache clean --force` 重试 → 查镜像可达与 lock 未改 → 仍失败则记录 debug log 找运维；**不改 lock、不跳 integrity**，必要时临时公网源构建并标注产物不可作为发布基准 |
 | 4-5 | CI 现场生成锁文件（上游发新版致构建漂移） | 同一 commit 两次 CI 解析出不同间接依赖，某天突然红或产物行为变化；git 依赖构建期缺包直接装不上 | CI 红在 `ci-deps-backend`；对比两次 run 的包版本；`uv lock --check` | 用 ADR-0009 的 `extra-build-dependencies` 固定关键包；把失败版本临时 pin 住并开 ADR 重评；长期改为提交 `uv.lock` 或预构建 wheel |
