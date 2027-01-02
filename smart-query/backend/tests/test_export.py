@@ -958,3 +958,18 @@ def test_to_app_error_preserves_the_activity_reason() -> None:
     # Anything without a reason keeps the historical fallback.
     fallback = service.to_app_error(RuntimeError("boom"))
     assert fallback.details["reason"] == "export_failed"
+
+
+async def test_query_app_resolves_default_tenant_self_sufficiently(
+    query_app: FastAPI,
+) -> None:
+    """F1/PR#16 isolation regression.
+
+    A query-svc (data-plane) test must resolve the default tenant on its own:
+    query App starts with seed_on_startup=False, so before F1/PR#16 the tenant
+    only existed if an admin_app-seeding test happened to run first under the
+    xdist schedule. tests/conftest._prepared_database now seeds the default
+    tenant on every worker, so this must pass on its own.
+    """
+    tenant_id = await _tenant_id(query_app)
+    assert tenant_id is not None

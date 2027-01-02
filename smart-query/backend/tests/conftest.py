@@ -134,6 +134,26 @@ def _prepared_database() -> None:
         errors="replace",
     )
 
+    # Seed the default tenant + super-admin on every worker's fresh test DB so
+    # data-plane (query-svc) tests can resolve the default tenant on their own.
+    # query-svc starts with seed_on_startup=False, so without this each worker
+    # only has a tenant if an admin_app-seeding test happens to run first under
+    # the xdist schedule (F1/PR#16 isolation regression).
+    async def _seed_default_tenant() -> None:
+        from app.core.bootstrap import seed_defaults
+        from app.core.config import get_settings
+        from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+        engine = create_async_engine(TEST_DB_URL)
+        session_factory = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
+        try:
+            async with session_factory() as session:
+                await seed_defaults(get_settings(), session)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_seed_default_tenant())
+
     async def _flush_redis() -> None:
         client = redis_async.Redis.from_url(REDIS_URL, decode_responses=True)
         try:
