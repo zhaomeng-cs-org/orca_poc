@@ -535,9 +535,7 @@ def test_no_sql_execution_bypasses_the_guard() -> None:
     app_root = Path(__file__).resolve().parents[1] / "app"
     call_sites, definitions = _ast_scan(app_root)
 
-    unexpected_calls = {
-        site for site in call_sites if site not in ALLOWED_RUN_SELECT_CALLERS
-    }
+    unexpected_calls = {site for site in call_sites if site not in ALLOWED_RUN_SELECT_CALLERS}
     assert not unexpected_calls, (
         "run_select call outside the guarded entry point: "
         f"{sorted(unexpected_calls)}; a new bypass must be explicitly added to "
@@ -694,4 +692,3 @@ def test_doris_row_filter_param_is_positional_question_mark() -> None:
     assert "= ?" in result.sql
     assert result.sql.count("?") == 1
     doris.parse(result.sql)
-

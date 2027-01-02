@@ -76,7 +76,6 @@ _CURRENT_DATE_KEYWORDS = {
 }
 
 
-
 def _unwrap_temporal(node: exp.Expression) -> exp.Expression:
     """Strip sqlglot's implicit date/datetime coercion wrappers."""
     if isinstance(node, (exp.TsOrDsToDate, exp.TsOrDsToTimestamp)):

@@ -249,4 +249,3 @@ async def test_verify_times_out_to_a_failed_check() -> None:
     checks = await _run_verify_checks_with_timeout(SlowAdapter(), "doris", settings)
     assert [item.key for item in checks] == ["verify_timeout"]
     assert checks[0].status == "fail"
-

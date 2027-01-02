@@ -373,9 +373,7 @@ async def _run_verify_checks(
                 "read_only_auth",
                 "只读授权面(SHOW GRANTS)",
                 "pass" if grants_ok else "fail",
-                note=None
-                if grants_ok
-                else f"发现写/管理权限: {probe.probe.grant_reason}",
+                note=None if grants_ok else f"发现写/管理权限: {probe.probe.grant_reason}",
             )
         else:
             add(

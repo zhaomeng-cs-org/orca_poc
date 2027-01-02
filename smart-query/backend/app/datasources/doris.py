@@ -64,7 +64,6 @@ ALLOWED_READ_PRIVS = frozenset({"select_priv", "usage_priv"})
 _PRIVILEGE_DENIED_MARKERS = ("access denied", "denied to user", "privilege", "is not allowed")
 
 
-
 def _to_pymysql_pyformat(sql: str, n_params: int) -> str:
     """Convert positional '?' placeholders to aiomysql pyformat ``%s`` and double
     every literal ``%``.

@@ -140,6 +140,7 @@ class IntervalExpr:
     quantity: Expr
     unit: str
 
+
 Expr = (
     Literal
     | ColumnRef
