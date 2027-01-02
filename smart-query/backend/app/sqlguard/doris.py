@@ -23,6 +23,7 @@ from app.sqlguard.ir import (
     Function,
     InExpr,
     InSubquery,
+    IntervalExpr,
     IsNull,
     Join,
     Like,
@@ -61,6 +62,51 @@ _ARITHMETIC_CLASSES: tuple[tuple[type[exp.Expression], str], ...] = (
     (exp.DPipe, "||"),
 )
 _ALLOWED_TYPES = re.compile(r"^[A-Za-z][A-Za-z0-9_ ]*(\([0-9, ]+\))?$")
+
+
+_INTERVAL_UNITS = frozenset(
+    {"year", "quarter", "month", "week", "day", "hour", "minute", "second", "microsecond"}
+)
+
+_CURRENT_DATE_KEYWORDS = {
+    "current_date": "current_date",
+    "curdate": "current_date",
+    "current_timestamp": "current_timestamp",
+    "curtime": "current_timestamp",
+}
+
+
+
+def _unwrap_temporal(node: exp.Expression) -> exp.Expression:
+    """Strip sqlglot's implicit date/datetime coercion wrappers."""
+    if isinstance(node, (exp.TsOrDsToDate, exp.TsOrDsToTimestamp)):
+        return cast(exp.Expression, node.this)
+    return node
+
+
+def _interval_unit_name(node: exp.Expression | None) -> str:
+    if node is None:
+        raise SqlGuardParseError("expression", "missing interval unit")
+    name = str(getattr(node, "name", None) or node).upper()
+    if name.lower() not in _INTERVAL_UNITS:
+        raise SqlGuardParseError("expression", f"unsupported interval unit {name!r}")
+    return name
+
+
+def _current_date_function_name(node: exp.Column) -> str | None:
+    """Return the canonical scalar-function name for a CURRENT_DATE-like column.
+
+    sqlglot parses bare ``CURRENT_DATE`` as an unquoted Column rather than a
+    function; treat the reserved keyword as a whitelisted scalar function so
+    it is never mistaken for a column reference.
+    """
+    if node.db or node.catalog or node.table:
+        return None
+    ident = node.this
+    if getattr(ident, "quoted", False):
+        return None
+    name = str(getattr(node, "name", "")).lower()
+    return _CURRENT_DATE_KEYWORDS.get(name)
 
 
 def parse(sql: str) -> Query:
@@ -264,6 +310,9 @@ def _limit_value(node: exp.Expression | None, label: str) -> int | None:
 
 def _expr(node: exp.Expression) -> Expr:
     if isinstance(node, exp.Column):
+        keyword_name = _current_date_function_name(node)
+        if keyword_name is not None:
+            return Function(name=keyword_name)
         table = node.table or None
         if node.db or node.catalog:
             raise SqlGuardParseError("cross_database", "multi-part column names are not allowed")
@@ -376,6 +425,28 @@ def _expr(node: exp.Expression) -> Expr:
             name=str(node.this).lower(),
             args=tuple(_expr(item) for item in node.expressions),
         )
+    if isinstance(node, exp.TimeToStr):
+        fmt = node.args.get("format")
+        if not (isinstance(fmt, exp.Literal) and fmt.is_string):
+            raise SqlGuardParseError("expression", "DATE_FORMAT requires a string format literal")
+        date = _expr(_unwrap_temporal(node.this))
+        return Function(name="date_format", args=(date, Literal(str(fmt.this), "string")))
+    if isinstance(node, exp.TimestampTrunc):
+        unit = _interval_unit_name(node.args.get("unit"))
+        date = _expr(_unwrap_temporal(node.this))
+        return Function(name="date_trunc", args=(date, Literal(unit, "string")))
+    if isinstance(node, (exp.DateAdd, exp.DateSub)):
+        name = "date_add" if isinstance(node, exp.DateAdd) else "date_sub"
+        quantity = _expr(node.args["expression"])
+        unit = _interval_unit_name(node.args.get("unit"))
+        date = _expr(_unwrap_temporal(node.this))
+        return Function(name=name, args=(date, IntervalExpr(quantity, unit)))
+    if isinstance(node, exp.DateDiff):
+        date1 = _expr(_unwrap_temporal(node.this))
+        date2 = _expr(_unwrap_temporal(node.args["expression"]))
+        return Function(name="datediff", args=(date1, date2))
+    if isinstance(node, (exp.TsOrDsToDate, exp.TsOrDsToTimestamp)):
+        return _expr(node.this)
     if isinstance(node, exp.Func):
         return _generic_function(node)
     if isinstance(node, exp.CurrentDate):

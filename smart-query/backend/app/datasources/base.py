@@ -35,18 +35,31 @@ class ResolvedSecret:
 class ReadonlyProbe:
     select_ok: bool
     write_rejected: bool
-    tx_readonly: bool
+    # Doris derives read-only from the account's granted privileges (SHOW
+    # GRANTS) instead of a transaction flag, so tx_readonly is PG-only and
+    # grants_ok is Doris-only. They default to None (= not applicable) so the
+    # ok() short-circuit never treats an unimplemented axis as a pass.
+    grants_ok: bool | None = None
+    tx_readonly: bool | None = None
+    grant_reason: str | None = None
 
     @property
     def ok(self) -> bool:
-        return self.select_ok and self.write_rejected and self.tx_readonly
+        grants_ok = True if self.grants_ok is None else self.grants_ok
+        tx_readonly = True if self.tx_readonly is None else self.tx_readonly
+        return self.select_ok and self.write_rejected and grants_ok and tx_readonly
 
-    def as_dict(self) -> dict[str, bool]:
-        return {
+    def as_dict(self) -> dict[str, Any]:
+        result: dict[str, Any] = {
             "select_ok": self.select_ok,
             "write_rejected": self.write_rejected,
             "tx_readonly": self.tx_readonly,
         }
+        if self.grants_ok is not None:
+            result["grants_ok"] = self.grants_ok
+        if self.grant_reason is not None:
+            result["grant_reason"] = self.grant_reason
+        return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +95,19 @@ def clamp_row_limit(settings: Settings, requested: int | None) -> int:
     if limit < 1:
         return 1
     return min(limit, settings.datasource_row_limit_max)
+
+
+def row_limit_probe_sql(dialect: str, row_limit_max: int) -> str:
+    """Fixed, bounded, read-only SQL that yields >= row_limit_max+1 rows.
+
+    Used by the verify smoke to prove LIMIT truncation on a live target. It is a
+    literal with no user input and touches no user tables. 4.1.5 supports the
+    ``numbers`` table function; PostgreSQL uses generate_series.
+    """
+    target = row_limit_max + 1
+    if dialect == "pg":
+        return f"SELECT n FROM generate_series(1, {target}) AS g(n)"  # noqa: S608
+    return f'SELECT number AS n FROM numbers("number" = "{target}")'  # noqa: S608
 
 
 class DatasourceAdapter(ABC):

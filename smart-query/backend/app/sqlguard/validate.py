@@ -17,6 +17,7 @@ from app.sqlguard.ir import (
     Function,
     InExpr,
     InSubquery,
+    IntervalExpr,
     IsNull,
     Like,
     Literal,
@@ -33,6 +34,10 @@ from app.sqlguard.ir import (
     query_sources,
 )
 from app.sqlguard.snapshot import Snapshot
+
+_INTERVAL_UNITS = frozenset(
+    {"year", "quarter", "month", "week", "day", "hour", "minute", "second", "microsecond"}
+)
 
 AGGREGATE_FUNCTIONS = frozenset(
     {
@@ -506,6 +511,11 @@ def _validate_expr(
         return
     if isinstance(expr, Extract):
         _validate_expr(expr.value, scope, snapshot, ctes, aliases, allow_parameters)
+        return
+    if isinstance(expr, IntervalExpr):
+        _validate_expr(expr.quantity, scope, snapshot, ctes, aliases, allow_parameters)
+        if expr.unit.lower() not in _INTERVAL_UNITS:
+            _validation("interval_unit", expr.unit, f"unsupported interval unit {expr.unit!r}")
         return
     if isinstance(expr, TupleExpr):
         for item in expr.items:

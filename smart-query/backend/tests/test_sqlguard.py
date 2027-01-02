@@ -457,11 +457,14 @@ async def test_rejected_sql_never_reaches_the_executor(dialect: Dialect) -> None
 
 
 def _ast_scan(app_root: Path) -> tuple[set[str], set[str]]:
-    """Return ``(call_sites, definitions)`` as ``path:line`` / path strings.
+    """Return ``(call_sites, definitions)``.
 
-    Calls are ``ast.Call`` nodes whose callee is ``run_select`` or
-    ``<anything>.run_select`` — comments and string literals cannot match.
-    Definitions are ``def``/``async def run_select`` inside any class or module.
+    A call site is ``<file>:<enclosing function>`` so the whitelist is granular
+    to the call point, not just the file — a future run_select call added inside
+    any other function of a whitelisted file is still flagged. Calls are
+    ``ast.Call`` nodes whose callee is ``run_select`` or ``<anything>.run_select``
+    (comments and string literals cannot match). Definitions are
+    ``def``/``async def run_select`` inside any class or module (file-level).
     """
     import ast
 
@@ -470,6 +473,11 @@ def _ast_scan(app_root: Path) -> tuple[set[str], set[str]]:
     for path in app_root.rglob("*.py"):
         relative = path.relative_to(app_root).as_posix()
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        functions = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        ]
         for node in ast.walk(tree):
             if isinstance(node, ast.Call):
                 func = node.func
@@ -478,28 +486,36 @@ def _ast_scan(app_root: Path) -> tuple[set[str], set[str]]:
                     name = func.id
                 elif isinstance(func, ast.Attribute):
                     name = func.attr
-                if name == "run_select":
-                    call_sites.add(f"{relative}:{node.lineno}")
+                if name != "run_select":
+                    continue
+                enclosing = _enclosing_function(functions, node.lineno)
+                call_sites.add(f"{relative}:{enclosing or '<module>'}")
             is_def = isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
             if is_def and getattr(node, "name", "") == "run_select":
                 definitions.add(relative)
     return call_sites, definitions
 
 
-# Files allowed to *call* run_select. The guarded entry point is the primary
-# caller; adapters are listed because they may legitimately probe/execute
-# through their own methods. services/datasources.py is allowed for the
-# verification smoke only: it runs a fixed, bounded ``SELECT 1`` with a hard
-# row cap to prove LIMIT truncation on a live target — never user-supplied SQL,
-# which keeps the guarded path in full control of real queries. Anything else
-# is a new bypass and must be reviewed and added here with a written reason.
+def _enclosing_function(functions: list[Any], lineno: int) -> str | None:
+    match: tuple[int, str] | None = None
+    for node in functions:
+        start = node.lineno
+        end = getattr(node, "end_lineno", None) or start
+        if start <= lineno <= end and (match is None or start > match[0]):
+            match = (start, node.name)
+    return match[1] if match else None
+
+
+# Only specific call points may invoke run_select, keyed by file:function so a
+# future call added in any other function of a whitelisted file is still caught.
+# - sqlguard/execute.py:execute_guarded_sql — the controlled execution edge.
+# - services/datasources.py:_run_verify_checks — verification smoke only: a
+#   fixed, bounded, literal row-source probe (numbers/generate_series) with a
+#   hard row cap to prove LIMIT truncation; never user-supplied SQL.
 ALLOWED_RUN_SELECT_CALLERS = frozenset(
     {
-        "sqlguard/execute.py",
-        "datasources/base.py",
-        "datasources/pg.py",
-        "datasources/doris.py",
-        "services/datasources.py",
+        "sqlguard/execute.py:execute_guarded_sql",
+        "services/datasources.py:_run_verify_checks",
     }
 )
 
@@ -520,7 +536,7 @@ def test_no_sql_execution_bypasses_the_guard() -> None:
     call_sites, definitions = _ast_scan(app_root)
 
     unexpected_calls = {
-        site for site in call_sites if site.split(":", 1)[0] not in ALLOWED_RUN_SELECT_CALLERS
+        site for site in call_sites if site not in ALLOWED_RUN_SELECT_CALLERS
     }
     assert not unexpected_calls, (
         "run_select call outside the guarded entry point: "
@@ -598,3 +614,84 @@ async def test_execution_statement_timeout_is_a_datasource_timeout(dialect: Dial
             executor=SlowExecutor(),
             statement_timeout_seconds=0.05,
         )
+
+
+DORIS_DATE_SQL = [
+    "SELECT DATE_FORMAT(created_at, '%Y-%m') FROM orders",
+    "SELECT DATE_TRUNC('month', created_at) FROM orders",
+    "SELECT YEAR(created_at), MONTH(created_at), DAY(created_at) FROM orders",
+    "SELECT DATE_ADD(created_at, INTERVAL 1 DAY) FROM orders",
+    "SELECT DATE_ADD(created_at, INTERVAL 3 MONTH) FROM orders",
+    "SELECT DATE_SUB(created_at, INTERVAL 2 DAY) FROM orders",
+    "SELECT DATEDIFF(created_at, '2026-01-01') FROM orders",
+    "SELECT CURRENT_DATE FROM orders",
+    "SELECT CURDATE() FROM orders",
+    "SELECT CURRENT_TIMESTAMP FROM orders",
+]
+
+
+@pytest.mark.parametrize("sql", DORIS_DATE_SQL)
+def test_doris_date_functions_round_trip(sql: str) -> None:
+    """DATE_* / CURRENT_* must survive the Doris guard and yield executable SQL."""
+    result = guard_sql(sql, "doris", SNAPSHOT, PRINCIPAL)
+    parsed = doris.parse(result.sql)
+    assert parsed is not None
+
+
+def test_doris_date_format_maps_to_executable_form() -> None:
+    result = guard_sql(
+        "SELECT DATE_FORMAT(created_at, '%Y-%m') FROM orders", "doris", SNAPSHOT, PRINCIPAL
+    )
+    assert "DATE_FORMAT(" in result.sql.upper()
+    assert "%Y-%m" in result.sql
+
+
+def test_doris_date_trunc_orders_datetime_then_unit() -> None:
+    result = guard_sql(
+        "SELECT DATE_TRUNC('month', created_at) FROM orders", "doris", SNAPSHOT, PRINCIPAL
+    )
+    assert "DATE_TRUNC(" in result.sql.upper()
+    assert "'MONTH'" in result.sql.upper()
+
+
+def test_doris_date_add_and_sub_keep_interval_unit() -> None:
+    add = guard_sql(
+        "SELECT DATE_ADD(created_at, INTERVAL 1 DAY) FROM orders", "doris", SNAPSHOT, PRINCIPAL
+    )
+    assert "INTERVAL" in add.sql.upper()
+    assert "DAY" in add.sql.upper()
+    sub = guard_sql(
+        "SELECT DATE_SUB(created_at, INTERVAL 2 MONTH) FROM orders", "doris", SNAPSHOT, PRINCIPAL
+    )
+    assert "INTERVAL" in sub.sql.upper()
+    assert "MONTH" in sub.sql.upper()
+
+
+def test_doris_current_date_is_a_function_not_a_column() -> None:
+    result = guard_sql("SELECT CURRENT_DATE FROM orders", "doris", SNAPSHOT, PRINCIPAL)
+    assert "CURRENT_DATE()" in result.sql.upper()
+
+
+def test_doris_caller_parameters_bind_like_pattern() -> None:
+    result = guard_sql(
+        "SELECT id FROM orders WHERE region LIKE ?",
+        "doris",
+        SNAPSHOT,
+        PRINCIPAL,
+        allow_parameters=True,
+    )
+    # The caller placeholder (None) binds first; the orders row filter appends
+    # the tenant parameter. Both must survive the writeback as '?' placeholders.
+    assert result.params == [None, TENANT_ID]
+    assert "LIKE ?" in result.sql
+    assert result.sql.count("?") == 2
+    doris.parse(result.sql)
+
+
+def test_doris_row_filter_param_is_positional_question_mark() -> None:
+    result = guard_sql("SELECT id FROM orders", "doris", SNAPSHOT, PRINCIPAL)
+    assert result.params == [TENANT_ID]
+    assert "= ?" in result.sql
+    assert result.sql.count("?") == 1
+    doris.parse(result.sql)
+
