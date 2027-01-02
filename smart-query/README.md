@@ -89,6 +89,8 @@ make dev-query                       # http://127.0.0.1:8002/api/v1/query/docs
 cd frontend && npm run dev           # http://127.0.0.1:5173（/api/v1/* 已代理到 8001/8002）
 ```
 
+> 前端契约类型（`src/api/generated/`，不入库）会在启动时自动补齐：无论 `npm run dev` 还是直接 `npx vite`（IDE 运行按钮也一样），`vite.config.ts` 的 `ensureGeneratedContracts` 插件发现 `sse.ts`/`permissions.ts`/`admin.ts`/`query.ts` 缺任何一个都会先执行 `npm run gen:api`，四个文件齐全时不会重复生成。直接跑 `npx vite build` 也会自动补齐；CI 的 job 4（`make ci-contract-frontend`）就是这条检查。遇到 `Failed to resolve import "@/api/generated/*"`，先看本节：确认 `frontend/node_modules` 完整（`npm ci`）后重试。
+
 > 宿主端口使用 **5433 / 6380**（而非 5432 / 6379），compose、`.env.example` 与测试代码保持一致，便于与机器上其它 PostgreSQL/Redis 共存。
 
 > 需要**完整拓扑**（Temporal + RocketMQ + MinIO + Nginx 前端 + LiteLLM）时，用
@@ -786,7 +788,7 @@ make export-down
 
 ### 8.14 前端问答页与契约产物（M3 第四块）
 
-- **OpenAPI 入库**：`make openapi`（`backend/scripts/dump_openapi.py`）从 `app.openapi()` 导出 `docs/openapi/admin.json` 与 `query.json`，序列化固定为排序键 + 2 空格缩进，可重复执行。`tests/test_openapi_artifacts.py` 断言仓库 JSON 与当前 app 逐字节一致 —— 改路由/字段/错误信封却忘记导出时红。前端类型 **不入库**：`npm run gen:api` 用 openapi-typescript 生成到 `frontend/src/api/generated/`（已 gitignore），`typecheck`/`lint`/`build`/`test` 前自动执行。
+- **OpenAPI 入库**：`make openapi`（`backend/scripts/dump_openapi.py`）从 `app.openapi()` 导出 `docs/openapi/admin.json` 与 `query.json`，序列化固定为排序键 + 2 空格缩进，可重复执行。`tests/test_openapi_artifacts.py` 断言仓库 JSON 与当前 app 逐字节一致 —— 改路由/字段/错误信封却忘记导出时红。前端类型 **不入库**：`npm run gen:api` 用 openapi-typescript 生成到 `frontend/src/api/generated/`（已 gitignore），`typecheck`/`lint`/`build`/`test` 前自动执行；直接运行 `vite`/`npx vite build` 时由 `vite.config.ts` 的 `ensureGeneratedContracts` 插件补齐（见 §3 快速开始）。
 - **SSE 契约**：`docs/openapi/sse.json` 是事件名/顺序/终态/心跳/必填字段的唯一可读来源；`npm run gen:api` 同时生成 `SSE_EVENTS`、`SSE_EVENT_ORDER`、`SSE_TERMINAL_EVENTS`、`SSE_REQUIRED_FIELDS` 与 26 个权限码常量。
 - **`/query` 页面**：`fetch` + `ReadableStream` 手写解析（不用 EventSource，因为要 POST + `Authorization`）。逐帧校验 `seq` 从 0 递增且 `turn_id` 与首帧一致；乱序/重复/缺字段就地显示协议错误并把该轮标红、立即关流。`ping` 只刷新活跃时间，超过 3 个心跳周期（45 s）提示“可能已断线”。`done|error|clarify` 后立即停止读取；`clarify` 将选项回填下一轮输入；`sql_checked` 展示改写 SQL 与 `applied_policies`；`rows_preview` 最多渲染 200 行，NULL 灰色占位、Decimal 保持字符串；`chart_spec` 用自绘 SVG（bar/line/pie），其余回退表格。取消/卸载调用 `AbortController.abort()`，不自动重放断连轮次。
 - **RBAC**：路由守卫要求 `query:run`，历史按钮要求 `session:read:self`；权限码来自后端 `app/core/permissions.py` 的 26 个码（生成 + 单测断言，无硬编码新码）。页面挂载重新拉取 `/auth/me/permissions`，`perm_fingerprint` 变化时提示并刷新。

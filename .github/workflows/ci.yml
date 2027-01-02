@@ -148,6 +148,9 @@ jobs:
       SMQ_TEST_REDIS_URL: redis://localhost:6379/15
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - uses: astral-sh/setup-uv@v5
         with:
           version: "0.9.28"
@@ -159,4 +162,8 @@ jobs:
           # on the declared dependencies instead.
           cache-dependency-glob: "smart-query/backend/pyproject.toml"
       - run: make ci-deps-backend
+      - run: make ci-deps-frontend
       - run: make ci-contract
+      # Deletes the gitignored src/api/generated/ and builds with bare
+      # `npx vite build`, proving the frontend does not rely on npm's pre* hooks.
+      - run: make ci-contract-frontend
