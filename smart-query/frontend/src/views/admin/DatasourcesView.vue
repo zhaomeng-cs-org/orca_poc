@@ -261,13 +261,10 @@ function retryVerification(): void {
 
 function verificationLabel(item: DatasourceRead): string {
   if (item.verification_status === 'verified') {
-    return item.verified_at
-      ? `已验证（${new Date(item.verified_at).toLocaleString()}）`
-      : '已验证'
+    return item.verified_at ? `已验证（${new Date(item.verified_at).toLocaleString()}）` : '已验证'
   }
   return '未验证'
 }
-
 
 async function confirmDelete(): Promise<void> {
   if (!auth.token || !removing.value || !canWrite()) return
@@ -350,7 +347,10 @@ onMounted(load)
             <span class="badge" :class="item.verification_status">
               {{ verificationLabel(item) }}
             </span>
-            <div v-if="!item.query_available && item.verification_status !== 'verified'" class="muted">
+            <div
+              v-if="!item.query_available && item.verification_status !== 'verified'"
+              class="muted"
+            >
               验证通过前不可用于问数
             </div>
           </td>
@@ -456,9 +456,7 @@ onMounted(load)
       <template v-if="verificationResult">
         <p>
           <span class="badge" :class="verificationResult.verification_status">
-            {{
-              verificationResult.verification_status === 'verified' ? '已验证' : '未验证'
-            }}
+            {{ verificationResult.verification_status === 'verified' ? '已验证' : '未验证' }}
           </span>
           <span v-if="verificationResult.verified_at" class="muted">
             （{{ new Date(verificationResult.verified_at).toLocaleString() }}）

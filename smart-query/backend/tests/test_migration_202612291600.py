@@ -90,7 +90,7 @@ def test_export_sql_schema_and_single_head(migrated_database: None) -> None:
     output = _run_alembic("heads")
     heads = [line for line in output.splitlines() if "(head)" in line]
     assert len(heads) == 1, output
-    assert "202612301000" in heads[0]
+    assert "202701010900" in heads[0]
     _run_alembic("check")
 
     columns = asyncio.run(_columns("dp_export_sql"))

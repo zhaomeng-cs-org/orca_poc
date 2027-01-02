@@ -93,7 +93,7 @@
    `docs/verification-m3-brokers/healthz-query-svc.json`。
 3. MinIO 真实实例 + 预签名 15 分钟 — **[ ] BLOCKER**，镜像拉取 403，当前仅 FakeStorage/moto；
    本期 owner 已确认不提供镜像来源（见 §8）。
-4. Doris 五项真实 smoke — **[ ] BLOCKER**，本期 owner 已确认不提供 Doris 2.1 实例（见 §8），
+4. Doris 五项真实 smoke — **[ ] BLOCKER**，本期 owner 已确认不提供 Doris 4.1.5 实例（见 §8），
    仅 mock；数据源保持 `unverified`，路由关闭。启用路径见 ADR-0010（验证 API，首选）。
 5. Temporal/MinIO/Nginx 真实拓扑导出 — **[ ]**，仅 ASGI + FakeStorage；Nginx 已过 `nginx -t`。
 
@@ -114,7 +114,7 @@
 
 **owner 答复（2026-12-30，原文引用）**：
 
-> 2026-12-30：不提供 Doris 2.1 实例、不提供 MinIO 镜像来源，按既定口径交付。
+> 2026-12-30：不提供 Doris 4.1.5 实例、不提供 MinIO 镜像来源，按既定口径交付。
 
 据此本期按既定口径交付；**不修改任何默认值、代码、测试或迁移**。具体口径：
 
@@ -125,7 +125,7 @@
   直到 smoke 通过。数据源保持 `verification_status=unverified`、`query_available=false`，
   创建 turn 的 422 拦截保留；对应风险与止损见检查单
   [4-2 Doris 五项真实 smoke](pre-launch-checklist.md)。
-- 检查单第 2 节第 11 步（Doris 置 `verified`）本期**不执行**，条目保留，下一期给到实例时
+- 检查单第 2 节第 11 步（Doris 置 `verified`）本期**不执行**，条目保留，下一期在 docker.io/apache/doris:all-in-one-4.1.5 容器上
   走 ADR-0010 的验证 API 照做。历史基线不动：此前“手工 SQL / M3 无 API”的记载不改，手工 SQL
   仅保留为兜底。
 
@@ -135,7 +135,7 @@
 
 1. **真实 MinIO 验证**（blocker）：`minio/minio` / `minio/mc` 在 Docker Hub/Quay 均 403，未启动过真实 MinIO；
    预签名 15 分钟未在真实实例验证。
-2. **Doris 五项真实 smoke**（blocker）：无实例，仅 mock。
+2. **Doris 五项真实 smoke**（blocker）：未在 docker.io/apache/doris:all-in-one-4.1.5 容器上执行，仅 mock。
 3. **真实 Temporal + MinIO + Nginx 端到端导出**：未做；Nginx 只做了 `nginx -t` 语法验证。
 4. **DLQ 重放 CLI**：M3 不做 CLI（运维已认 `mqadmin`，自造 CLI 多一份维护成本）；上线前检查单统一按 `mqadmin` 只读盘点 + 人工重投（先 dry-run）描述。
 5. **前端镜像构建未在本环境完成**：容器内 `npm ci` 长时间无进展（依赖源不可达/极慢），

@@ -101,15 +101,17 @@ async def _create(admin_client: AsyncClient, token: str, ref: str) -> dict[str, 
 
 
 async def test_verify_requires_write_permission(
-    admin_client: AsyncClient, limited_token: str, pg_secret_ref: str
+    admin_client: AsyncClient,
+    limited_token: str,
+    verify_admin_token: str,
+    pg_secret_ref: str,
 ) -> None:
-    # limited_token holds no datasource:write
-    created = await _create(admin_client, limited_token, pg_secret_ref)
-    _ = created
-    # limited_token cannot create either; reuse a direct row is not possible, so
-    # we only assert the route rejects a write-less principal on an existing id.
+    # Create with a write-capable token, then attempt verification with a
+    # principal that lacks datasource:write. require_permission runs before the
+    # path handler, so even an existing id must 403 with the exact requirement.
+    created = await _create(admin_client, verify_admin_token, pg_secret_ref)
     response = await admin_client.post(
-        f"{BASE}/{uuid.uuid4()}/verify", headers=auth_header(limited_token)
+        f"{BASE}/{created['id']}/verify", headers=auth_header(limited_token)
     )
     assert response.status_code == 403
     assert response.json()["error"]["details"]["required_permission"] == "datasource:write"
